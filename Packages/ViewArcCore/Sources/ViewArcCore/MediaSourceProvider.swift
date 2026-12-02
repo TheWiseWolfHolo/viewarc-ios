@@ -23,7 +23,13 @@ public struct JellyfinMediaSource: MediaSourceProvider {
 
     public func playback(itemID: String, sourceID: String?, allowTranscode: Bool) async throws -> PlaybackRoute {
         let info = try await client.playbackInfo(for: account, itemID: itemID, sourceID: sourceID)
-        return try client.playbackRoute(for: account, itemID: itemID, info: info, sourceID: sourceID,
-                                        allowTranscode: allowTranscode)
+        do {
+            return try client.playbackRoute(for: account, itemID: itemID, info: info, sourceID: sourceID)
+        } catch JellyfinError.transcodingRequired where allowTranscode {
+            let fallback = try await client.playbackInfo(for: account, itemID: itemID, sourceID: sourceID,
+                                                         forceCompatibility: true)
+            return try client.playbackRoute(for: account, itemID: itemID, info: fallback, sourceID: sourceID,
+                                            allowTranscode: true, excludingModes: [.directPlay, .remux])
+        }
     }
 }

@@ -78,6 +78,98 @@ final class RoutesTests: XCTestCase {
         let transcode = try client.playbackRoute(for: account, itemID: "show", info: vp9, allowTranscode: true)
         XCTAssertEqual(transcode.mode, .transcode)
         XCTAssertEqual(transcode.source.id, "vp9")
+        let compatible = Dictionary(uniqueKeysWithValues: try XCTUnwrap(
+            URLComponents(url: transcode.url, resolvingAgainstBaseURL: false)?.queryItems
+        ).compactMap { item in item.value.map { (item.name, $0) } })
+        XCTAssertEqual(compatible["VideoCodec"], "h264")
+        XCTAssertEqual(compatible["AudioCodec"], "aac")
+        XCTAssertEqual(compatible["AllowVideoStreamCopy"], "false")
+        XCTAssertEqual(compatible["AllowAudioStreamCopy"], "false")
+        XCTAssertEqual(compatible["EnableAutoStreamCopy"], "false")
+    }
+
+    func testCompatibilityRequestDisablesCopyAndUsesConservativeCodecs() throws {
+        let request = PlaybackInfoRequest(userId: "jellyfin-user", mediaSourceId: "hls-source",
+                                          audioStreamIndex: 4, subtitleStreamIndex: 7,
+                                          enableDirectPlay: true, enableDirectStream: true,
+                                          startTimeTicks: 42, forceCompatibility: true)
+        let data = try JSONEncoder().encode(request)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for flag in ["EnableDirectPlay", "EnableDirectStream", "AllowVideoStreamCopy", "AllowAudioStreamCopy"] {
+            XCTAssertEqual(fields[flag] as? Bool, false, flag)
+        }
+        XCTAssertEqual(fields["MediaSourceId"] as? String, "hls-source")
+        XCTAssertEqual(fields["AudioStreamIndex"] as? Int, 4)
+        XCTAssertEqual(fields["SubtitleStreamIndex"] as? Int, 7)
+        let profile = try XCTUnwrap(fields["DeviceProfile"] as? [String: Any])
+        let hls = try XCTUnwrap((profile["TranscodingProfiles"] as? [[String: Any]])?.first)
+        XCTAssertEqual(hls["Protocol"] as? String, "hls")
+        XCTAssertEqual(hls["VideoCodec"] as? String, "h264")
+        XCTAssertEqual(hls["AudioCodec"] as? String, "aac")
+        XCTAssertEqual(hls["EnableSubtitlesInManifest"] as? Bool, true)
+    }
+
+    func testRemuxAcceptsSelectedTextRenditionAndRejectsBurnIn() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        func rendition(codec: String, method: String, extra: String = "") throws -> PlaybackInfo {
+            try info("""
+                {"Id":"hls","SupportsTranscoding":true,
+                 "TranscodingUrl":"/Videos/show/master.m3u8?VideoCodec=h264&AudioStreamIndex=2&SubtitleStreamIndex=7&SubtitleMethod=\(method)\(extra)",
+                 "MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":2,"Type":"Audio","Codec":"aac"},
+                   {"Index":7,"Type":"Subtitle","Codec":"\(codec)"}]}
+                """)
+        }
+        let text = try client.playbackRoute(for: account, itemID: "show",
+                                           info: rendition(codec: "subrip", method: "Hls"),
+                                           audioStreamIndex: 2, subtitleStreamIndex: 7)
+        XCTAssertEqual(text.mode, .remux)
+        XCTAssertEqual(text.boundAudioStreamIndex, 2)
+        XCTAssertEqual(text.boundSubtitleStreamIndex, 7)
+        XCTAssertEqual(text.subtitleDelivery, .hls)
+        XCTAssertTrue(text.url.absoluteString.contains("VideoCodec=copy"))
+
+        for variant in [
+            try rendition(codec: "subrip", method: "Encode"),
+            try rendition(codec: "hdmv_pgs_subtitle", method: "Hls"),
+            try rendition(codec: "subrip", method: "Hls", extra: "&AlwaysBurnInSubtitleWhenTranscoding=true"),
+        ] {
+            XCTAssertThrowsError(try client.playbackRoute(for: account, itemID: "show", info: variant,
+                                                          audioStreamIndex: 2, subtitleStreamIndex: 7)) {
+                XCTAssertEqual($0 as? JellyfinError, .transcodingRequired)
+            }
+        }
+    }
+
+    func testRemuxKeepsExplicitSubtitlesOffAndClearsContradictoryManifest() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        let source = try info("""
+            {"Id":"hls","SupportsTranscoding":true,
+             "TranscodingUrl":"/Videos/show/master.m3u8?EnableSubtitlesInManifest=true&SubtitleMethod=Encode",
+             "MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}
+            """)
+        let route = try client.playbackRoute(for: account, itemID: "show", info: source, subtitleStreamIndex: -1)
+        XCTAssertEqual(route.mode, .remux)
+        XCTAssertEqual(route.subtitleDelivery, .dropped)
+        XCTAssertEqual(route.boundSubtitleStreamIndex, -1)
+        XCTAssertTrue(route.url.absoluteString.contains("EnableSubtitlesInManifest=false"))
+    }
+
+    func testPlaybackReportPreservesAnUnmatchedIndexAndExplicitSubtitleOff() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        let source = try info("""
+            {"Id":"mp4","SupportsDirectPlay":true,"DefaultAudioStreamIndex":3,"DefaultSubtitleStreamIndex":7}
+            """)
+        let route = try client.playbackRoute(for: account, itemID: "show", info: source)
+        let report = PlaybackReport(itemId: "show", route: route, positionTicks: 300,
+                                    isPaused: false, actualTracks: .init(audioStreamIndex: nil, subtitleStreamIndex: -1),
+                                    failed: false)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(report)) as? [String: Any])
+        XCTAssertNil(fields["AudioStreamIndex"])
+        XCTAssertEqual(fields["SubtitleStreamIndex"] as? Int, -1)
+        XCTAssertEqual(fields["MediaSourceId"] as? String, "mp4")
     }
 
     func testRejectsUnexpectedSameServerEndpointAndDisabledCopy() throws {

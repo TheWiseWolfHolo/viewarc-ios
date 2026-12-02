@@ -88,9 +88,14 @@ public struct JellyfinClient: Sendable {
             .init(name: "enableTotalRecordCount", value: "true"),
             .init(name: "collapseBoxSetItems", value: "false"),
         ]
-        parameters += sort.query + Self.itemFields
+        parameters += Self.itemFields
         if let parentID { parameters.append(.init(name: "parentId", value: parentID)) }
-        if !term.isEmpty { parameters.append(.init(name: "searchTerm", value: term)) }
+        if term.isEmpty {
+            parameters += sort.query
+        } else {
+            // Jellyfin can rank and cap candidates before paging. Keep its search order.
+            parameters.append(.init(name: "searchTerm", value: term))
+        }
         let raw: ItemList = try await groupedCall(["Items"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
         return try MediaPage(raw, offset: offset, limit: limit)
     }

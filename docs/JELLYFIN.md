@@ -10,7 +10,7 @@ Token 使用 X-Emby-Authorization 请求头，放入设备专用 Keychain 项。
 
 ## 分页与媒体源
 
-首页从 UserViews 读取用户可见媒体库。进入目录后按父 ID 请求直属子项，搜索才递归到子目录。普通目录列表请求保留服务器返回的媒体类型。App 以条目 ID 去重，名称只用于展示和排序。页偏移按服务器返回的原始条数累加。缺 ID 的条目单独计数。两项内容连排序名称及创建日期都相同、翻页期间服务器库发生变化时，以服务器实际返回顺序为准。Xcode 构建之外还需要用真实混合媒体库核对支撑范围。 [12.4 条目端点](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/ItemsController.cs)、[10.11.11 条目端点](https://github.com/jellyfin/jellyfin/blob/1fbd8739292cce610231be93daf43368733edf63/Jellyfin.Api/Controllers/ItemsController.cs)
+首页从 UserViews 读取用户可见媒体库。进入目录后按父 ID 请求直属子项，搜索才递归到子目录。App 以条目 ID 去重，页偏移按服务器返回的原始条数累加。缺 ID 的条目单独计数。目录采用服务器排序；搜索保留服务器返回顺序。Jellyfin 12.4 的搜索服务会在分页前限制候选条目，ViewArc 单页请求 200 条时，该搜索分支最多返回 600 个候选。匹配很多时可以改用更具体的关键词。Xcode 构建之外还需要用真实混合媒体库核对支撑范围。 [12.4 条目端点](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/ItemsController.cs)、[10.11.11 条目端点](https://github.com/jellyfin/jellyfin/blob/1fbd8739292cce610231be93daf43368733edf63/Jellyfin.Api/Controllers/ItemsController.cs)
 
 缩略图每次响应上限是 3 MiB，客户端最多并行下载 4 张，解码后由界面按显示尺寸下采样并在内存缓存。普通目录单页最多 200 条，JSON 上限为 8 MiB。超限请求会提前报告错误。遇到错误时在当前视图重试，已加载的整页数据可以继续浏览。
 
@@ -18,8 +18,9 @@ Token 使用 X-Emby-Authorization 请求头，放入设备专用 Keychain 项。
 
 - 向 PlaybackInfo 提交 AVFoundation 的设备配置、媒体源及所选音轨和字幕。当前配置优先协商 H.264 或 HEVC 的 MP4、M4V 和 MOV。在其他容器和编码组合上优先评估可无损转封装的路线。
 - Direct Play 走 Jellyfin 的文件流端点，附带真实媒体源和 PlaySessionId。重新协商时允许关闭 Direct Play，取得服务器生成的 HLS 路由。部分 Jellyfin 版本在选择 Direct Play 后会省略 HLS URL。
-- 转封装走服务器提供的 HLS 路由，要求视频与音频都可复制，并限制不兼容的字幕处理。Copy 路由会显式请求两个流复制。仍需用服务器 Dashboard 和 FFmpeg 日志核对实际参数。需要重编码的路线等待用户许可。
-- 应用从 URL 清理认证参数，由本地播放器转发层为同一原点及路径添加请求头。播放开始、进度和结束走 Sessions/Playing 系列端点，同步当前位置和媒体源。
+- 转封装走服务器提供的 HLS 路由，显式要求复制音视频。选中的文字字幕须由服务器协商为独立的 HLS 字幕，可切换和关闭。需要烧录图形字幕或无法验证字幕传输方式时，由用户明确决定是否使用兼容播放。
+- 兼容播放在获得许可后查验当前账号权限，向服务器重新协商 H.264／AAC，并在请求和实际流地址禁止自动音视频复制。仍需用服务器 Dashboard 和 FFmpeg 日志核对最终编码、参数和负载。
+- 应用从 URL 清理认证参数，由本地播放器转发层为同一原点及路径添加请求头。播放开始、进度和结束走 Sessions/Playing 系列端点，可带实际选中的轨道索引。无法可靠匹配系统轨道时可省略相应字段。
 
 服务端当前实现和参考客户端用于核对行为。 [文件流](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/VideosController.cs)、[播放信息](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Helpers/MediaInfoHelper.cs)、[会话报告](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/PlaystateController.cs)、[Swiftfin 播放配置](https://github.com/jellyfin/Swiftfin/blob/e1f78c656c0284f11a7d35a14bd8bbf3072cd718/Shared/Objects/MediaPlayerManager/MediaPlayerItem/MediaPlayerItemResolver.swift)
 

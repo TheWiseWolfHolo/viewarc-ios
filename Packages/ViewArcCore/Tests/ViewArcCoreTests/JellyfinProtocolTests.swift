@@ -89,6 +89,42 @@ final class JellyfinProtocolTests: XCTestCase {
     }
 
     @MainActor
+    func testSearchUsesServerRankingWithinTheSelectedFolder() async throws {
+        let (server, client) = try makeClient { request in
+            guard let url = request.url, url.path == "/proxy/Items",
+                  let arguments = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+                return Fixture(400)
+            }
+            let values = Dictionary(uniqueKeysWithValues: arguments.compactMap { argument in
+                argument.value.map { (argument.name, $0) }
+            })
+            guard values["parentId"] == "nested-folder", values["recursive"] == "true",
+                  values["searchTerm"] == "road trip", values["sortBy"] == nil,
+                  values["sortOrder"] == nil else { return Fixture(400) }
+            return Fixture(200, #"{"Items":[{"Id":"first"},{"Id":"second"}],"TotalRecordCount":2}"#)
+        }
+        defer { unregister(server) }
+        let page = try await client.items(for: account(server), parentID: "nested-folder",
+                                          query: "road trip", sort: .nameDescending)
+        XCTAssertEqual(page.items.map(\.id), ["first", "second"])
+    }
+
+    @MainActor
+    func testCompatibilityIsRefusedWhenServerDisallowsVideoTranscoding() async throws {
+        let (server, client) = try makeClient { request in
+            guard request.url?.path == "/proxy/Users/Me" else { return Fixture(400) }
+            return Fixture(200, #"{"Policy":{"EnableVideoPlaybackTranscoding":false,"EnableAudioPlaybackTranscoding":true}}"#)
+        }
+        defer { unregister(server) }
+        do {
+            _ = try await client.playbackInfo(for: account(server), itemID: "show", forceCompatibility: true)
+            XCTFail("A remux-only profile cannot promise an H.264 compatibility encode")
+        } catch {
+            XCTAssertEqual(error as? JellyfinError, .forbidden)
+        }
+    }
+
+    @MainActor
     func testServerUnauthorizedCanMeanFolderDeniedOrSessionExpired() async throws {
         for validSession in [true, false] {
             let (server, client) = try makeClient { request in

@@ -80,6 +80,7 @@ public struct MediaStreamInfo: Decodable, Identifiable, Sendable {
     public let index: Int
     public let kind: String
     public let codec: String?
+    public let title: String?
     public let displayTitle: String?
     public let language: String?
     public let width: Int?
@@ -91,14 +92,19 @@ public struct MediaStreamInfo: Decodable, Identifiable, Sendable {
     public let video3DFormat: String?
     public let isExternal: Bool
     public let isDefault: Bool
+    public let isForced: Bool
+    public let isTextSubtitleStream: Bool
+
+    let delivery: PlaybackSubtitleDelivery?
 
     public var id: Int { index }
 
     private enum CodingKeys: String, CodingKey {
-        case index = "Index", kind = "Type", codec = "Codec", displayTitle = "DisplayTitle", language = "Language"
+        case index = "Index", kind = "Type", codec = "Codec", title = "Title", displayTitle = "DisplayTitle", language = "Language"
         case width = "Width", height = "Height", bitRate = "BitRate", bitDepth = "BitDepth", videoRange = "VideoRange"
         case videoRangeType = "VideoRangeType", video3DFormat = "Video3DFormat"
-        case isExternal = "IsExternal", isDefault = "IsDefault"
+        case isExternal = "IsExternal", isDefault = "IsDefault", isForced = "IsForced"
+        case isTextSubtitleStream = "IsTextSubtitleStream", delivery = "DeliveryMethod"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -106,6 +112,7 @@ public struct MediaStreamInfo: Decodable, Identifiable, Sendable {
         index = try fields.decode(Int.self, forKey: .index)
         kind = try fields.decodeIfPresent(String.self, forKey: .kind) ?? "Unknown"
         codec = try fields.decodeIfPresent(String.self, forKey: .codec)
+        title = try fields.decodeIfPresent(String.self, forKey: .title)
         displayTitle = try fields.decodeIfPresent(String.self, forKey: .displayTitle)
         language = try fields.decodeIfPresent(String.self, forKey: .language)
         width = try fields.decodeIfPresent(Int.self, forKey: .width)
@@ -117,6 +124,11 @@ public struct MediaStreamInfo: Decodable, Identifiable, Sendable {
         video3DFormat = try fields.decodeIfPresent(String.self, forKey: .video3DFormat)
         isExternal = try fields.decodeIfPresent(Bool.self, forKey: .isExternal) ?? false
         isDefault = try fields.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        isForced = try fields.decodeIfPresent(Bool.self, forKey: .isForced) ?? false
+        let textCodecs: Set<String> = ["ass", "ssa", "srt", "subrip", "mov_text", "vtt", "webvtt", "text"]
+        isTextSubtitleStream = try fields.decodeIfPresent(Bool.self, forKey: .isTextSubtitleStream)
+            ?? (kind == "Subtitle" && codec.map { textCodecs.contains($0.lowercased()) } == true)
+        delivery = try fields.decodeIfPresent(String.self, forKey: .delivery).flatMap(PlaybackSubtitleDelivery.init)
     }
 }
 
@@ -132,6 +144,35 @@ public enum PlaybackEvent: Equatable, Sendable {
     case stop
 }
 
+public struct PlaybackTrackSelection: Equatable, Sendable {
+    public let audioStreamIndex: Int?
+    public let subtitleStreamIndex: Int?
+
+    public init(audioStreamIndex: Int?, subtitleStreamIndex: Int?) {
+        self.audioStreamIndex = audioStreamIndex
+        self.subtitleStreamIndex = subtitleStreamIndex
+    }
+}
+
+public enum PlaybackSubtitleDelivery: Equatable, Sendable {
+    case embedded
+    case external
+    case hls
+    case burned
+    case dropped
+
+    init?(_ serverValue: String) {
+        switch serverValue.lowercased() {
+        case "embed": self = .embedded
+        case "external": self = .external
+        case "hls": self = .hls
+        case "encode": self = .burned
+        case "drop": self = .dropped
+        default: return nil
+        }
+    }
+}
+
 public struct PlaybackRoute: Sendable, CustomStringConvertible, CustomReflectable {
     public let url: URL
     public let mode: PlaybackMode
@@ -139,6 +180,9 @@ public struct PlaybackRoute: Sendable, CustomStringConvertible, CustomReflectabl
     public let playSessionID: String?
     public let audioStreamIndex: Int?
     public let subtitleStreamIndex: Int?
+    public let subtitleDelivery: PlaybackSubtitleDelivery?
+    public let boundAudioStreamIndex: Int?
+    public let boundSubtitleStreamIndex: Int?
 
     public var description: String { "PlaybackRoute(\(mode.rawValue))" }
     public var customMirror: Mirror { Mirror(self, children: [:]) }

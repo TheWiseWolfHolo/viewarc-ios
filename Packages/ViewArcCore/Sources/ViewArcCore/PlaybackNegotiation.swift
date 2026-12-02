@@ -4,13 +4,29 @@ extension JellyfinClient {
     public func playbackInfo(for account: JellyfinAccount, itemID: String, sourceID: String? = nil,
                              audioStreamIndex: Int? = nil, subtitleStreamIndex: Int? = nil,
                              enableDirectPlay: Bool = true, enableDirectStream: Bool = true,
-                             startPositionTicks: Int64? = nil) async throws -> PlaybackInfo {
+                             startPositionTicks: Int64? = nil, forceCompatibility: Bool = false) async throws -> PlaybackInfo {
+        let policy: TranscodingPolicy?
+        if forceCompatibility {
+            // Jellyfin may force copy even when the route forbids it if the user cannot transcode.
+            let currentUser: PlaybackUser = try await call(["Users", "Me"], server: account.profile.server,
+                                                          token: account.accessToken, byteLimit: 256 * 1024,
+                                                          distinguishAuthorization: false)
+            guard currentUser.policy.video else { throw JellyfinError.forbidden }
+            policy = currentUser.policy
+        } else {
+            policy = nil
+        }
         let fields = PlaybackInfoRequest(userId: account.profile.userID, mediaSourceId: sourceID,
                                          audioStreamIndex: audioStreamIndex, subtitleStreamIndex: subtitleStreamIndex,
                                          enableDirectPlay: enableDirectPlay, enableDirectStream: enableDirectStream,
-                                         startTimeTicks: startPositionTicks)
-        return try await call(["Items", itemID, "PlaybackInfo"], server: account.profile.server,
-                              token: account.accessToken, method: "POST", body: fields, byteLimit: 4 * 1024 * 1024)
+                                         startTimeTicks: startPositionTicks, forceCompatibility: forceCompatibility)
+        let info: PlaybackInfo = try await call(["Items", itemID, "PlaybackInfo"], server: account.profile.server,
+                                                token: account.accessToken, method: "POST", body: fields,
+                                                byteLimit: 4 * 1024 * 1024)
+        if policy?.audio == false, info.mediaSources.contains(where: { !$0.audioStreams.isEmpty }) {
+            throw JellyfinError.forbidden
+        }
+        return info
     }
 
     public func playbackRoute(for account: JellyfinAccount, itemID: String, info: PlaybackInfo, sourceID: String? = nil,
@@ -40,18 +56,31 @@ extension JellyfinClient {
                     url = try server.apiURL(["Videos", itemID, endpoint], query: query)
                 case .remux:
                     guard let offered = source.transcodingURL,
-                          source.supportsTranscoding || source.supportsDirectStream,
-                          Self.canCopy(source, audioStreamIndex: audio, subtitleStreamIndex: subtitle) else { continue }
+                          source.supportsTranscoding || source.supportsDirectStream else { continue }
                     let negotiated = try Self.hlsURL(offered, server: server, itemID: itemID)
-                    guard let remux = Self.copyOnlyURL(negotiated) else { continue }
+                    guard let remux = Self.copyOnlyURL(negotiated, source: source,
+                                                       audioStreamIndex: audio,
+                                                       subtitleStreamIndex: subtitle) else { continue }
                     url = remux
                 case .transcode:
                     guard source.supportsTranscoding, let offered = source.transcodingURL else { continue }
                     guard allowTranscode else { throw JellyfinError.transcodingRequired }
-                    url = try Self.hlsURL(offered, server: server, itemID: itemID)
+                    let negotiated = try Self.hlsURL(offered, server: server, itemID: itemID)
+                    url = try Self.compatibilityURL(negotiated, subtitlesOff: subtitle == -1)
+                }
+                let urlFields = mode == .directPlay ? nil : HLSQuery(url: url)
+                let boundSubtitle = urlFields?.index("SubtitleStreamIndex")
+                let delivery: PlaybackSubtitleDelivery? = if subtitle == -1 || boundSubtitle == -1 {
+                    .dropped
+                } else if let urlFields {
+                    urlFields.value("SubtitleMethod").flatMap(PlaybackSubtitleDelivery.init)
+                } else {
+                    source.subtitleStreams.first { $0.index == subtitle }?.delivery
                 }
                 return PlaybackRoute(url: url, mode: mode, source: source, playSessionID: info.playSessionID,
-                                     audioStreamIndex: audio, subtitleStreamIndex: subtitle)
+                                     audioStreamIndex: audio, subtitleStreamIndex: subtitle,
+                                     subtitleDelivery: delivery, boundAudioStreamIndex: urlFields?.index("AudioStreamIndex"),
+                                     boundSubtitleStreamIndex: boundSubtitle)
             }
         }
         if !allowTranscode && candidates.contains(where: \.supportsTranscoding) {
@@ -63,6 +92,7 @@ extension JellyfinClient {
 
     public func reportPlayback(for account: JellyfinAccount, itemID: String, route: PlaybackRoute,
                                event: PlaybackEvent, positionTicks: Int64, isPaused: Bool,
+                               actualTracks: PlaybackTrackSelection? = nil,
                                failed: Bool = false) async throws {
         let path: [String]
         switch event {
@@ -70,20 +100,14 @@ extension JellyfinClient {
         case .progress: path = ["Sessions", "Playing", "Progress"]
         case .stop: path = ["Sessions", "Playing", "Stopped"]
         }
-        let body = PlaybackReport(itemId: itemID, mediaSourceId: route.source.id, playSessionId: route.playSessionID,
-                                  positionTicks: max(positionTicks, 0), isPaused: isPaused, canSeek: true,
-                                  playMethod: route.mode.rawValue, audioStreamIndex: route.audioStreamIndex,
-                                  subtitleStreamIndex: route.subtitleStreamIndex, failed: failed)
+        let body = PlaybackReport(itemId: itemID, route: route, positionTicks: positionTicks,
+                                  isPaused: isPaused, actualTracks: actualTracks, failed: failed)
         try await perform(path, server: account.profile.server, token: account.accessToken, method: "POST", body: body)
     }
 
-    private static func canCopy(_ source: MediaSourceInfo, audioStreamIndex: Int?, subtitleStreamIndex: Int?) -> Bool {
+    private static func canCopy(_ source: MediaSourceInfo, audioStreamIndex: Int?) -> Bool {
         guard !source.isRemote, let video = source.videoStream?.codec?.lowercased(),
               ["h264", "hevc"].contains(video) else { return false }
-        if let index = subtitleStreamIndex, index >= 0 {
-            // Subtitle burn-in requires a video encode. This route leaves subtitle handling to the player.
-            return false
-        }
         if source.audioStreams.isEmpty { return true }
         let audioIndex = audioStreamIndex.flatMap { $0 >= 0 ? $0 : nil }
         let chosenAudio = audioIndex.flatMap { index in source.audioStreams.first { $0.index == index } }
@@ -101,26 +125,100 @@ extension JellyfinClient {
         return resolved
     }
 
-    private static func copyOnlyURL(_ supplied: URL) -> URL? {
-        guard var url = URLComponents(url: supplied, resolvingAgainstBaseURL: false) else { return nil }
-        let query = url.queryItems ?? []
+    private static func copyOnlyURL(_ supplied: URL, source: MediaSourceInfo,
+                                    audioStreamIndex: Int?, subtitleStreamIndex: Int?) -> URL? {
+        guard let query = HLSQuery(url: supplied) else { return nil }
+        let boundAudio = query.index("AudioStreamIndex")
+        let boundSubtitle = query.index("SubtitleStreamIndex")
+        if let audioStreamIndex, let boundAudio, audioStreamIndex != boundAudio { return nil }
+        guard Self.canCopy(source, audioStreamIndex: boundAudio ?? audioStreamIndex) else { return nil }
+
+        let chosenSubtitle = subtitleStreamIndex ?? boundSubtitle
+        if let chosenSubtitle, chosenSubtitle >= 0 {
+            guard chosenSubtitle == boundSubtitle, query.value("SubtitleMethod")?.lowercased() == "hls",
+                  source.subtitleStreams.contains(where: { $0.index == chosenSubtitle && $0.isTextSubtitleStream })
+            else { return nil }
+        }
+        if subtitleStreamIndex == -1, let boundSubtitle, boundSubtitle >= 0 { return nil }
+
         let forbiddenReasons = ["bitrate", "directplayerror", "videoprofile", "videolevel", "videobitdepth", "videorangenot"]
-        for field in query {
+        for field in query.fields {
             let name = field.name.lowercased()
             let value = field.value?.lowercased() ?? ""
             if ["allowvideostreamcopy", "allowaudiostreamcopy"].contains(name), value == "false" { return nil }
+            if name == "alwaysburninsubtitlewhentranscoding", value == "true" { return nil }
+            if name == "subtitlemethod", value == "encode", let boundSubtitle, boundSubtitle >= 0 { return nil }
             if name == "transcodereasons", forbiddenReasons.contains(where: value.contains) { return nil }
         }
-        let replaced: Set<String> = ["videocodec", "audiocodec", "allowvideostreamcopy", "allowaudiostreamcopy"]
-        url.queryItems = query.filter { !replaced.contains($0.name.lowercased()) } + [
+        var replacements: [URLQueryItem] = [
             .init(name: "VideoCodec", value: "copy"), .init(name: "AudioCodec", value: "copy"),
             .init(name: "AllowVideoStreamCopy", value: "true"), .init(name: "AllowAudioStreamCopy", value: "true"),
         ]
-        return url.url
+        if subtitleStreamIndex == -1 { replacements += Self.disabledSubtitles }
+        return query.replacing(replacements)
+    }
+
+    private static let disabledSubtitles: [URLQueryItem] = [
+        .init(name: "SubtitleStreamIndex", value: "-1"),
+        .init(name: "SubtitleMethod", value: "Drop"),
+        .init(name: "EnableSubtitlesInManifest", value: "false"),
+    ]
+
+    private static func compatibilityURL(_ offered: URL, subtitlesOff: Bool) throws -> URL {
+        var replacements: [URLQueryItem] = [
+            .init(name: "VideoCodec", value: "h264"), .init(name: "AudioCodec", value: "aac"),
+            .init(name: "AllowVideoStreamCopy", value: "false"), .init(name: "AllowAudioStreamCopy", value: "false"),
+            .init(name: "EnableAutoStreamCopy", value: "false"),
+        ]
+        if subtitlesOff {
+            replacements += Self.disabledSubtitles
+            replacements.append(.init(name: "AlwaysBurnInSubtitleWhenTranscoding", value: "false"))
+        }
+        guard let url = HLSQuery(url: offered)?.replacing(replacements) else { throw JellyfinError.invalidMediaRoute }
+        return url
     }
 }
 
-private struct PlaybackInfoRequest: Encodable {
+private struct PlaybackUser: Decodable {
+    let policy: TranscodingPolicy
+
+    enum CodingKeys: String, CodingKey { case policy = "Policy" }
+}
+
+private struct TranscodingPolicy: Decodable {
+    let video: Bool
+    let audio: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case video = "EnableVideoPlaybackTranscoding", audio = "EnableAudioPlaybackTranscoding"
+    }
+}
+
+private struct HLSQuery {
+    private let components: URLComponents
+    let fields: [URLQueryItem]
+
+    init?(url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        self.components = components
+        fields = components.queryItems ?? []
+    }
+
+    func index(_ name: String) -> Int? { value(name).flatMap(Int.init) }
+
+    func value(_ name: String) -> String? {
+        fields.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
+
+    func replacing(_ replacements: [URLQueryItem]) -> URL? {
+        let names = Set(replacements.map { $0.name.lowercased() })
+        var result = components
+        result.queryItems = fields.filter { !names.contains($0.name.lowercased()) } + replacements
+        return result.url
+    }
+}
+
+struct PlaybackInfoRequest: Encodable {
     let userId: String
     let mediaSourceId: String?
     let audioStreamIndex: Int?
@@ -128,14 +226,31 @@ private struct PlaybackInfoRequest: Encodable {
     let enableDirectPlay: Bool
     let enableDirectStream: Bool
     let startTimeTicks: Int64?
+    let allowVideoStreamCopy: Bool
+    let allowAudioStreamCopy: Bool
     let enableTranscoding = true
     let autoOpenLiveStream = false
-    let deviceProfile = ApplePlaybackProfile()
+    private let deviceProfile: ApplePlaybackProfile
+
+    init(userId: String, mediaSourceId: String?, audioStreamIndex: Int?, subtitleStreamIndex: Int?,
+         enableDirectPlay: Bool, enableDirectStream: Bool, startTimeTicks: Int64?, forceCompatibility: Bool) {
+        self.userId = userId
+        self.mediaSourceId = mediaSourceId
+        self.audioStreamIndex = audioStreamIndex
+        self.subtitleStreamIndex = subtitleStreamIndex
+        self.enableDirectPlay = enableDirectPlay && !forceCompatibility
+        self.enableDirectStream = enableDirectStream && !forceCompatibility
+        self.startTimeTicks = startTimeTicks
+        allowVideoStreamCopy = !forceCompatibility
+        allowAudioStreamCopy = !forceCompatibility
+        deviceProfile = ApplePlaybackProfile(forceCompatibility: forceCompatibility)
+    }
 
     enum CodingKeys: String, CodingKey {
         case userId = "UserId", mediaSourceId = "MediaSourceId", audioStreamIndex = "AudioStreamIndex"
         case subtitleStreamIndex = "SubtitleStreamIndex", enableDirectPlay = "EnableDirectPlay"
         case enableDirectStream = "EnableDirectStream", enableTranscoding = "EnableTranscoding"
+        case allowVideoStreamCopy = "AllowVideoStreamCopy", allowAudioStreamCopy = "AllowAudioStreamCopy"
         case autoOpenLiveStream = "AutoOpenLiveStream", deviceProfile = "DeviceProfile", startTimeTicks = "StartTimeTicks"
     }
 }
@@ -148,9 +263,14 @@ private struct ApplePlaybackProfile: Encodable {
         DirectPlayProfile(container: "mp4,m4v,mov", type: "Video", videoCodec: "h264,hevc",
                           audioCodec: "aac,ac3,eac3,alac,mp3,pcm_s16le,pcm_s24le"),
     ]
-    let transcodingProfiles = [TranscodingProfile()]
+    let transcodingProfiles: [TranscodingProfile]
     let subtitleProfiles = [SubtitleProfile(format: "mov_text", method: "Embed"),
                             SubtitleProfile(format: "webvtt", method: "Hls")]
+
+    init(forceCompatibility: Bool) {
+        transcodingProfiles = [TranscodingProfile(videoCodec: forceCompatibility ? "h264" : "h264,hevc",
+                                                   audioCodec: forceCompatibility ? "aac" : "aac,ac3,eac3")]
+    }
 
     enum CodingKeys: String, CodingKey {
         case name = "Name", maxStreamingBitrate = "MaxStreamingBitrate", maxStaticBitrate = "MaxStaticBitrate"
@@ -175,13 +295,15 @@ private struct TranscodingProfile: Encodable {
     let protocolName = "hls"
     let type = "Video"
     let context = "Streaming"
-    let videoCodec = "h264,hevc"
-    let audioCodec = "aac,ac3,eac3"
+    let videoCodec: String
+    let audioCodec: String
     let minSegments = 1
+    let enableSubtitlesInManifest = true
 
     enum CodingKeys: String, CodingKey {
         case container = "Container", protocolName = "Protocol", type = "Type", context = "Context"
         case videoCodec = "VideoCodec", audioCodec = "AudioCodec", minSegments = "MinSegments"
+        case enableSubtitlesInManifest = "EnableSubtitlesInManifest"
     }
 }
 
@@ -192,17 +314,32 @@ private struct SubtitleProfile: Encodable {
     enum CodingKeys: String, CodingKey { case format = "Format", method = "Method" }
 }
 
-private struct PlaybackReport: Encodable {
+struct PlaybackReport: Encodable {
     let itemId: String
     let mediaSourceId: String
     let playSessionId: String?
     let positionTicks: Int64
     let isPaused: Bool
-    let canSeek: Bool
+    let canSeek = true
     let playMethod: String
     let audioStreamIndex: Int?
     let subtitleStreamIndex: Int?
     let failed: Bool
+
+    init(itemId: String, route: PlaybackRoute, positionTicks: Int64, isPaused: Bool,
+         actualTracks: PlaybackTrackSelection?, failed: Bool) {
+        let tracks = actualTracks ?? PlaybackTrackSelection(audioStreamIndex: route.audioStreamIndex,
+                                                            subtitleStreamIndex: route.subtitleStreamIndex)
+        self.itemId = itemId
+        mediaSourceId = route.source.id
+        playSessionId = route.playSessionID
+        self.positionTicks = max(positionTicks, 0)
+        self.isPaused = isPaused
+        playMethod = route.mode.rawValue
+        audioStreamIndex = tracks.audioStreamIndex
+        subtitleStreamIndex = tracks.subtitleStreamIndex
+        self.failed = failed
+    }
 
     enum CodingKeys: String, CodingKey {
         case itemId = "ItemId", mediaSourceId = "MediaSourceId", playSessionId = "PlaySessionId"
