@@ -220,12 +220,31 @@ final class RelayTransfer: @unchecked Sendable {
             onMilestone(.cachedRedirect)
             task = upstream.start(makeAnonymousRequest(url), for: self, anonymous: true)
         } else {
-            task = upstream.start(makeRequest(remote), for: self)
+            let request = makeRequest(remote)
+            if allowsExternalRedirect { recordDirectRequest(request) }
+            task = upstream.start(request, for: self)
         }
         watchClientInput()
     }
 
     private var requestedRange: String? { sentHeader ? resume?.range : byteRange }
+
+    private func recordDirectRequest(_ request: URLRequest) {
+        guard let method = request.httpMethod, method == "GET" || method == "HEAD",
+              let url = request.url else { return }
+        let parts = url.pathComponents.suffix(3)
+        let endpoint = url.lastPathComponent.lowercased()
+        guard parts.count == 3, parts.first?.lowercased() == "videos",
+              ["stream", "stream.mp4", "stream.m4v", "stream.mov"].contains(endpoint) else { return }
+        let itemID = parts[parts.index(after: parts.startIndex)]
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let mediaSourceID = query.first { $0.name.caseInsensitiveCompare("MediaSourceId") == .orderedSame }?.value
+        let source = mediaSourceID.map {
+            $0.caseInsensitiveCompare(itemID) == .orderedSame ? "片源 ID 与条目 ID 相同" : "片源 ID 与条目 ID 不同"
+        } ?? "未指定片源 ID"
+        let range = request.value(forHTTPHeaderField: "Range") ?? "无"
+        onMilestone(.directRequest(method: method, summary: "\(method) /\(endpoint) · Range \(range) · \(source)"))
+    }
 
     private func makeAnonymousRequest(_ url: URL) -> URLRequest {
         ExternalMediaRedirect.request(to: url, method: method, byteRange: requestedRange)

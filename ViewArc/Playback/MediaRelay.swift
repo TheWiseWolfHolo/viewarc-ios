@@ -6,7 +6,10 @@ import ViewArcPlaybackCore
 // The player sees only local, per-session URLs. The relay owns every authenticated request.
 final class MediaRelay: @unchecked Sendable {
     enum RelayError: Error { case unauthorizedTarget, listener, targetLimit }
-    enum Milestone { case requested, responded, payload, rangeIgnored, cachedRedirect, resigned, resumed }
+    enum Milestone {
+        case requested, responded, payload, rangeIgnored, cachedRedirect, resigned, resumed
+        case directRequest(method: String, summary: String)
+    }
     struct Binding: Sendable { let url: URL; let reconnected: Bool }
 
     private let queue = DispatchQueue(label: "app.viewarc.media-relay")
@@ -31,6 +34,8 @@ final class MediaRelay: @unchecked Sendable {
     private var closed = false
     private var connectionCount = 0
     private var requestCount = 0
+    private var firstDirectRequest: String?
+    private var firstDirectGET: String?
     private var responseCount = 0
     private var payloadCount = 0
     private var ignoredRanges = 0
@@ -154,7 +159,12 @@ final class MediaRelay: @unchecked Sendable {
                 if self.cacheHits + self.resignCount + self.resumeCount > 0 {
                     details += " · 直链缓存 \(self.cacheHits) · 重签 \(self.resignCount) · 续传 \(self.resumeCount)"
                 }
-                continuation.resume(returning: self.ignoredRanges == 0 ? details : "\(details) · 未获分段响应 \(self.ignoredRanges)")
+                if self.ignoredRanges > 0 { details += " · 未获分段响应 \(self.ignoredRanges)" }
+                if let first = self.firstDirectRequest {
+                    details += "\n原片请求 \(first)"
+                    if let get = self.firstDirectGET, get != first { details += " · 首次 \(get)" }
+                }
+                continuation.resume(returning: details)
             }
         }
     }
@@ -162,6 +172,9 @@ final class MediaRelay: @unchecked Sendable {
     private func count(_ milestone: Milestone) {
         switch milestone {
         case .requested: requestCount += 1
+        case let .directRequest(method, summary):
+            if firstDirectRequest == nil { firstDirectRequest = summary }
+            if method == "GET", firstDirectGET == nil { firstDirectGET = summary }
         case .responded: responseCount += 1
         case .payload: payloadCount += 1
         case .rangeIgnored: ignoredRanges += 1
