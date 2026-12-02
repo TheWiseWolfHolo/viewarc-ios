@@ -1,0 +1,145 @@
+import Foundation
+
+public struct PlaybackInfo: Decodable, Sendable, CustomStringConvertible, CustomReflectable {
+    public let mediaSources: [MediaSourceInfo]
+    public let playSessionID: String?
+    public let errorCode: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case mediaSources = "MediaSources", playSessionID = "PlaySessionId", errorCode = "ErrorCode"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        mediaSources = try fields.decodeIfPresent([MediaSourceInfo].self, forKey: .mediaSources) ?? []
+        playSessionID = try fields.decodeIfPresent(String.self, forKey: .playSessionID)
+        errorCode = try fields.decodeIfPresent(String.self, forKey: .errorCode)
+    }
+
+    public var description: String { "PlaybackInfo" }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+public struct MediaSourceInfo: Decodable, Identifiable, Sendable, CustomStringConvertible, CustomReflectable {
+    public let id: String
+    public let name: String?
+    public let container: String?
+    public let bitrate: Int?
+    public let runtimeTicks: Int64?
+    public let video3DFormat: String?
+    public let mediaStreams: [MediaStreamInfo]
+    public let defaultAudioStreamIndex: Int?
+    public let defaultSubtitleStreamIndex: Int?
+    public let supportsDirectPlay: Bool
+    public let supportsDirectStream: Bool
+    public let supportsTranscoding: Bool
+    let requiresOpening: Bool
+    let isRemote: Bool
+    let videoType: String?
+    let transcodingURL: String?
+
+    public var videoStream: MediaStreamInfo? { mediaStreams.first { $0.kind == "Video" } }
+    public var audioStreams: [MediaStreamInfo] { mediaStreams.filter { $0.kind == "Audio" } }
+    public var subtitleStreams: [MediaStreamInfo] { mediaStreams.filter { $0.kind == "Subtitle" } }
+
+    private enum CodingKeys: String, CodingKey {
+        case id = "Id", name = "Name", container = "Container", bitrate = "Bitrate", runtimeTicks = "RunTimeTicks"
+        case video3DFormat = "Video3DFormat", mediaStreams = "MediaStreams"
+        case defaultAudioStreamIndex = "DefaultAudioStreamIndex", defaultSubtitleStreamIndex = "DefaultSubtitleStreamIndex"
+        case supportsDirectPlay = "SupportsDirectPlay", supportsDirectStream = "SupportsDirectStream"
+        case supportsTranscoding = "SupportsTranscoding", requiresOpening = "RequiresOpening", isRemote = "IsRemote"
+        case videoType = "VideoType", transcodingURL = "TranscodingUrl"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        guard !id.isEmpty, id.utf8.count <= 128 else { throw JellyfinError.invalidResponse }
+        name = try fields.decodeIfPresent(String.self, forKey: .name)
+        container = try fields.decodeIfPresent(String.self, forKey: .container)
+        bitrate = try fields.decodeIfPresent(Int.self, forKey: .bitrate)
+        runtimeTicks = try fields.decodeIfPresent(Int64.self, forKey: .runtimeTicks)
+        video3DFormat = try fields.decodeIfPresent(String.self, forKey: .video3DFormat)
+        mediaStreams = try fields.decodeIfPresent([MediaStreamInfo].self, forKey: .mediaStreams) ?? []
+        defaultAudioStreamIndex = try fields.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex)
+        defaultSubtitleStreamIndex = try fields.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
+        supportsDirectPlay = try fields.decodeIfPresent(Bool.self, forKey: .supportsDirectPlay) ?? false
+        supportsDirectStream = try fields.decodeIfPresent(Bool.self, forKey: .supportsDirectStream) ?? false
+        supportsTranscoding = try fields.decodeIfPresent(Bool.self, forKey: .supportsTranscoding) ?? false
+        requiresOpening = try fields.decodeIfPresent(Bool.self, forKey: .requiresOpening) ?? false
+        isRemote = try fields.decodeIfPresent(Bool.self, forKey: .isRemote) ?? false
+        videoType = try fields.decodeIfPresent(String.self, forKey: .videoType)
+        transcodingURL = try fields.decodeIfPresent(String.self, forKey: .transcodingURL)
+    }
+
+    public var description: String { "MediaSourceInfo" }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+public struct MediaStreamInfo: Decodable, Identifiable, Sendable {
+    public let index: Int
+    public let kind: String
+    public let codec: String?
+    public let displayTitle: String?
+    public let language: String?
+    public let width: Int?
+    public let height: Int?
+    public let bitRate: Int?
+    public let bitDepth: Int?
+    public let videoRange: String?
+    public let videoRangeType: String?
+    public let video3DFormat: String?
+    public let isExternal: Bool
+    public let isDefault: Bool
+
+    public var id: Int { index }
+
+    private enum CodingKeys: String, CodingKey {
+        case index = "Index", kind = "Type", codec = "Codec", displayTitle = "DisplayTitle", language = "Language"
+        case width = "Width", height = "Height", bitRate = "BitRate", bitDepth = "BitDepth", videoRange = "VideoRange"
+        case videoRangeType = "VideoRangeType", video3DFormat = "Video3DFormat"
+        case isExternal = "IsExternal", isDefault = "IsDefault"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        index = try fields.decode(Int.self, forKey: .index)
+        kind = try fields.decodeIfPresent(String.self, forKey: .kind) ?? "Unknown"
+        codec = try fields.decodeIfPresent(String.self, forKey: .codec)
+        displayTitle = try fields.decodeIfPresent(String.self, forKey: .displayTitle)
+        language = try fields.decodeIfPresent(String.self, forKey: .language)
+        width = try fields.decodeIfPresent(Int.self, forKey: .width)
+        height = try fields.decodeIfPresent(Int.self, forKey: .height)
+        bitRate = try fields.decodeIfPresent(Int.self, forKey: .bitRate)
+        bitDepth = try fields.decodeIfPresent(Int.self, forKey: .bitDepth)
+        videoRange = try fields.decodeIfPresent(String.self, forKey: .videoRange)
+        videoRangeType = try fields.decodeIfPresent(String.self, forKey: .videoRangeType)
+        video3DFormat = try fields.decodeIfPresent(String.self, forKey: .video3DFormat)
+        isExternal = try fields.decodeIfPresent(Bool.self, forKey: .isExternal) ?? false
+        isDefault = try fields.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    }
+}
+
+public enum PlaybackMode: String, CaseIterable, Hashable, Sendable {
+    case directPlay = "DirectPlay"
+    case remux = "DirectStream"
+    case transcode = "Transcode"
+}
+
+public enum PlaybackEvent: Equatable, Sendable {
+    case start
+    case progress
+    case stop
+}
+
+public struct PlaybackRoute: Sendable, CustomStringConvertible, CustomReflectable {
+    public let url: URL
+    public let mode: PlaybackMode
+    public let source: MediaSourceInfo
+    public let playSessionID: String?
+    public let audioStreamIndex: Int?
+    public let subtitleStreamIndex: Int?
+
+    public var description: String { "PlaybackRoute(\(mode.rawValue))" }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
