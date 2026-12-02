@@ -49,7 +49,12 @@ indirect enum TranslationJSONValue: Codable, Equatable, Sendable {
 
 public struct TranslationRequestOptions: Codable, Equatable, Sendable {
     public struct InvalidField: LocalizedError, Sendable {
-        public var errorDescription: String? { "当前接口的请求参数含有不支持的字段或数值。" }
+        let path: String?
+
+        public var errorDescription: String? {
+            if let path { return "请检查 \(path) 的字段和数值。" }
+            return "请求 JSON 含有当前接口不支持的字段。"
+        }
     }
 
     public static let defaultOptions = TranslationRequestOptions(fields: [:])
@@ -96,33 +101,40 @@ public struct TranslationRequestOptions: Codable, Equatable, Sendable {
         case decimal(ClosedRange<Double>), integer(ClosedRange<Double>)
         case choice(Set<String>), object([String: Rule])
 
-        func accepts(_ value: TranslationJSONValue) -> Bool {
+        func validate(_ value: TranslationJSONValue, at path: String) throws {
             switch (self, value) {
             case (.boolean, .boolean), (.thinking, .null):
-                return true
-            case (.decimal(let range), .number(let number)):
-                return number.isFinite && range.contains(number)
-            case (.integer(let range), .number(let number)):
-                return number.isFinite && range.contains(number) && number.rounded() == number
-            case (.choice(let values), .string(let string)):
-                return values.contains(string)
-            case (.iso639Language, .string(let string)):
-                return string.utf8.count == 2 && string.utf8.allSatisfy { (97...122).contains($0) }
+                return
+            case (.decimal(let range), .number(let number)) where number.isFinite && range.contains(number):
+                return
+            case (.integer(let range), .number(let number))
+                where number.isFinite && range.contains(number) && number.rounded() == number:
+                return
+            case (.choice(let values), .string(let string)) where values.contains(string):
+                return
+            case (.iso639Language, .string(let string))
+                where string.utf8.count == 2 && string.utf8.allSatisfy({ (97...122).contains($0) }):
+                return
             case (.object(let rules), .object(let fields)):
-                return (try? TranslationRequestOptions.validate(fields, using: rules)) != nil
-            case (.thinking, .object(let fields)):
+                try TranslationRequestOptions.validate(fields, using: rules, path: path)
+            case (.thinking, .object(let fields)) where fields.count == 1:
                 let rules: [String: Rule] = [
                     "thinkingLevel": .choice(["THINKING_LEVEL_UNSPECIFIED", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]),
                     "thinkingBudget": .integer(-1...32_768),
                 ]
-                return fields.count == 1 && (try? TranslationRequestOptions.validate(fields, using: rules)) != nil
+                try TranslationRequestOptions.validate(fields, using: rules, path: path)
             default:
-                return false
+                throw InvalidField(path: path)
             }
         }
     }
 
-    private static func validate(_ fields: [String: TranslationJSONValue], using rules: [String: Rule]) throws {
-        guard fields.allSatisfy({ rules[$0.key]?.accepts($0.value) == true }) else { throw InvalidField() }
+    private static func validate(_ fields: [String: TranslationJSONValue], using rules: [String: Rule],
+                                 path: String? = nil) throws {
+        for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
+            guard let rule = rules[key] else { throw InvalidField(path: path) }
+            let fieldPath = path.map { "\($0).\(key)" } ?? key
+            try rule.validate(value, at: fieldPath)
+        }
     }
 }

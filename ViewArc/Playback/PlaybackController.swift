@@ -561,7 +561,7 @@ final class PlaybackController {
         do {
             let playback = try MPVPlayback(localURL: localMediaURL, resume: resume, rate: rate,
                                            stream: currentInput?.route.source.videoStream, layer: layer,
-                                           shader: shader, projection: projection, settings: vrSettings, startingDisplayFPS: displayFPS,
+                                           shader: shader, projection: projection, startingDisplayFPS: displayFPS,
                                            extendedDisplay: extendedDisplay, wideDisplay: wideDisplay)
             mpvPlayback = playback
             if volume != 1 { playback.setProperty("volume", String(volume * 100)) }
@@ -579,7 +579,7 @@ final class PlaybackController {
 
     func updateMPVProjection(_ projection: MPVProjection, generation: Int, timestamp: CFTimeInterval) {
         guard generation == transportGeneration else { return }
-        mpvPlayback?.updateProjection(projection, settings: vrSettings, timestamp: timestamp)
+        mpvPlayback?.updateProjection(projection, timestamp: timestamp)
     }
 
     func updateMPVRefreshRate(_ fps: Int, generation: Int) {
@@ -1602,6 +1602,7 @@ final class PlaybackController {
         let adjusted = volume * translationGain
         player.volume = adjusted
         mpvPlayback?.setProperty("volume", String(adjusted * 100))
+        aiTranslation.setVolume(volume)
     }
 
     func reloadSubtitleEncoding() async {

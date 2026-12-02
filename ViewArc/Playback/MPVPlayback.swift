@@ -208,17 +208,17 @@ final class MPVPlayback {
     var currentSubtitleText: String { state.subtitleText }
 
     init(localURL: URL, resume: Double, rate: Float, stream: MediaStreamInfo?, layer: CAMetalLayer,
-         shader: URL, projection: MPVProjection, settings: VRSettings, startingDisplayFPS: Int,
+         shader: URL, projection: MPVProjection, startingDisplayFPS: Int,
          extendedDisplay: Bool = true, wideDisplay: Bool = true) throws {
         guard let handle = mpv_create() else { throw Failure(code: -1) }
         client = Client(handle: handle, layer: layer, wakeSignal: WakeSignal())
         sourceWidth = stream?.width.map { Int64($0) }
         sourceHeight = stream?.height.map { Int64($0) }
         self.shader = shader
-        let projectionEnabled = settings.usesMetal
+        let projectionEnabled = projection.settings.usesMetal
         self.projectionEnabled = projectionEnabled
         displayFPS = startingDisplayFPS
-        planeAlignment = PlaneAlignment(settings: settings)
+        planeAlignment = PlaneAlignment(settings: projection.settings)
         self.extendedDisplay = extendedDisplay
         self.wideDisplay = wideDisplay
         lastProjection = projection
@@ -306,9 +306,9 @@ final class MPVPlayback {
         mpv_set_wakeup_callback(handle, Self.wakeup, Unmanaged.passUnretained(wakeSignal).toOpaque())
     }
 
-    func updateProjection(_ projection: MPVProjection, settings: VRSettings, timestamp: CFTimeInterval) {
-        let enabled = settings.usesMetal
-        let alignment = PlaneAlignment(settings: settings)
+    func updateProjection(_ projection: MPVProjection, timestamp: CFTimeInterval) {
+        let enabled = projection.settings.usesMetal
+        let alignment = PlaneAlignment(settings: projection.settings)
         if planeAlignment != alignment {
             planeAlignment = alignment
             fullSizeVideoPlanes = supportsFullSizePlanes()

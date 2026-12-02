@@ -120,7 +120,7 @@ struct ServerLoginView: View {
                                 Text(server.name.isEmpty ? "Jellyfin" : server.name).font(.subheadline.weight(.semibold))
                                 Text(server.address.url.absoluteString).font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
                             }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).disabled(operation != nil)
                     }
                 }
 

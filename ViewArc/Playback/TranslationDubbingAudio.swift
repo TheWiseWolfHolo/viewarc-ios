@@ -14,36 +14,34 @@ final class TranslationDubbingAudio: @unchecked Sendable {
     }
 
     private let audioQueue = DispatchQueue(label: "app.viewarc.translation-audio", qos: .userInitiated)
-    private let onEvent: @Sendable (UInt64, Event) -> Void
+    private let onEvent: @Sendable (Event) -> Void
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var format: AVAudioFormat?
-    private var activeSession: UInt64?
-    private var outputGeneration: UInt64 = 0
     private var pending: [Chunk] = []
     private var scheduledCount = 0
     private var scheduledThrough = 0.0
     private var position = 0.0
-    private var allowed = false
+    private var volume: Float = 1
+    private var stopped = false
 
-    init(onEvent: @escaping @Sendable (UInt64, Event) -> Void) { self.onEvent = onEvent }
+    init(onEvent: @escaping @Sendable (Event) -> Void) { self.onEvent = onEvent }
 
-    func update(session: UInt64, position: Double, allowed: Bool) {
+    func update(position: Double, volume: Float) {
         audioQueue.async {
-            if self.activeSession != session {
-                self.resetOutput()
-                self.activeSession = session
-            }
+            guard !self.stopped else { return }
             self.position = position
-            if self.allowed && !allowed { self.resetOutput() }
-            self.allowed = allowed
+            if self.volume != volume {
+                self.volume = volume
+                self.node?.volume = volume
+            }
             self.deliver()
         }
     }
 
-    func enqueue(_ pcm: Data, at position: Double, session: UInt64) {
+    func enqueue(_ pcm: Data, at position: Double) {
         audioQueue.async {
-            guard session == self.activeSession, self.allowed, pcm.count >= 2, pcm.count <= 96_000,
+            guard !self.stopped, pcm.count >= 2,
                   pcm.count.isMultiple(of: 2), position.isFinite else { return }
             let chunk = Chunk(pcm: pcm, time: position)
             guard chunk.end > self.position, position <= self.position + 6, self.pending.count < 60 else { return }
@@ -53,18 +51,13 @@ final class TranslationDubbingAudio: @unchecked Sendable {
     }
 
     func stop() {
-        audioQueue.async {
-            self.resetOutput()
-            self.activeSession = nil
-            self.allowed = false
-        }
+        audioQueue.async { self.stopOutput() }
     }
 
-    private func resetOutput() {
-        outputGeneration &+= 1
+    private func stopOutput() {
+        guard !stopped else { return }
+        stopped = true
         pending.removeAll()
-        scheduledCount = 0
-        scheduledThrough = 0
         node?.stop()
         engine?.stop()
         engine = nil
@@ -73,7 +66,7 @@ final class TranslationDubbingAudio: @unchecked Sendable {
     }
 
     private func deliver() {
-        guard let session = activeSession, allowed, position.isFinite else { return }
+        guard position.isFinite else { return }
         while let next = pending.first, next.time <= position + 0.08 {
             pending.removeFirst()
             let start = max(position, scheduledThrough, next.time)
@@ -81,9 +74,8 @@ final class TranslationDubbingAudio: @unchecked Sendable {
             if engine == nil {
                 do { try configureOutput() }
                 catch {
-                    resetOutput()
-                    allowed = false
-                    onEvent(session, .unavailable)
+                    stopOutput()
+                    onEvent(.unavailable)
                     return
                 }
             }
@@ -99,18 +91,17 @@ final class TranslationDubbingAudio: @unchecked Sendable {
                     data[index] = Float(Int16(bitPattern: UInt16(littleEndian: bits))) / 32_768
                 }
             }
-            let generation = outputGeneration
             scheduledThrough = next.end
             scheduledCount += 1
             node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 self?.audioQueue.async { [weak self] in
-                    guard let self, self.outputGeneration == generation, self.activeSession == session else { return }
+                    guard let self, !self.stopped else { return }
                     self.scheduledCount -= 1
-                    if self.scheduledCount == 0 { self.onEvent(session, .drained) }
+                    if self.scheduledCount == 0 { self.onEvent(.drained) }
                 }
             }
             if !node.isPlaying { node.play() }
-            if scheduledCount == 1 { onEvent(session, .started) }
+            if scheduledCount == 1 { onEvent(.started) }
         }
     }
 
@@ -120,6 +111,7 @@ final class TranslationDubbingAudio: @unchecked Sendable {
         }
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
+        node.volume = volume
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
         engine.prepare()

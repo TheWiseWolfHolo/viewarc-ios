@@ -8,7 +8,7 @@ final class RelayByteCache: @unchecked Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .unsupportedTransport: "当前媒体流无法从原片缓冲提取音频。"
+            case .unsupportedTransport: "AI 翻译需要单文件直放，当前串流无法预读音频。"
             case .unavailableBytes: "原片缓冲没有这段音频需要的媒体字节。"
             case .changedRepresentation: "原片响应不再对应同一文件，已停止读取音频。"
             }

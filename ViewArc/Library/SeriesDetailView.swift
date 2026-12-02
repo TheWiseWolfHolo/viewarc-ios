@@ -117,6 +117,10 @@ struct SeriesDetailView: View {
             } else if let first = seasons.first(where: { ($0.indexNumber ?? 0) > 0 }) ?? seasons.first {
                 seasonID = first.id
             } else {
+                if seasonID != nil {
+                    seasonID = nil
+                    episodes = []
+                }
                 await loadEpisodes(nil)
             }
         } catch is CancellationError { return }
@@ -137,7 +141,7 @@ struct SeriesDetailView: View {
             let entries = try await model.client.episodes(for: account, seriesID: item.id, seasonID: requested)
             guard !Task.isCancelled, model.isCurrent(account), requested == seasonID, episodeRequest == id else { return }
             model.userData.reconcile(entries, account: account, since: revision)
-            episodes = ordered(entries)
+            episodes = ordered(entries, bySeason: requested == nil)
         } catch is CancellationError { return }
         catch {
             guard !Task.isCancelled, model.isCurrent(account), requested == seasonID, episodeRequest == id else { return }
@@ -145,8 +149,13 @@ struct SeriesDetailView: View {
         }
     }
 
-    private func ordered(_ entries: [MediaItem]) -> [MediaItem] {
+    private func ordered(_ entries: [MediaItem], bySeason: Bool = false) -> [MediaItem] {
         entries.enumerated().sorted {
+            if bySeason {
+                let leftSeason = $0.element.parentIndexNumber ?? Int.max
+                let rightSeason = $1.element.parentIndexNumber ?? Int.max
+                if leftSeason != rightSeason { return leftSeason < rightSeason }
+            }
             let left = $0.element.indexNumber ?? Int.max
             let right = $1.element.indexNumber ?? Int.max
             return left == right ? $0.offset < $1.offset : left < right

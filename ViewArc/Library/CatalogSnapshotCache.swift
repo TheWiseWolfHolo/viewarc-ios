@@ -13,6 +13,7 @@ final class CatalogSnapshotCache {
     struct Directory {
         let items: [MediaItem]
         let offset: Int?
+        let totalCount: Int?
         let invalidItemCount: Int
     }
 

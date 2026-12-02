@@ -23,6 +23,7 @@ final class AITranslationProfileSync {
     private struct Link: Codable {
         var destination: AITranslationSyncDestination
         var sharedRevision: String?
+        var needsResolution: Bool?
         var automatic = false
     }
 
@@ -30,6 +31,7 @@ final class AITranslationProfileSync {
     private static let storageKey = "viewarc.ai-profile-sync.v1"
     private let transport = AITranslationSyncTransport()
     private var link: Link?
+    private var editingPreferences: Set<UUID> = []
     private(set) var busy = false
     private(set) var status: Status = .firstChoice
     private(set) var appliedVersion: UInt64 = 0
@@ -39,14 +41,17 @@ final class AITranslationProfileSync {
         if let data = UserDefaults.standard.data(forKey: Self.storageKey),
            let stored = try? JSONDecoder().decode(Link.self, from: data) {
             link = stored
-            status = stored.sharedRevision == nil ? .firstChoice : .ready
+            if stored.needsResolution == true { status = .conflict }
+            else { status = stored.sharedRevision == nil ? .firstChoice : .ready }
         }
     }
 
     var destination: AITranslationSyncDestination? { link?.destination }
     var hasSharedVersion: Bool { link?.sharedRevision != nil }
+    var needsResolution: Bool { link?.needsResolution == true }
     var isAutomatic: Bool { link?.automatic == true }
-    var shouldWatch: Bool { isAutomatic && hasSharedVersion && status != .conflict }
+    var hasPendingPreferences: Bool { !editingPreferences.isEmpty }
+    var shouldWatch: Bool { isAutomatic && hasSharedVersion && !needsResolution }
 
     func setAutomatic(_ value: Bool) {
         guard !busy, hasSharedVersion else { return }
@@ -55,6 +60,11 @@ final class AITranslationProfileSync {
     }
 
     func preferencesDidChange() { preferenceVersion &+= 1 }
+
+    func setPendingPreferences(_ pending: Bool, editor: UUID) {
+        if pending { editingPreferences.insert(editor) }
+        else { editingPreferences.remove(editor) }
+    }
 
     func linkFiles(_ folder: URL) async {
         guard !busy, link == nil else { return }
@@ -107,8 +117,8 @@ final class AITranslationProfileSync {
     }
 
     func synchronize(_ action: Action) async {
-        guard !busy, let link else { return }
-        if case .reconcile = action, link.sharedRevision == nil { return }
+        guard !busy, !hasPendingPreferences, let link else { return }
+        if case .reconcile = action, link.sharedRevision == nil || needsResolution { return }
         busy = true
         defer { busy = false }
         do {
@@ -116,13 +126,23 @@ final class AITranslationProfileSync {
             let starting = AITranslationPreferences.load()
             let remote = try await transport.read(link.destination)
             try Task.checkCancellation()
-            let remotePreferences = try remote.map { try AITranslationProfile.decode($0.data) }
-            let remoteRevision = try remotePreferences.map(Self.revision)
+            let remotePreferences: AITranslationPreferences?
+            let remoteRevision: String?
+            do {
+                remotePreferences = try remote.map { try AITranslationProfile.decode($0.data) }
+                remoteRevision = try remotePreferences.map(Self.revision)
+            } catch {
+                throw AITranslationSyncFailure.remoteProfile
+            }
+            guard !hasPendingPreferences, AITranslationPreferences.load() == starting else {
+                if case .reconcile = action { return }
+                throw AITranslationSyncFailure.localChanged
+            }
 
             switch action {
             case .download:
                 guard let remotePreferences, let remoteRevision else { throw AITranslationSyncFailure.missing }
-                try apply(remotePreferences, replacing: starting, revision: remoteRevision)
+                try apply(remotePreferences, revision: remoteRevision)
             case .upload:
                 let localData = try AITranslationProfile.encode(starting)
                 let localRevision = AITranslationSyncTransport.fingerprint(localData)
@@ -138,12 +158,12 @@ final class AITranslationProfileSync {
                 if localRevision == remoteRevision {
                     didSynchronize(revision: localRevision)
                 } else if localRevision == sharedRevision {
-                    try apply(remotePreferences, replacing: starting, revision: remoteRevision)
+                    try apply(remotePreferences, revision: remoteRevision)
                 } else if remoteRevision == sharedRevision {
                     try await transport.write(localData, to: link.destination, replacing: remote)
                     didSynchronize(revision: localRevision)
                 } else {
-                    status = .conflict
+                    markConflict()
                 }
             }
         } catch is CancellationError {
@@ -159,21 +179,26 @@ final class AITranslationProfileSync {
         persistLink()
     }
 
-    private func apply(_ next: AITranslationPreferences, replacing previous: AITranslationPreferences, revision: String) throws {
-        guard AITranslationPreferences.load() == previous else { throw AITranslationSyncFailure.changed }
-        if next != previous {
-            next.save()
-            appliedVersion &+= 1
-        }
+    private func apply(_ next: AITranslationPreferences, revision: String) throws {
+        if try next.save() { appliedVersion &+= 1 }
         didSynchronize(revision: revision)
     }
 
     private func didSynchronize(revision: String) {
-        if link?.sharedRevision != revision {
+        if link?.sharedRevision != revision || needsResolution {
             link?.sharedRevision = revision
+            link?.needsResolution = nil
             persistLink()
         }
         status = .ready
+    }
+
+    private func markConflict() {
+        if !needsResolution {
+            link?.needsResolution = true
+            persistLink()
+        }
+        status = .conflict
     }
 
     private static func revision(_ preferences: AITranslationPreferences) throws -> String {
@@ -194,7 +219,7 @@ final class AITranslationProfileSync {
             return
         }
         let failure = (error as? AITranslationSyncFailure) ?? .profile
-        if case .changed = failure { status = .conflict }
+        if case .changed = failure { markConflict() }
         else { status = .error(failure.localizedDescription) }
     }
 }

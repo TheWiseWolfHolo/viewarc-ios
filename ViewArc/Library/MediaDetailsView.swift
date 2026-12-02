@@ -275,17 +275,18 @@ struct MediaDetailsView: View {
         if !entries.isEmpty {
             ArcSectionHeader(title: "分段影片")
             ScrollView(.horizontal) {
-                LazyHStack(spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(entries) { entry in
                         let seconds = position(for: entry.item)
+                        let duration = entry.item.runtimeTicks.flatMap { $0 > 0 ? Double($0) / 10_000_000 : nil }
                         Button {
                             let attempt = entry.id == item.id ? initialAttempt(at: seconds)
                                 : PlaybackAttempt(sourceID: entry.sourceID, audioIndex: nil, subtitleIndex: nil, position: seconds, mode: nil)
                             beginPlayback(attempt, media: entry.item, part: entry.partContext)
                         } label: {
                             ArcContinueCard(title: entry.subtitle ?? entry.title,
-                                            remaining: entry.item.runtimeTicks.flatMap { $0 > 0 ? arcTime(Double($0) / 10_000_000) : nil },
-                                            progress: seconds / max(1, Double(entry.item.runtimeTicks ?? 0) / 10_000_000)) {
+                                            remaining: duration.map(arcTime),
+                                            progress: duration.map { seconds / $0 }) {
                                 MediaArtwork(model: model, account: account, item: entry.item, ratio: 16 / 9,
                                              preferred: [.thumb, .backdrop, .primary])
                             }.frame(width: 174)

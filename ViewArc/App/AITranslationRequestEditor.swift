@@ -25,15 +25,17 @@ struct AITranslationProfileDocument: FileDocument {
 struct AITranslationRequestEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String
+    @State private var originalOptions: TranslationRequestOptions
     @State private var showingImporter = false
     @State private var issue: String?
     let slot: AITranslationPreferences.Slot
-    let apply: (TranslationRequestOptions) throws -> Void
+    let apply: (TranslationRequestOptions, TranslationRequestOptions) throws -> Void
 
     init(slot: AITranslationPreferences.Slot, options: TranslationRequestOptions,
-         apply: @escaping (TranslationRequestOptions) throws -> Void) {
+         apply: @escaping (TranslationRequestOptions, TranslationRequestOptions) throws -> Void) {
         self.slot = slot
         self.apply = apply
+        _originalOptions = State(initialValue: options)
         let data = (try? AITranslationProfile.encodeRequest(options)) ?? Data("{}".utf8)
         _draft = State(initialValue: String(decoding: data, as: UTF8.self))
     }
@@ -74,7 +76,7 @@ struct AITranslationRequestEditor: View {
     private func save() {
         do {
             let options = try AITranslationProfile.decodeRequest(Data(draft.utf8), for: slot)
-            try apply(options)
+            try apply(options, originalOptions)
             dismiss()
         } catch {
             issue = translationErrorMessage(error)

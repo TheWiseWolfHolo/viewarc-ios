@@ -2,7 +2,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct AITranslationSyncSettingsView: View {
-    @Binding var preferences: AITranslationPreferences
     @State private var sync = AITranslationProfileSync.shared
     @State private var choosingFolder = false
     @State private var setup: Setup?
@@ -35,22 +34,26 @@ struct AITranslationSyncSettingsView: View {
         }
     }
 
+    private var requiresChoice: Bool { !sync.hasSharedVersion || sync.needsResolution }
+
     var body: some View {
         Section("配置同步") {
             if let destination = sync.destination {
                 LabeledContent("同步位置", value: displayName(destination))
-                if sync.hasSharedVersion {
-                    Toggle("前台自动同步", isOn: Binding(get: { sync.isAutomatic }, set: sync.setAutomatic))
-                    Button("立即同步") { Task { await sync.synchronize(.reconcile) } }
-                }
-                Menu {
-                    Button(Choice.upload.title) { confirm(.upload) }
-                    Button(Choice.download.title) { confirm(.download) }
+                if requiresChoice {
+                    Button(Choice.upload.title) { confirm(.upload) }.disabled(sync.hasPendingPreferences)
+                    Button(Choice.download.title) { confirm(.download) }.disabled(sync.hasPendingPreferences)
                     Button(Choice.unlink.title, role: .destructive) { confirm(.unlink) }
-                } label: {
-                    Text(sync.hasSharedVersion ? "管理同步" : "选择首次同步方向")
+                } else {
+                    Toggle("前台自动同步", isOn: Binding(get: { sync.isAutomatic }, set: sync.setAutomatic))
+                    Button("立即同步") { Task { await sync.synchronize(.reconcile) } }.disabled(sync.hasPendingPreferences)
+                    Menu("管理同步") {
+                        Button(Choice.upload.title) { confirm(.upload) }.disabled(sync.hasPendingPreferences)
+                        Button(Choice.download.title) { confirm(.download) }.disabled(sync.hasPendingPreferences)
+                        Button(Choice.unlink.title, role: .destructive) { confirm(.unlink) }
+                    }
                 }
-                Text(sync.status.title).font(.footnote).foregroundStyle(.secondary)
+                statusText
             } else {
                 Button("关联 iCloud Drive 文件夹", systemImage: "icloud") {
                     folderIssue = nil
@@ -64,9 +67,7 @@ struct AITranslationSyncSettingsView: View {
                     folderIssue = nil
                     setup = .s3
                 }
-                if case .error = sync.status {
-                    Text(sync.status.title).font(.footnote).foregroundStyle(ArcTheme.warning)
-                }
+                if case .error = sync.status { statusText }
                 if let folderIssue { Text(folderIssue).font(.footnote).foregroundStyle(ArcTheme.warning) }
             }
             if sync.busy { ProgressView().accessibilityLabel("正在同步配置") }
@@ -103,7 +104,6 @@ struct AITranslationSyncSettingsView: View {
         } message: { action in
             Text(action.explanation)
         }
-        .onChange(of: sync.appliedVersion) { _, _ in preferences = AITranslationPreferences.load() }
     }
 
     private func confirm(_ action: Choice) {
@@ -111,11 +111,28 @@ struct AITranslationSyncSettingsView: View {
         confirming = true
     }
 
+    private var hasSyncIssue: Bool {
+        switch sync.status {
+        case .conflict, .error: true
+        case .firstChoice, .ready: false
+        }
+    }
+
+    @ViewBuilder private var statusText: some View {
+        if hasSyncIssue {
+            Label(sync.status.title, systemImage: "exclamationmark.triangle")
+                .font(.footnote)
+                .foregroundStyle(ArcTheme.warning)
+        } else {
+            Text(sync.status.title).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
     private func displayName(_ destination: AITranslationSyncDestination) -> String {
         switch destination {
         case .files: AITranslationSyncDestination.filename
-        case .webDAV(let address): address.host() ?? "WebDAV"
-        case .s3(let location): location.bucket
+        case .webDAV(let address): address.absoluteString
+        case .s3(let location): location.bucket + "/" + location.objectKey
         }
     }
 }
@@ -147,8 +164,11 @@ private struct AITranslationS3Setup: View {
             }
         }
         .navigationTitle("关联 S3 兼容存储")
+        .interactiveDismissDisabled(sync.busy)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }.disabled(sync.busy)
+            }
             ToolbarItem(placement: .confirmationAction) {
                 Button("关联", action: connect)
                     .disabled(sync.busy || endpoint.isEmpty || bucket.isEmpty || accessKeyID.isEmpty || secretAccessKey.isEmpty)
@@ -220,8 +240,11 @@ private struct AITranslationWebDAVSetup: View {
             }
         }
         .navigationTitle("关联 WebDAV")
+        .interactiveDismissDisabled(sync.busy)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }.disabled(sync.busy)
+            }
             ToolbarItem(placement: .confirmationAction) {
                 Button("关联") {
                     Task {

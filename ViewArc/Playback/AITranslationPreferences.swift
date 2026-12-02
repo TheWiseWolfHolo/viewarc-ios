@@ -124,18 +124,14 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
         return stored
     }
 
-    func save() {
-        var stored = self
+    func save() throws -> Bool {
         let previous = Self.load()
-        for slot in Slot.allCases {
-            // Do not persist a URL that was pasted with embedded authentication.
-            guard let url = try? self[slot].validatedAddress(allowWebSocket: slot == .liveGemini) else {
-                stored[slot].address = previous[slot].address
-                continue
-            }
-            stored[slot].address = url.absoluteString
-        }
-        if let data = try? JSONEncoder().encode(stored) { UserDefaults.standard.set(data, forKey: Self.persistenceKey) }
+        guard self != previous else { return false }
+        let validated = try AITranslationProfile.validated(self)
+        guard validated != previous else { return false }
+        let data = try JSONEncoder().encode(validated)
+        UserDefaults.standard.set(data, forKey: Self.persistenceKey)
+        return true
     }
 
     func requestOptions(for slot: Slot) -> TranslationRequestOptions {

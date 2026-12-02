@@ -22,8 +22,10 @@ struct GlobalSearchView: View {
     @State private var offsets: [Int?] = []
     @State private var peopleOffset: Int? = nil
     @State private var busy = false
-    @State private var issue: String?
+    @State private var mediaIssues: [Int: String] = [:]
+    @State private var peopleIssue: String?
     @State private var hintIssue: String?
+    @State private var hintRequest: UUID?
 
     private var query: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeIntent: SearchIntent { facet.flatMap { $0.term == query ? $0 : nil } ?? .keyword(query) }
@@ -36,7 +38,15 @@ struct GlobalSearchView: View {
         let displayed = Set((media + people).map(\.id))
         return Array(hints.lazy.filter { !displayed.contains($0.id) && scope.accepts($0.kind) }.prefix(10))
     }
-    private var hasMore: Bool { peopleOffset != nil || offsets.contains(where: { $0 != nil }) }
+    private var hasMore: Bool {
+        (peopleOffset != nil && peopleIssue == nil) || offsets.enumerated().contains { index, offset in
+            offset != nil && mediaIssues[index] == nil
+        }
+    }
+    private var issue: String? {
+        if let index = mediaIssues.keys.min(), let message = mediaIssues[index] { return "影片与合集 · \(message)" }
+        return peopleIssue.map { "演员 · \($0)" }
+    }
 
     var body: some View {
         ScrollView {
@@ -67,7 +77,7 @@ struct GlobalSearchView: View {
             if term != facet?.term { facet = nil }
         }
         .task { await loadDiscovery() }
-        .task(id: context) { await run(context, debounce: true) }
+        .task(id: context) { await run(context) }
     }
 
     private var searchControls: some View {
@@ -140,16 +150,23 @@ struct GlobalSearchView: View {
             }
             if let hintIssue { Text(hintIssue).font(.caption).foregroundStyle(.secondary) }
             if let issue {
-                LoadProblem(message: issue) { Task { await run(context, debounce: false) } }
+                if hasContent {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(issue).font(.footnote).foregroundStyle(.secondary)
+                        Button("重试此页") { Task { await loadMore(retryingFailures: true) } }.frame(minHeight: 44)
+                    }.disabled(busy)
+                } else {
+                    LoadProblem(message: issue) { Task { await loadMore(retryingFailures: true) } }.disabled(busy)
+                }
             } else if !busy && !hasContent && !hasMore {
                 ContentUnavailableView("没有匹配结果", systemImage: "magnifyingglass")
             }
-            if hasMore && !busy && issue == nil {
+            if hasMore && !busy {
                 Button("载入更多结果") { Task { await loadMore() } }
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .id(PageMarker(media: offsets, people: peopleOffset))
                     .onScrollVisibilityChange(threshold: 0.25) { visible in
-                        if visible { Task { await loadMore() } }
+                        if visible, issue == nil { Task { await loadMore() } }
                     }
             }
         }
@@ -189,22 +206,24 @@ struct GlobalSearchView: View {
         } catch { model.handle(error, account: account) }
     }
 
-    private func run(_ context: Context, debounce: Bool) async {
+    private func run(_ context: Context) async {
         let id = UUID()
         generation = id
         storedRequest = context
         media = []
         people = []
         hints = []
-        issue = nil
+        mediaIssues = [:]
+        peopleIssue = nil
         hintIssue = nil
+        hintRequest = nil
         requests = []
         offsets = []
         peopleOffset = nil
         busy = !context.intent.term.isEmpty
         guard busy else { return }
         defer { if id == generation { busy = false } }
-        if debounce, case .keyword = context.intent {
+        if case .keyword = context.intent {
             do { try await Task.sleep(for: .milliseconds(240)) }
             catch { return }
         }
@@ -228,21 +247,25 @@ struct GlobalSearchView: View {
         await loadMedia(id: id, context: context, startAt: firstAlias)
     }
 
-    private func loadMore() async {
-        guard !busy, hasMore, storedRequest == context, !Task.isCancelled else { return }
+    private func loadMore(retryingFailures: Bool = false) async {
+        guard !busy, storedRequest == context, !Task.isCancelled,
+              retryingFailures ? issue != nil : hasMore else { return }
         let id = generation
         let context = context
         busy = true
         defer { if id == generation { busy = false } }
-        async let media: Void = loadMedia(id: id, context: context)
-        async let people: Void = loadPeople(id: id, context: context)
+        async let media: Void = loadMedia(id: id, context: context, retryingFailures: retryingFailures)
+        async let people: Void = loadPeople(id: id, context: context, retryingFailures: retryingFailures)
         _ = await (media, people)
     }
 
-    private func loadMedia(id: UUID, context: Context, startAt: Int = 0) async {
+    private func loadMedia(id: UUID, context: Context, startAt: Int = 0, retryingFailures: Bool = false) async {
         guard !requests.isEmpty, isCurrent(id, context) else { return }
         let currentRequests = requests
-        let currentOffsets = offsets.enumerated().map { $0.offset < startAt ? nil : $0.element }
+        let currentOffsets = offsets.enumerated().map { index, offset in
+            let failed = mediaIssues[index] != nil
+            return index < startAt || failed != retryingFailures ? nil : offset
+        }
         let revision = model.userData.revision
         let pages = await fetchCatalogPages(client: model.client, account: account, requests: currentRequests,
                                             offsets: currentOffsets, limit: 36)
@@ -251,6 +274,7 @@ struct GlobalSearchView: View {
         for page in pages {
             switch page.result {
             case .success(let value):
+                mediaIssues[page.index] = nil
                 model.userData.reconcile(value.items, account: account, since: revision)
                 media += value.items.filter { item in
                     context.scope.accepts(item.kind) &&
@@ -260,14 +284,14 @@ struct GlobalSearchView: View {
             case .failure(let error):
                 if error is CancellationError { continue }
                 model.handle(error, account: account)
-                issue = arcMessage(error)
+                mediaIssues[page.index] = arcMessage(error)
             }
         }
         if currentRequests.count > 1 { media = sortedMedia(media, by: context.sort) }
     }
 
-    private func loadPeople(id: UUID, context: Context) async {
-        guard let start = peopleOffset, isCurrent(id, context) else { return }
+    private func loadPeople(id: UUID, context: Context, retryingFailures: Bool = false) async {
+        guard let start = peopleOffset, isCurrent(id, context), retryingFailures == (peopleIssue != nil) else { return }
         do {
             let revision = model.userData.revision
             let paging = try await model.supportsScopedPeople(for: account)
@@ -278,12 +302,13 @@ struct GlobalSearchView: View {
             var seen = Set(people.map(\.id))
             people += page.items.filter { $0.kind == "Person" && seen.insert($0.id).inserted }
             peopleOffset = page.nextOffset
+            peopleIssue = nil
         } catch is CancellationError {
             return
         } catch {
             guard isCurrent(id, context) else { return }
             model.handle(error, account: account)
-            if media.isEmpty { issue = arcMessage(error) }
+            peopleIssue = arcMessage(error)
         }
     }
 
@@ -312,13 +337,16 @@ struct GlobalSearchView: View {
     private func open(_ hint: SearchHint) async {
         let request = generation
         let context = context
+        let selection = UUID()
+        hintRequest = selection
+        hintIssue = nil
         do {
             let item = try await model.client.item(for: account, id: hint.id)
-            guard isCurrent(request, context) else { return }
+            guard isCurrent(request, context), hintRequest == selection else { return }
             remember(context.intent.term)
             destination = item
         } catch {
-            guard isCurrent(request, context) else { return }
+            guard isCurrent(request, context), hintRequest == selection else { return }
             model.handle(error, account: account)
             hintIssue = arcMessage(error)
         }
@@ -330,8 +358,9 @@ struct GlobalSearchView: View {
 
     private func remember(_ value: String) {
         guard !value.isEmpty else { return }
-        recentSearches.removeAll { $0.caseInsensitiveCompare(value) == .orderedSame }
-        recentSearches.insert(String(value.prefix(120)), at: 0)
+        let term = String(value.prefix(120))
+        recentSearches.removeAll { $0.caseInsensitiveCompare(term) == .orderedSame }
+        recentSearches.insert(term, at: 0)
         recentSearches = Array(recentSearches.prefix(12))
         saveHistory()
     }

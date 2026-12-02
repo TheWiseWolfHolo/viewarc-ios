@@ -2,8 +2,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 import ViewArcPlaybackCore
 
+private enum AITranslationSettingsField: Hashable {
+    case address(AITranslationPreferences.Slot), model(AITranslationPreferences.Slot), language, voice
+}
+
 struct AITranslationSettingsView: View {
     @State private var preferences = AITranslationPreferences.load()
+    @State private var sync = AITranslationProfileSync.shared
+    @State private var editor = UUID()
+    @State private var visible = false
+    @State private var saveIssue: String?
+    @FocusState private var focusedField: AITranslationSettingsField?
     @State private var connectionTask: Task<Void, Never>?
     @State private var connectionStatus: String?
     @State private var cacheSize: Int64?
@@ -29,8 +38,12 @@ struct AITranslationSettingsView: View {
             }
             ForEach(preferences.slots) { endpointSection(for: $0) }
             Section("字幕") {
-                TextField("目标语言", text: $preferences.targetLanguage, prompt: Text("zh-CN"))
-                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                LabeledContent("目标语言") {
+                    TextField("目标语言", text: $preferences.targetLanguage, prompt: Text("zh-CN"))
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .multilineTextAlignment(.trailing)
+                        .focused($focusedField, equals: .language).submitLabel(.done)
+                }
                 Toggle("默认显示双语", isOn: $preferences.bilingual)
                 Toggle("跳过静音", isOn: $preferences.skipSilence)
                 Toggle("发送影片词表", isOn: $preferences.includeMediaVocabulary)
@@ -47,6 +60,7 @@ struct AITranslationSettingsView: View {
                         ), prompt: Text("沿用原声"))
                             .autocorrectionDisabled().textInputAutocapitalization(.never)
                             .multilineTextAlignment(.trailing)
+                            .focused($focusedField, equals: .voice).submitLabel(.done)
                     }
                 }
             }
@@ -63,41 +77,93 @@ struct AITranslationSettingsView: View {
                 if let cacheIssue { Text(cacheIssue).font(.footnote).foregroundStyle(ArcTheme.warning) }
             }
             profileSection
-            AITranslationSyncSettingsView(preferences: $preferences)
+            AITranslationSyncSettingsView()
         }
         .navigationTitle("AI 实时翻译")
+        .scrollDismissesKeyboard(.interactively)
+        .onSubmit { focusedField = nil }
         .task { await refreshCacheSize() }
-        .onChange(of: preferences) { _, saved in
-            saved.save()
-            AITranslationProfileSync.shared.preferencesDidChange()
+        .onAppear {
+            visible = true
+            if saveIssue == nil, focusedField == nil { preferences = AITranslationPreferences.load() }
+            sync.setPendingPreferences(focusedField != nil || saveIssue != nil, editor: editor)
+        }
+        .onChange(of: preferences) { _, draft in
+            if visible, focusedField == nil { persist(draft) }
             connectionTask?.cancel()
             connectionTask = nil
             connectionStatus = nil
         }
-        .onDisappear { connectionTask?.cancel(); connectionTask = nil }
+        .onChange(of: focusedField) { _, selected in
+            guard visible else { return }
+            if selected == nil { persist(preferences) }
+            else { sync.setPendingPreferences(true, editor: editor) }
+        }
+        .onChange(of: sync.appliedVersion) { _, _ in preferences = AITranslationPreferences.load() }
+        .onDisappear {
+            visible = false
+            if focusedField != nil { persist(preferences) }
+            focusedField = nil
+            sync.setPendingPreferences(false, editor: editor)
+            connectionTask?.cancel()
+            connectionTask = nil
+        }
+        .safeAreaInset(edge: .bottom) {
+            if let saveIssue, focusedField == nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(saveIssue, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(ArcTheme.warning)
+                    Button("撤销修改") {
+                        preferences = AITranslationPreferences.load()
+                        saveIssue = nil
+                        sync.setPendingPreferences(false, editor: editor)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+                .background(.regularMaterial)
+            }
+        }
         .confirmationDialog("清理已译字幕？", isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("清理", role: .destructive) { Task { await clearCache() } }
         }
+    }
+
+    private func persist(_ draft: AITranslationPreferences) {
+        do {
+            if try draft.save() { sync.preferencesDidChange() }
+            saveIssue = nil
+        } catch {
+            saveIssue = "配置未保存。\(translationErrorMessage(error))"
+        }
+        sync.setPendingPreferences(visible && saveIssue != nil, editor: editor)
     }
 
     private func endpointSection(for slot: AITranslationPreferences.Slot) -> some View {
         Section(slot.title) {
             AITranslationEndpointEditor(slot: slot, endpoint: Binding(
                 get: { preferences[slot] }, set: { preferences[slot] = $0 }
-            ))
+            ), focusedField: $focusedField)
             NavigationLink {
-                AITranslationRequestEditor(slot: slot, options: preferences.requestOptions(for: slot)) { options in
-                    try preferences.setRequestOptions(options, for: slot)
+                AITranslationRequestEditor(slot: slot, options: preferences.requestOptions(for: slot)) { options, original in
+                    var updated = AITranslationPreferences.load()
+                    guard updated.requestOptions(for: slot) == original else { throw AITranslationProfile.Failure.requestChanged }
+                    try updated.setRequestOptions(options, for: slot)
+                    if try updated.save() { sync.preferencesDidChange() }
+                    preferences = updated
                 }
             } label: {
                 LabeledContent("请求参数", value: preferences.requestOptions(for: slot).isEmpty ? "默认" : "自定义")
             }
+            .disabled(focusedField != nil || saveIssue != nil)
         }
     }
 
     private var profileSection: some View {
         Section("JSON 配置") {
             Button("导入翻译配置", systemImage: "square.and.arrow.down") { importingProfile = true }
+                .disabled(focusedField != nil)
                 .fileImporter(isPresented: $importingProfile, allowedContentTypes: [.json], onCompletion: importProfile)
             Button("导出翻译配置", systemImage: "square.and.arrow.up") { prepareExport() }
                 .fileExporter(isPresented: $exportingProfile, document: exportedProfile,
@@ -113,7 +179,11 @@ struct AITranslationSettingsView: View {
                 let imported = try await Task.detached(priority: .userInitiated) {
                     try AITranslationProfile.decode(AITranslationProfile.read(at: url))
                 }.value
+                if try imported.save() { sync.preferencesDidChange() }
                 preferences = imported
+                focusedField = nil
+                saveIssue = nil
+                sync.setPendingPreferences(false, editor: editor)
                 profileStatus = "已导入翻译配置。"
             } catch {
                 if !AITranslationProfileDocument.wasCancelled(error) {
@@ -180,28 +250,40 @@ struct AITranslationSettingsView: View {
 private struct AITranslationEndpointEditor: View {
     let slot: AITranslationPreferences.Slot
     @Binding var endpoint: AITranslationPreferences.Endpoint
+    let focusedField: FocusState<AITranslationSettingsField?>.Binding
     @State private var keyDraft = ""
     @State private var saved = false
     @State private var writing = false
     @State private var issue: String?
+
+    private var credentialURL: URL? { try? endpoint.validatedAddress(allowWebSocket: slot == .liveGemini) }
+    private var credentialOrigin: String? { credentialURL.map(AITranslationKeychain.origin(for:)) }
 
     var body: some View {
         LabeledContent("接口地址") {
             TextField("HTTPS 地址", text: $endpoint.address)
                 .keyboardType(.URL).autocorrectionDisabled().textInputAutocapitalization(.never)
                 .multilineTextAlignment(.trailing)
+                .focused(focusedField, equals: .address(slot)).submitLabel(.done)
         }
         LabeledContent("模型") {
             TextField("模型名称", text: $endpoint.model)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .multilineTextAlignment(.trailing)
+                .focused(focusedField, equals: .model(slot)).submitLabel(.done)
         }
         LabeledContent("API Key") {
             SecureField(saved ? "已保存" : "未配置", text: $keyDraft)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .multilineTextAlignment(.trailing)
+                .disabled(credentialURL == nil)
         }
-        .task(id: endpoint.address) { await refreshKey() }
+        .onChange(of: credentialOrigin) { _, _ in
+            keyDraft = ""
+            saved = false
+            issue = nil
+        }
+        .task(id: credentialOrigin) { await refreshKey() }
         if !keyDraft.isEmpty {
             Button("保存 Key") { Task { await writeKey() } }.disabled(writing)
         } else if saved {
@@ -210,40 +292,33 @@ private struct AITranslationEndpointEditor: View {
         if let issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
     }
 
-    private func checkedAddress(_ draft: AITranslationPreferences.Endpoint) throws -> URL {
-        try draft.validatedAddress(allowWebSocket: slot == .liveGemini)
-    }
-
     private func refreshKey() async {
-        let input = endpoint.address
-        saved = false
-        issue = nil
-        guard let url = try? checkedAddress(endpoint) else { return }
+        guard let url = credentialURL else { return }
+        let origin = AITranslationKeychain.origin(for: url)
         do {
             let exists = try await AITranslationKeychain.shared.key(for: slot, at: url) != nil
-            if !Task.isCancelled, endpoint.address == input { saved = exists }
+            if !Task.isCancelled, credentialOrigin == origin { saved = exists }
         } catch {
-            if !Task.isCancelled, endpoint.address == input { issue = translationErrorMessage(error) }
+            if !Task.isCancelled, credentialOrigin == origin { issue = translationErrorMessage(error) }
         }
     }
 
     private func writeKey() async {
-        guard !writing else { return }
+        guard !writing, let url = credentialURL else { return }
         writing = true
         defer { writing = false }
-        let input = endpoint.address
+        let origin = AITranslationKeychain.origin(for: url)
         let value = keyDraft
         do {
-            let url = try checkedAddress(endpoint)
             if value.isEmpty { try await AITranslationKeychain.shared.remove(for: slot, at: url) }
             else { try await AITranslationKeychain.shared.store(value, for: slot, at: url) }
-            if endpoint.address == input {
+            if credentialOrigin == origin {
                 saved = !value.isEmpty
                 if keyDraft == value { keyDraft = "" }
                 issue = nil
             }
         } catch {
-            if endpoint.address == input { issue = translationErrorMessage(error) }
+            if credentialOrigin == origin { issue = translationErrorMessage(error) }
         }
     }
 }

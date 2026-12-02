@@ -7,7 +7,7 @@ enum AITranslationProfile {
     private static let version = 1
 
     enum Failure: LocalizedError {
-        case tooLarge, invalidJSON, unsupportedVersion, invalidValue, inaccessibleFile
+        case tooLarge, invalidJSON, unsupportedVersion, invalidValue, inaccessibleFile, requestChanged
 
         var errorDescription: String? {
             switch self {
@@ -16,6 +16,7 @@ enum AITranslationProfile {
             case .unsupportedVersion: "此版本的 ViewArc 无法读取该翻译配置。"
             case .invalidValue: "翻译配置含有无效的选项。"
             case .inaccessibleFile: "无法读取所选的 JSON 文件。"
+            case .requestChanged: "此接口的请求参数已更新，请返回后重新打开编辑器。"
             }
         }
     }
@@ -64,7 +65,7 @@ enum AITranslationProfile {
         }
     }
 
-    private static func readContents(at url: URL) throws -> Data {
+    static func readContents(at url: URL) throws -> Data {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var data = Data()
@@ -95,7 +96,7 @@ enum AITranslationProfile {
         guard data.count <= maximumBytes else { throw Failure.tooLarge }
     }
 
-    private static func validated(_ preferences: AITranslationPreferences) throws -> AITranslationPreferences {
+    static func validated(_ preferences: AITranslationPreferences) throws -> AITranslationPreferences {
         var portable = preferences
         portable.targetLanguage = try preferences.languageCode()
         guard portable.originalAudioGain.isFinite, (0...1).contains(portable.originalAudioGain) else { throw Failure.invalidValue }

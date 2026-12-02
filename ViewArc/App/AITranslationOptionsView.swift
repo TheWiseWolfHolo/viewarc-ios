@@ -22,14 +22,12 @@ struct AITranslationOptionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: Binding(get: { playback.enabled }, set: setEnabled)) {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("AI 实时翻译")
                     if playback.enabled {
                         Text(playback.status.title)
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption)
                             .foregroundStyle(ArcTheme.textSecondary)
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(ArcTheme.surfacePill, in: Capsule())
                     }
                 }
             }
@@ -43,6 +41,10 @@ struct AITranslationOptionsView: View {
                 }.pickerStyle(.segmented)
                 if playback.mode == .live {
                     Toggle("同传配音", isOn: Binding(get: { playback.dubbing }, set: playback.setDubbing))
+                    if playback.dubbing, playback.rate != 1 {
+                        Text("恢复 1× 播放后继续配音。")
+                            .font(.footnote).foregroundStyle(ArcTheme.textSecondary)
+                    }
                 }
                 if let issue = playback.issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
                 if let item = playback.exportItem {

@@ -68,7 +68,7 @@ final class UserDataStore {
             }
         }
         if let position = positions[account.profile.id]?[item.id],
-           let confirmedAt = position.confirmedAt, confirmedAt <= fetchRevision, item.userData != nil {
+           let confirmedAt = position.confirmedAt, confirmedAt <= fetchRevision, item.positionTicks != nil {
             positions[account.profile.id]?.removeValue(forKey: item.id)
         }
     }

@@ -28,7 +28,17 @@ struct MPVProjection {
     }
 
     func layoutChanged(from other: MPVProjection) -> Bool {
-        settings != other.settings || abs(aspect - other.aspect) >= 0.0001
+        // Compare only shader uniforms. Input controls affect the pose sampled below.
+        abs(aspect - other.aspect) >= 0.0001
+            || settings.projection != other.settings.projection
+            || settings.stereo != other.settings.stereo
+            || settings.packing != other.settings.packing
+            || settings.eye != other.settings.eye
+            || settings.renderFlags != other.settings.renderFlags
+            || settings.flatFill != other.settings.flatFill
+            || settings.constrainedIPDShift != other.settings.constrainedIPDShift
+            || settings.constrainedDistortionK1 != other.settings.constrainedDistortionK1
+            || settings.constrainedDistortionK2 != other.settings.constrainedDistortionK2
     }
 
     func poseChanged(from other: MPVProjection, playing: Bool) -> Bool {

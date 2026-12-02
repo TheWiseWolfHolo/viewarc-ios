@@ -6,7 +6,7 @@ enum PlayerDrawerTab: String, CaseIterable, Identifiable {
     var id: Self { self }
     var title: String {
         switch self {
-        case .picture: "VR 画面"
+        case .picture: "画面"
         case .tracks: "音轨与字幕"
         case .playback: "分段与倍速"
         }

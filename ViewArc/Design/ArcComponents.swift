@@ -60,7 +60,7 @@ struct ArcBadge: View {
             .font(.system(size: 10, weight: .bold)).monospacedDigit()
             .foregroundStyle(isVR ? Color(hex: 0xEDE9FE) : Color(hex: 0xE5E7EB))
             .padding(.horizontal, 6).frame(minHeight: 20)
-            .background(isVR ? Color(hex: 0x7C3AED).opacity(0.32) : ArcTheme.surfacePill, in: shape)
+            .background(Color(hex: isVR ? 0x452778 : 0x262932), in: shape)
             .overlay { shape.strokeBorder(isVR ? Color(hex: 0xC4B5FD).opacity(0.45) : .white.opacity(0.22)) }
     }
 
@@ -126,23 +126,32 @@ struct ArcPosterCard<Content: View>: View {
 }
 
 struct ArcContinueCard<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
+    var subtitle: String? = nil
     let remaining: String?
-    let progress: Double
+    let progress: Double?
     @ViewBuilder let artwork: () -> Content
 
     var body: some View {
-        artwork().overlay(alignment: .bottom) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                if let remaining { Text(remaining).font(.caption).monospacedDigit().foregroundStyle(.white.opacity(0.8)) }
-                ProgressView(value: min(1, max(0, progress))).tint(ArcTheme.accent)
+        VStack(alignment: .leading, spacing: 6) {
+            artwork()
+                .overlay(alignment: .bottom) {
+                    if let progress {
+                        ProgressView(value: min(1, max(0, progress))).tint(ArcTheme.accent)
+                            .padding(.horizontal, 6).padding(.bottom, 5)
+                    }
+                }
+                .clipShape(.rect(cornerRadius: 14))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                if let subtitle {
+                    Text(subtitle).font(.caption).foregroundStyle(ArcTheme.textSecondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                }
+                if let remaining { Text(remaining).font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary) }
             }
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(ArcTheme.cardBottomScrim)
         }
-        .clipShape(.rect(cornerRadius: 14))
-        .foregroundStyle(.white)
     }
 }
 
@@ -176,11 +185,14 @@ struct ArcLiveDrawerContainer<Content: View>: View {
 }
 
 struct ArcPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.headline).frame(maxWidth: .infinity, minHeight: 50)
             .foregroundStyle(ArcTheme.ctaForeground)
             .background(ArcTheme.textPrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .opacity(configuration.isPressed ? 0.82 : 1)
+            .opacity(isEnabled ? 1 : 0.48)
     }
 }
 
@@ -215,7 +227,7 @@ struct ArcScrubber: View {
                 .onChanged { if enabled { onChange(time(at: $0.location.x, width: width)) } }
                 .onEnded { if enabled { onCommit(time(at: $0.location.x, width: width)) } })
         }
-        .frame(height: 36)
+        .frame(height: 44)
         .animation(.spring(response: 0.22, dampingFraction: 0.78), value: editing)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")

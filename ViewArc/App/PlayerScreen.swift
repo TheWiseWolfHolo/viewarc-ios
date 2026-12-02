@@ -73,7 +73,8 @@ struct PlayerScreen: View {
         !controller.isExternalPlayback && controller.showsPanoramaSurface && controller.vrSettings.projection != .flat
             && controller.vrSettings.display != .headset && controller.subtitles.preferences.presentation == .world
     }
-    private var visibleControlsHeight: CGFloat { controls && !screenLocked ? transportHeight : 0 }
+    private var showsControls: Bool { !screenLocked && (controls || controller.status == .failed || voiceOver) }
+    private var visibleControlsHeight: CGFloat { showsControls ? transportHeight : 0 }
 
     private struct SubtitleLayout: Equatable {
         let height: CGFloat
@@ -94,7 +95,7 @@ struct PlayerScreen: View {
                 .accessibilityHidden(true)
             if !nativeWorldSubtitle {
                 VRSubtitleOverlay(text: controller.displayedSubtitleText, preferences: controller.subtitles.preferences,
-                                  settings: controller.vrSettings, controlsVisible: controls && !screenLocked,
+                                  settings: controller.vrSettings, controlsVisible: showsControls,
                                   controlsHeight: transportHeight,
                                   italic: controller.displayedSubtitleIsItalic)
                     .allowsHitTesting(false)
@@ -126,7 +127,7 @@ struct PlayerScreen: View {
                 .background(ArcTheme.surfaceGlassTint, in: .rect(cornerRadius: 14))
             }
 
-            if !screenLocked, controls || controller.status == .failed || voiceOver {
+            if showsControls {
                 VStack {
                     ArcTheme.playerTopScrim.frame(height: 112)
                     Spacer(minLength: 0)
@@ -178,7 +179,7 @@ struct PlayerScreen: View {
             if let segment = activeSegment, !screenLocked, !options, !autoSkipSegments {
                 VStack { Spacer(); HStack { Spacer(); ArcFilterPill(title: segment.kind.lowercased() == "intro" ? "跳过片头" : "跳过片尾") {
                     skipSegment(segment)
-                } } }.padding(.trailing, 18).padding(.bottom, controls ? 110 : 24)
+                } } }.padding(.trailing, 18).padding(.bottom, showsControls ? max(24, transportHeight + 20) : 24)
             }
             if showPanoramaSuggestion, !screenLocked, !options, controller.vrSettings.projection == .flat {
                 VStack {
@@ -191,7 +192,7 @@ struct PlayerScreen: View {
                     }
                     .padding(.horizontal, 8).background(.regularMaterial, in: Capsule())
                     Spacer()
-                }.padding(.top, controls ? 66 : 16)
+                }.padding(.top, showsControls ? 66 : 16)
             }
             if let seconds = queue?.secondsRemaining, let next = queue?.next {
                 VStack(spacing: 8) {
@@ -204,7 +205,7 @@ struct PlayerScreen: View {
                 }.padding(14).background(ArcTheme.surfaceGlassTint, in: .rect(cornerRadius: 14))
             }
             if let queueIssue { queueIssueOverlay(queueIssue) }
-            if screenLocked, showUnlock {
+            if screenLocked, showUnlock || voiceOver {
                 VStack {
                     Spacer()
                     ArcFilterPill(title: "屏幕已锁定 · 点按解锁", symbol: "lock.fill") {
@@ -251,10 +252,11 @@ struct PlayerScreen: View {
         keyboardStage
             .statusBarHidden((!controls || screenLocked) && !voiceOver)
             .preferredColorScheme(.dark)
-            .persistentSystemOverlays(controls ? .automatic : .hidden)
+            .persistentSystemOverlays(showsControls ? .automatic : .hidden)
             .task(id: presentation.id) { await openCurrentPresentation() }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 controller.setScenePhase(phase)
+                if phase != .active { draggedPosition = nil }
                 if phase == .background { queue?.cancelAutoAdvance() }
                 else { scheduleAutoAdvance() }
             }
@@ -265,7 +267,7 @@ struct PlayerScreen: View {
             .onChange(of: windowScene) { previous, scene in
                 OrientationLockController.shared.finishPlayback(in: previous, restorePortrait: false)
                 if let scene, screenOrientation != .automatic {
-                    applyScreenOrientation(screenOrientation, in: scene, restoring: .automatic)
+                    applyScreenOrientation(screenOrientation, in: scene)
                 } else if autoLandscape {
                     OrientationLockController.shared.preferLandscape(in: scene)
                 }
@@ -282,6 +284,9 @@ struct PlayerScreen: View {
             .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
             .onChange(of: queueItems) { _, items in upgradeQueue(with: items) }
             .onChange(of: controller.status) { _, _ in scheduleAutoAdvance() }
+            .onChange(of: controller.canSeek) { _, canSeek in
+                if !canSeek { draggedPosition = nil }
+            }
             .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
             .onChange(of: controller.aiTranslation.caption != nil) { _, _ in controller.refreshSubtitleAppearance() }
             .onChange(of: subtitleLayout, initial: true) { _, layout in
@@ -404,8 +409,10 @@ struct PlayerScreen: View {
         HStack(spacing: 12) {
             ArcGlassCircleButton(title: "关闭播放", symbol: "xmark", size: 40) { dismiss() }
             VStack(alignment: .leading, spacing: 2) {
-                Text(presentation.title).font(.system(size: 16, weight: .semibold)).lineLimit(1)
-                if let subtitle = queue?.current?.subtitle { Text(subtitle).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.72)) }
+                Text(presentation.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                if let subtitle = queue?.current?.subtitle {
+                    Text(subtitle).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+                }
             }
             Spacer(minLength: 6)
             if controller.vrSettings.projection != .flat {
@@ -462,14 +469,13 @@ struct PlayerScreen: View {
 
     private func selectScreenOrientation(_ next: PlaybackScreenOrientation) {
         guard let windowScene, screenOrientation != next else { return }
-        applyScreenOrientation(next, in: windowScene, restoring: screenOrientation)
+        applyScreenOrientation(next, in: windowScene)
     }
 
-    private func applyScreenOrientation(_ next: PlaybackScreenOrientation, in scene: UIWindowScene,
-                                        restoring previous: PlaybackScreenOrientation) {
+    private func applyScreenOrientation(_ next: PlaybackScreenOrientation, in scene: UIWindowScene) {
         screenOrientation = next
-        OrientationLockController.shared.setMode(next, in: scene) {
-            screenOrientation = previous
+        OrientationLockController.shared.setMode(next, in: scene) { restored in
+            screenOrientation = restored
             showOrientationIssue = true
         }
     }
@@ -481,6 +487,7 @@ struct PlayerScreen: View {
             }
             if controller.duration > 0 {
                 let position = draggedPosition ?? controller.sliderPosition
+                let durationText = remainingTime ? "−" + arcTime(controller.duration - position) : arcTime(controller.duration)
                 HStack(spacing: 10) {
                     Text(arcTime(position)).frame(minWidth: 42, alignment: .leading)
                     ArcScrubber(position: position, duration: controller.duration, buffered: controller.bufferedPosition,
@@ -506,18 +513,21 @@ struct PlayerScreen: View {
                     Button {
                         remainingTime.toggle()
                     } label: {
-                        Text(remainingTime ? "−" + arcTime(controller.duration - position) : arcTime(controller.duration))
+                        Text(durationText)
                             .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                    }.buttonStyle(.plain).accessibilityLabel(remainingTime ? "剩余时间" : "总时长")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(remainingTime ? "剩余时间" : "总时长")
+                    .accessibilityValue(durationText)
                 }
                 .font(ArcTheme.timecode).monospacedDigit().foregroundStyle(.white)
             }
             ScrollView(.horizontal) {
                 HStack(spacing: 8) {
+                    if controller.vrSettings.projection != .flat { gyroscopeControl }
                     ArcFilterPill(title: "\(controller.rate.formatted())×") { openDrawer(.playback) }
                     ArcFilterPill(title: "音轨与字幕", symbol: "captions.bubble") { openDrawer(.tracks) }
                     ArcFilterPill(title: controller.vrSettings.projection.title, symbol: "viewfinder") { openDrawer(.picture) }
-                    if controller.vrSettings.projection != .flat { gyroscopeControl }
                     if queue?.items.isEmpty == false {
                         ArcFilterPill(title: "分段与章节", symbol: "list.bullet") { openDrawer(.playback) }
                     }
@@ -653,8 +663,6 @@ struct PlayerScreen: View {
 
     @ViewBuilder private var trackOptions: some View {
         @Bindable var controller = controller
-        AITranslationOptionsView(playback: controller.aiTranslation, setEnabled: controller.setAITranslationEnabled)
-        Divider()
         if let notice = controller.trackSelectionNotice {
             Text(notice).font(.footnote).foregroundStyle(ArcTheme.textSecondary)
         }
@@ -688,6 +696,8 @@ struct PlayerScreen: View {
             Toggle("增强人声", isOn: $controller.speechEnhancement)
         }
         Button("导入本机字幕", systemImage: "doc.badge.plus") { showingSubtitlePicker = true }.frame(minHeight: 44)
+        Divider()
+        AITranslationOptionsView(playback: controller.aiTranslation, setEnabled: controller.setAITranslationEnabled)
         Divider()
         SubtitleOptionsView(preferences: Binding(get: { controller.subtitles.preferences }, set: { controller.subtitles.preferences = $0 }),
                             headset: controller.vrSettings.display == .headset)
@@ -969,6 +979,7 @@ struct PlayerScreen: View {
                 else { queue = PlaybackQueue(items: next.queueItems, startingAt: next.item.id) }
             } else { queue = nil }
             showPanoramaSuggestion = false
+            draggedPosition = nil
             preview = nil
             previewTile = nil
             previewTileIndex = nil
@@ -1070,9 +1081,11 @@ struct PlayerScreen: View {
     }
 
     private func loadPreview(_ request: PreviewRequest?) async {
+        guard !Task.isCancelled, request == previewRequest else { return }
         guard let request else { preview = nil; return }
         do {
             if previewTileIndex != request.tile || previewTile == nil {
+                preview = nil
                 try await Task.sleep(for: .milliseconds(90))
                 let data = try await model.client.trickplayTile(for: account, itemID: request.item, width: request.info.width,
                                                                index: request.tile, mediaSourceID: request.source)
@@ -1087,7 +1100,9 @@ struct PlayerScreen: View {
                               width: CGFloat(request.info.width), height: CGFloat(request.info.height))
             preview = sheet.cropping(to: rect).map { UIImage(cgImage: $0) }
         } catch is CancellationError { return }
-        catch { preview = nil }
+        catch {
+            if !Task.isCancelled, previewRequest == request { preview = nil }
+        }
     }
 
     private func handleShortcut(_ key: KeyEquivalent) -> KeyPress.Result {

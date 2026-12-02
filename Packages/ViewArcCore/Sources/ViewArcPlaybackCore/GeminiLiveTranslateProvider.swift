@@ -77,6 +77,7 @@ public struct GeminiLiveTranslateProvider: Sendable {
 public enum GeminiLiveTranslationEvent: Sendable {
     case translation(result: LiveTranslationResult, startTime: Double, endTime: Double, isFinal: Bool)
     case audio(pcm: Data, startTime: Double)
+    case outputInterrupted
     case reconnecting
 }
 
@@ -279,7 +280,10 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         if let error = packet.error {
             if error.userFacing == .filtered {
                 emptyTurns += 1
-                if emptyTurns < 2 { clearCue(); return true }
+                if emptyTurns < 2 {
+                    interruptOutput()
+                    return true
+                }
             }
             stop(error: error.userFacing)
             return false
@@ -302,7 +306,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         interruptions += 1
         guard interruptions < 2 else { stop(error: .interrupted); return }
         continuation.yield(.reconnecting)
-        if !planned || resumptionHandle == nil { clearCue() }
+        if !planned || resumptionHandle == nil { interruptOutput() }
         if resumptionHandle == nil {
             inputIntervals.removeAll()
             audioOffset = 0
@@ -342,7 +346,10 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
     }
 
     private func handleContent(_ content: GeminiLiveServerMessage.Content) {
-        if content.interrupted == true { clearCue(); return }
+        if content.interrupted == true {
+            interruptOutput()
+            return
+        }
         if let input = content.inputTranscription {
             sourceLanguage = input.languageCode ?? sourceLanguage
             if let text = input.text { sourceText = Self.merging(sourceText, text) }
@@ -355,8 +362,10 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
             targetText = Self.merging(targetText, translated)
             interruptions = 0
             emptyTurns = 0
-            if targetText.count >= 100 { finishCue() }
-            else { publishCue(final: false); scheduleCueFinish() }
+            if targetText.count < 100 {
+                publishCue(final: false)
+                scheduleCueFinish()
+            }
         }
         for part in content.modelTurn?.parts ?? [] {
             guard let pcm = part.inlineData?.audio, let start = outputPosition ?? currentBounds()?.start else { continue }
@@ -365,13 +374,22 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
             outputPosition = start + Double(pcm.count) / 48_000
         }
         if content.turnComplete == true || content.generationComplete == true {
+            outputPosition = nil
             if !targetText.isEmpty { finishCue() }
             else {
                 if TranslationPrompt.useful(sourceText), let sourceLanguage,
                    Self.primaryLanguage(sourceLanguage) != Self.primaryLanguage(targetLanguage) { emptyTurns += 1 }
                 if emptyTurns >= 2 { stop(error: .filtered) } else { clearCue() }
             }
+        } else if targetText.count >= 100 {
+            finishCue()
         }
+    }
+
+    private func interruptOutput() {
+        clearCue()
+        outputPosition = nil
+        continuation.yield(.outputInterrupted)
     }
 
     private func scheduleCueFinish() {
@@ -404,7 +422,6 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         targetText = ""
         sourceLanguage = nil
         cueBounds = nil
-        outputPosition = nil
     }
 
     private static func merging(_ existing: String, _ next: String) -> String {

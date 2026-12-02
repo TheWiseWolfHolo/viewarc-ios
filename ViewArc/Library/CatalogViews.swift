@@ -76,16 +76,22 @@ struct HomeView: View {
         HStack {
             Menu {
                 ForEach(model.profiles, id: \.id) { profile in
-                    Button(profile.serverName) {
+                    let title = "\(profile.serverName) · \(profile.username)"
+                    Button {
                         if model.requiresHTTPConsent(for: profile.server) { pendingServerChange = profile }
                         else { model.select(profile) }
+                    } label: {
+                        if profile.id == account.profile.id { Label(title, systemImage: "checkmark") }
+                        else { Text(title) }
                     }
+                    .disabled(profile.id == account.profile.id)
                 }
             } label: {
                 HStack(spacing: 7) {
                     Text(account.profile.serverName).font(.system(size: 28, weight: .bold)).lineLimit(1)
                     Image(systemName: "chevron.down").font(.caption.weight(.semibold))
-                }.frame(minHeight: 44).accessibilityLabel("切换服务器，当前 \(account.profile.serverName)")
+                }.frame(minHeight: 44).accessibilityLabel("切换服务器账号")
+                    .accessibilityValue("\(account.profile.serverName)，\(account.profile.username)")
             }.buttonStyle(.plain)
             Spacer()
             Button { model.requestedTab = "settings" } label: {
@@ -407,14 +413,26 @@ struct MediaCard: View {
 
     private var artworkWidth: Int { max(88, min(cardWidth, 1_600)) * 2 }
 
+    private var episodeContext: String? {
+        guard item.kind == "Episode" else { return nil }
+        let season = item.parentIndexNumber.map { "第 \($0) 季" }
+        let episode = item.indexNumber.map { "第 \($0) 集" }
+        let parts = [item.subtitle, season, episode].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private var remainingTime: String? {
+        guard let duration = item.runtimeTicks, duration > 0,
+              let position = model.userData.positionTicks(for: item, account: account), position > 0 else { return nil }
+        let remaining = duration - min(duration, position)
+        return remaining < 600_000_000 ? "剩余不足 1 分钟" : "剩余 \(remaining / 600_000_000) 分钟"
+    }
+
     var body: some View {
         Group {
-            if showProgress, let progress, let duration = item.runtimeTicks,
-               let position = model.userData.positionTicks(for: item, account: account) {
-                let remaining = max(0, duration - min(duration, max(0, position)))
-                ArcContinueCard(title: item.name, remaining: remaining < 600_000_000
-                                ? "剩余不足 1 分钟" : "剩余 \(remaining / 600_000_000) 分钟",
-                                progress: progress) { artwork }
+            if showProgress {
+                ArcContinueCard(title: item.name, subtitle: episodeContext,
+                                remaining: remainingTime, progress: progress) { artwork }
             } else {
                 ArcPosterCard(title: item.name, subtitle: item.productionYear.map { String($0) }) {
                     artwork.overlay(alignment: .bottom) {

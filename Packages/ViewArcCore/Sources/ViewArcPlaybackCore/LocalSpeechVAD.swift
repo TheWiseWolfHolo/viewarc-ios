@@ -291,6 +291,7 @@ struct LiveTranslationSpeechGate: Sendable {
         } else if inSpeech {
             silentCount += 1
             if silentCount <= 10 { send(frame, into: &output) }
+            if silentCount == 11 { flush(into: &output) }
             if silentCount >= 25 { endSpeech(into: &output) }
         } else {
             leadingFrames.append(frame)

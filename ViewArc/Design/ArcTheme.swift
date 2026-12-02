@@ -41,9 +41,6 @@ enum ArcTheme {
                                                  startPoint: .top, endPoint: .bottom)
     static let playerBottomScrim = LinearGradient(colors: [.clear, .black.opacity(0.35), .black.opacity(0.82)],
                                                     startPoint: .top, endPoint: .bottom)
-    static let cardBottomScrim = LinearGradient(colors: [.clear, .black.opacity(0.45), .black.opacity(0.85)],
-                                                  startPoint: .top, endPoint: .bottom)
-
     private static func color(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(uiColor: UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light

@@ -46,13 +46,16 @@ actor AITranslationKeychain {
 
     private func attributes(for slot: AITranslationPreferences.Slot, at url: URL) -> [String: Any] {
         // An edited server address must not receive the key previously saved for another origin.
-        let origin = [url.scheme?.lowercased() ?? "", url.host?.lowercased() ?? "", String(url.port ?? 443)].joined(separator: "|")
         return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrSynchronizable as String: false,
-            kSecAttrAccount as String: slot.rawValue + "|" + origin,
+            kSecAttrAccount as String: slot.rawValue + "|" + Self.origin(for: url),
         ]
+    }
+
+    static func origin(for url: URL) -> String {
+        [url.scheme?.lowercased() ?? "", url.host?.lowercased() ?? "", String(url.port ?? 443)].joined(separator: "|")
     }
 
     private func check(_ result: OSStatus) throws {

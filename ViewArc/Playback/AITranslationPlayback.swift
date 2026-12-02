@@ -19,9 +19,9 @@ final class AITranslationPlayback {
             case .off: "关闭"
             case .buffering: "预读中"
             case .ready: "已就绪"
-            case .cacheHit: "缓存命中"
+            case .cacheHit: "使用已缓存字幕"
             case .unconfigured: "未配置"
-            case .degraded: "已降级"
+            case .degraded: "同传中断"
             case .unavailable: "不可用"
             }
         }
@@ -41,6 +41,7 @@ final class AITranslationPlayback {
     private(set) var mode: AITranslationPreferences.Mode = .direct
     private(set) var bilingual = false
     private(set) var dubbing = false
+    private(set) var rate: Float = 1
     private(set) var status: Status = .off
     private(set) var caption: String?
     private(set) var issue: String?
@@ -57,14 +58,15 @@ final class AITranslationPlayback {
     @ObservationIgnored private var draft: AITranslationCue?
     @ObservationIgnored private var preferences = AITranslationPreferences.load()
     @ObservationIgnored private var position = 0.0
-    @ObservationIgnored private var rate: Float = 1
     @ObservationIgnored private var playing = false
+    @ObservationIgnored private var pauseRevision: UInt64 = 0
     @ObservationIgnored private var audioAvailable = true
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var playbackWaiter: (id: UInt64, continuation: CheckedContinuation<Void, any Error>)?
     @ObservationIgnored private var gain: Float = 1
     @ObservationIgnored private var gainTask: Task<Void, Never>?
-    @ObservationIgnored private var output: TranslationDubbingAudio?
+    @ObservationIgnored private var volume: Float = 1
+    @ObservationIgnored private var output: (id: UUID, audio: TranslationDubbingAudio)?
     @ObservationIgnored var setOriginalAudioGain: ((Float) -> Void)?
 
     func setEnabled(_ value: Bool) {
@@ -87,7 +89,7 @@ final class AITranslationPlayback {
     func attach(media: AITranslationMedia, cache: RelayByteCache?, audioStreamIndex: Int?, position: Double) {
         guard enabled else { return }
         guard let cache else {
-            sourceUnavailable("当前串流无法从播放缓存提取音频。")
+            sourceUnavailable(RelayByteCache.Failure.unsupportedTransport.localizedDescription)
             return
         }
         let next = Input(media: media, cache: cache, audioStreamIndex: audioStreamIndex)
@@ -117,9 +119,14 @@ final class AITranslationPlayback {
     }
 
     func setDubbing(_ value: Bool) {
-        dubbing = value && mode == .live
-        audioAvailable = true
-        if !dubbing { restoreGain() }
+        guard enabled, mode == .live, dubbing != value else { return }
+        dubbing = value
+        if rate == 1, let input { start(input, at: position, preserveTimeline: true) }
+    }
+
+    func setVolume(_ value: Float) {
+        guard volume != value else { return }
+        volume = value
         updateDubbingClock()
     }
 
@@ -127,13 +134,18 @@ final class AITranslationPlayback {
         guard enabled else { return }
         if position.isFinite { self.position = max(0, position) }
         let changed = self.playing != playing
+        let wasRequestingDubbing = requestsDubbing
         self.playing = playing
-        self.rate = rate
-        if changed, let session {
+        if changed { pauseRevision &+= 1 }
+        if self.rate != rate { self.rate = rate }
+        if requestsDubbing != wasRequestingDubbing, let input {
+            start(input, at: self.position, preserveTimeline: true)
+        } else if changed, let session {
             let id = generation
+            let revision = pauseRevision
             Task { [weak self] in
-                guard let self, self.isCurrent(id), self.playing == playing else { return }
-                await session.setPaused(!playing)
+                guard let self, self.isCurrent(id), self.pauseRevision == revision else { return }
+                await session.setPaused(!playing, revision: revision)
             }
         }
         extractor?.updatePlaybackTime(self.position)
@@ -141,7 +153,6 @@ final class AITranslationPlayback {
             playbackWaiter = nil
             waiter.continuation.resume()
         }
-        if !canDub { restoreGain() }
         updateCaption()
         updateDubbingClock()
     }
@@ -205,7 +216,8 @@ final class AITranslationPlayback {
             guard isCurrent(generation) else { return }
             let job = AITranslationSessionCoordinator(store: AITranslationStorage.store, key: key, engine: engine,
                                                       options: .init(targetLanguage: language, vocabulary: words,
-                                                                     skipSilence: settings.skipSilence))
+                                                                     skipSilence: settings.skipSilence,
+                                                                     playLiveAudio: requestsDubbing))
             session = job
             reader = Task { [weak self] in
                 for await event in job.events {
@@ -216,7 +228,7 @@ final class AITranslationPlayback {
             let offset = max(0, position)
             let requestGeneration = await job.start(at: offset)
             guard isCurrent(generation) else { return }
-            await job.setPaused(!playing)
+            await job.setPaused(!playing, revision: pauseRevision)
             guard isCurrent(generation) else { return }
             let audio = AudioLookaheadExtractor(cache: input.cache, audioStreamIndex: input.audioStreamIndex,
                                                 startTime: offset, generation: requestGeneration, lookaheadSeconds: settings.mode.lookahead)
@@ -249,7 +261,6 @@ final class AITranslationPlayback {
                 }
                 reader?.cancel()
                 audioAvailable = false
-                restoreGain()
                 updateDubbingClock()
                 if let session { await session.stop() }
             }
@@ -272,7 +283,6 @@ final class AITranslationPlayback {
                 worker?.cancel()
                 extractor?.close()
                 audioAvailable = false
-                restoreGain()
                 updateDubbingClock()
             }
         case .timeline(let cues):
@@ -285,8 +295,10 @@ final class AITranslationPlayback {
         case .audio(let pcm, let startTime):
             if canDub {
                 updateDubbingClock()
-                output?.enqueue(pcm, at: startTime, session: generation)
+                output?.audio.enqueue(pcm, at: startTime)
             }
+        case .audioInterrupted:
+            stopDubbingOutput()
         }
     }
 
@@ -298,27 +310,40 @@ final class AITranslationPlayback {
         if caption != next { caption = next }
     }
 
-    private var canDub: Bool { enabled && playing && rate == 1 && dubbing && mode == .live && audioAvailable }
+    private var requestsDubbing: Bool { rate == 1 && dubbing && mode == .live }
+    private var canDub: Bool { enabled && playing && requestsDubbing && audioAvailable }
 
     private func updateDubbingClock() {
-        if canDub, output == nil {
-            output = TranslationDubbingAudio { [weak self] generation, event in
-                Task { @MainActor [weak self] in self?.dubbingEvent(event, generation: generation) }
-            }
+        guard canDub else {
+            stopDubbingOutput()
+            return
         }
-        output?.update(session: generation, position: position, allowed: canDub)
+        if output == nil {
+            let id = UUID()
+            let audio = TranslationDubbingAudio { [weak self] event in
+                Task { @MainActor [weak self] in self?.dubbingEvent(event, outputID: id) }
+            }
+            output = (id, audio)
+        }
+        output?.audio.update(position: position, volume: volume)
     }
 
-    private func dubbingEvent(_ event: TranslationDubbingAudio.Event, generation: UInt64) {
-        guard generation == self.generation, canDub else { return }
+    private func dubbingEvent(_ event: TranslationDubbingAudio.Event, outputID: UUID) {
+        guard output?.id == outputID, canDub else { return }
         switch event {
         case .started: rampGain(to: Float(min(1, max(0, preferences.originalAudioGain))))
         case .drained: rampGain(to: 1)
         case .unavailable:
             audioAvailable = false
             issue = "配音输出暂不可用，字幕可继续显示。"
-            restoreGain()
+            stopDubbingOutput()
         }
+    }
+
+    private func stopDubbingOutput() {
+        output?.audio.stop()
+        output = nil
+        restoreGain()
     }
 
     private func rampGain(to target: Float) {
@@ -328,7 +353,7 @@ final class AITranslationPlayback {
         gainTask = Task { [weak self] in
             for tick in 1...6 {
                 do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.gain = starting + (target - starting) * Float(tick) / 6
                 self.setOriginalAudioGain?(self.gain)
             }
@@ -387,8 +412,6 @@ final class AITranslationPlayback {
         canExport = false
         issue = nil
         audioAvailable = true
-        output?.stop()
-        output = nil
-        restoreGain()
+        stopDubbingOutput()
     }
 }

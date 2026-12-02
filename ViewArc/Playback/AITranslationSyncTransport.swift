@@ -11,7 +11,7 @@ enum AITranslationSyncDestination: Codable, Equatable, Sendable {
 }
 
 enum AITranslationSyncFailure: LocalizedError, Sendable {
-    case address, credential, keychain, folder, missing, tooLarge, changed, fileConflict, unsafeWrite, http(Int), network, profile
+    case address, credential, keychain, folder, missing, tooLarge, changed, localChanged, fileConflict, unsafeWrite, http(Int), network, profile, remoteProfile
 
     var errorDescription: String? {
         switch self {
@@ -22,11 +22,13 @@ enum AITranslationSyncFailure: LocalizedError, Sendable {
         case .missing: "同步位置还没有配置文件。"
         case .tooLarge: "同步位置的 JSON 配置过大。"
         case .changed: "同步文件已变更，请重新选择要保留的版本。"
+        case .localChanged: "本机配置刚刚发生了变化，请重新确认同步。"
         case .fileConflict: "同步文件夹有多个冲突版本，请在文件提供方保留一个版本后重试。"
         case .unsafeWrite: "同步服务未返回强 ETag，无法安全覆盖现有文件。"
         case .http(let status): "同步服务返回 HTTP \(status)。"
         case .network: "无法访问同步位置，请检查地址和连接。"
-        case .profile: "同步配置无效。请检查 JSON 文件和本机配置。"
+        case .profile: "本机配置无效，请检查 AI 设置。"
+        case .remoteProfile: "无法读取同步配置，请检查文件格式和版本。"
         }
     }
 }
@@ -201,11 +203,9 @@ actor AITranslationSyncTransport {
         do {
             let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else { throw AITranslationSyncFailure.folder }
-            let handle = try FileHandle(forReadingFrom: file)
-            defer { try? handle.close() }
-            let data = try handle.read(upToCount: AITranslationProfile.maximumBytes + 1) ?? Data()
-            guard data.count <= AITranslationProfile.maximumBytes else { throw AITranslationSyncFailure.tooLarge }
-            return data
+            return try AITranslationProfile.readContents(at: file)
+        } catch AITranslationProfile.Failure.tooLarge {
+            throw AITranslationSyncFailure.tooLarge
         } catch let error as NSError where isMissing(error) {
             return nil
         }

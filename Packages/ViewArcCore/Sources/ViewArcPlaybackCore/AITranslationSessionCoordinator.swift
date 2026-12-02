@@ -9,11 +9,13 @@ public struct AITranslationSessionOptions: Sendable {
     public let targetLanguage: String
     public let vocabulary: [String]
     public let skipSilence: Bool
+    public let playLiveAudio: Bool
 
-    public init(targetLanguage: String, vocabulary: [String] = [], skipSilence: Bool = true) {
+    public init(targetLanguage: String, vocabulary: [String] = [], skipSilence: Bool = true, playLiveAudio: Bool = false) {
         self.targetLanguage = targetLanguage
         self.vocabulary = Array(vocabulary.prefix(12))
         self.skipSilence = skipSilence
+        self.playLiveAudio = playLiveAudio
     }
 }
 
@@ -26,6 +28,7 @@ public enum AITranslationSessionEvent: Sendable {
     case timeline([AITranslationCue])
     case draft(AITranslationCue?)
     case audio(pcm: Data, startTime: Double)
+    case audioInterrupted
 }
 
 public actor AITranslationSessionCoordinator {
@@ -43,11 +46,13 @@ public actor AITranslationSessionCoordinator {
     private var started = false
     private var stopped = false
     private var paused = false
+    private var pauseRevision: UInt64 = 0
     private var minimumPosition = 0.0
 
     private var vad: LocalSpeechVAD
     private var segments: [LocalSpeechSegment] = []
     private var requests: [UUID: Task<Void, Never>] = [:]
+    private var restCapacityWaiters: [CheckedContinuation<Void, Never>] = []
     private var liveSpeech: LiveTranslationSpeechGate
     private var packets: [LiveTranslationSpeechGate.Packet] = []
     private var packetBytes = 0
@@ -112,8 +117,10 @@ public actor AITranslationSessionCoordinator {
         return current
     }
 
-    public func setPaused(_ paused: Bool) {
-        guard !stopped, self.paused != paused else { return }
+    public func setPaused(_ paused: Bool, revision: UInt64) {
+        guard !stopped, revision >= pauseRevision else { return }
+        pauseRevision = revision
+        guard self.paused != paused else { return }
         self.paused = paused
         guard !paused, started, status != .failed, status != .degraded else { return }
         switch engine {
@@ -124,7 +131,7 @@ public actor AITranslationSessionCoordinator {
         }
     }
 
-    public func append(pcm: Data, startTime: Double, generation: UInt64) {
+    public func append(pcm: Data, startTime: Double, generation: UInt64) async {
         guard isCurrent(generation), startTime.isFinite, !pcm.isEmpty,
               status != .failed, status != .degraded else { return }
         let rate = Double(TranslationPCMFrame.sampleRate)
@@ -135,26 +142,28 @@ public actor AITranslationSessionCoordinator {
         let gaps = snapshot.uncovered(requested)
         if gaps.isEmpty {
             publish(.cacheHit)
-            return
+        } else if status == .cacheHit {
+            publish(.buffering)
         }
-        if status == .cacheHit { publish(.buffering) }
-        for gap in gaps {
-            guard status != .failed, status != .degraded else { return }
+        for gap in options.playLiveAudio ? [requested] : gaps {
+            guard isCurrent(generation), !Task.isCancelled, status != .failed, status != .degraded else { return }
             guard let (data, position) = fragment(pcm, startTime: startTime, range: gap) else { continue }
             switch engine {
             case .rest(let provider):
-                enqueueREST(vad.append(pcm: data, startTime: position), using: provider, generation: generation)
+                let ready = vad.append(pcm: data, startTime: position)
+                await enqueueREST(ready, using: provider, generation: generation)
             case .geminiLive(let provider):
                 enqueue(liveSpeech.append(data, at: position), using: provider, generation: generation)
             }
         }
     }
 
-    public func endInput(generation: UInt64) {
+    public func endInput(generation: UInt64) async {
         guard isCurrent(generation), status != .failed, status != .degraded else { return }
         switch engine {
         case .rest(let provider):
-            enqueueREST(vad.finish(), using: provider, generation: generation)
+            let ready = vad.finish()
+            await enqueueREST(ready, using: provider, generation: generation)
         case .geminiLive(let provider):
             enqueue(liveSpeech.finish(), using: provider, generation: generation)
         }
@@ -183,18 +192,16 @@ public actor AITranslationSessionCoordinator {
         return (fragment, max(0, startTime + Double(start) / rate))
     }
 
-    private func enqueueREST(_ ready: [LocalSpeechSegment], using provider: any LiveTranslationProvider, generation: UInt64) {
-        guard !ready.isEmpty, status != .failed else { return }
-        let availableSlots = paused ? 0 : 2 - requests.count
-        let waiting = max(0, segments.count + ready.count - availableSlots)
-        guard waiting <= 4 else {
-            _ = cancelWork(shortFirst: true)
-            lastFailure = .timedOut
-            publish(.failed)
-            return
+    private func enqueueREST(_ ready: [LocalSpeechSegment], using provider: any LiveTranslationProvider,
+                             generation: UInt64) async {
+        for segment in ready {
+            while segments.count >= 4, isCurrent(generation), !Task.isCancelled, status != .failed {
+                await withCheckedContinuation { restCapacityWaiters.append($0) }
+            }
+            guard isCurrent(generation), !Task.isCancelled, status != .failed else { return }
+            segments.append(segment)
+            scheduleREST(provider, generation: generation)
         }
-        segments += ready
-        scheduleREST(provider, generation: generation)
     }
 
     private func scheduleREST(_ provider: any LiveTranslationProvider, generation: UInt64) {
@@ -220,6 +227,13 @@ public actor AITranslationSessionCoordinator {
                 await self?.finishREST(id, result: result, provider: provider, range: range, generation: generation)
             }
         }
+        if segments.count < 4 { resumeRESTInput() }
+    }
+
+    private func resumeRESTInput() {
+        let waiters = restCapacityWaiters
+        restCapacityWaiters.removeAll(keepingCapacity: true)
+        for waiter in waiters { waiter.resume() }
     }
 
     private func beginREST(_ id: UUID, segment: LocalSpeechSegment, generation: UInt64) -> Bool {
@@ -293,7 +307,9 @@ public actor AITranslationSessionCoordinator {
                 case .audio(let pcm, let time):
                     let duration = Double(pcm.count / 2) / Double(TranslationPCMFrame.sampleRate)
                     let span = AITranslationTimeRange(start: max(time, lastSentEnd ?? time), end: time + duration)
-                    for gap in snapshot.uncovered(span) {
+                    guard span.isValid else { continue }
+                    let gaps = options.playLiveAudio ? [span] : snapshot.uncovered(span)
+                    for gap in gaps {
                         guard isCurrent(generation), !Task.isCancelled else { return }
                         if paused {
                             let remainder = AITranslationTimeRange(start: gap.start, end: span.end)
@@ -361,11 +377,15 @@ public actor AITranslationSessionCoordinator {
             }
             if !polished.isEmpty { publish(.ready) }
         case .audio(let pcm, let startTime):
-            if startTime.isFinite, startTime >= minimumPosition {
+            if options.playLiveAudio, startTime.isFinite, startTime >= minimumPosition {
                 let position = max(startTime, lastDubStart ?? startTime)
                 lastDubStart = position
                 continuation.yield(.audio(pcm: pcm, startTime: position))
             }
+        case .outputInterrupted:
+            lastDubStart = nil
+            continuation.yield(.draft(nil))
+            if options.playLiveAudio { continuation.yield(.audioInterrupted) }
         case .reconnecting:
             publish(.buffering)
         }
@@ -396,6 +416,7 @@ public actor AITranslationSessionCoordinator {
         for task in requests.values { task.cancel() }
         requests.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
+        resumeRESTInput()
         vad = LocalSpeechVAD(skipSilence: options.skipSilence, shortFirst: shortFirst)
         sending?.cancel()
         sending = nil

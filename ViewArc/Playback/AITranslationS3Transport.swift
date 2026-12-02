@@ -95,7 +95,7 @@ enum AITranslationS3Failure: LocalizedError, Sendable {
         case .objectKey: "S3 对象键无效。"
         case .credentials: "请填写有效的 S3 Access Key ID 和 Secret Access Key。"
         case .keychain: "无法保存或读取 S3 钥匙串凭据。"
-        case .accessDenied: "S3 拒绝访问。请检查凭据、区域和对象权限。"
+        case .accessDenied: "S3 拒绝访问。请检查凭据、区域和对象权限。首次上传新对象时，AWS S3 还需要 s3:ListBucket 才能确认对象尚不存在。"
         case .redirected: "S3 要求重定向，请填写 Bucket 所在区域的 HTTPS 服务地址。"
         case .unsafeWrite: "S3 未返回强 ETag，无法安全覆盖现有配置。"
         case .network: "无法连接 S3，请检查服务地址和网络。"

@@ -43,6 +43,7 @@ struct DirectoryView: View {
             _loadedContext = State(initialValue: LoadContext(query: "", sort: sort, filter: .init(), vrOnly: false))
             _items = State(initialValue: cached.value.items)
             _offsets = State(initialValue: [cached.value.offset])
+            _totalCount = State(initialValue: cached.value.totalCount)
             _invalidItemCount = State(initialValue: cached.value.invalidItemCount)
         }
     }
@@ -97,7 +98,7 @@ struct DirectoryView: View {
             ContentUnavailableView {
                 Label(hasFilters || !context.query.isEmpty ? "无匹配结果" : "空目录", systemImage: "folder")
             } description: {
-                EmptyView()
+                if invalidItemCount > 0 { Text("服务器有 \(invalidItemCount) 条记录无法识别") }
             } actions: {
                 if hasFilters { Button("清除筛选", action: resetFilters) }
                 else { Button("刷新") { Task { await reload(force: true) } } }
@@ -258,7 +259,7 @@ struct DirectoryView: View {
 
     private func reload(force: Bool) async {
         let requested = context
-        guard folder != nil || !requested.query.isEmpty else { return }
+        guard model.isCurrent(account), folder != nil || !requested.query.isEmpty else { return }
         let id = UUID()
         generation = id
         let cached = requested.vrOnly ? nil : model.catalogCache.directory(
@@ -266,15 +267,17 @@ struct DirectoryView: View {
         )
         if loadedContext != requested {
             items = cached?.value.items ?? []
-            totalCount = nil
+            totalCount = cached?.value.totalCount
+            invalidItemCount = cached?.value.invalidItemCount ?? 0
         }
         loadedContext = requested
-        invalidItemCount = cached?.value.invalidItemCount ?? 0
         issue = nil
         loading = false
         if !force, let cached, cached.isFresh {
             items = cached.value.items
             offsets = [cached.value.offset]
+            totalCount = cached.value.totalCount
+            invalidItemCount = cached.value.invalidItemCount
             return
         }
         offsets = requested.requests(parentID: folder?.id).map { _ in 0 }
@@ -289,7 +292,7 @@ struct DirectoryView: View {
     }
 
     private func loadPage(replacing: Bool = false) async {
-        guard hasMore, !loading, !Task.isCancelled, loadedContext == context else { return }
+        guard hasMore, !loading, !Task.isCancelled, loadedContext == context, model.isCurrent(account) else { return }
         let requested = context
         let id = generation
         let stateRevision = model.userData.revision
@@ -301,6 +304,7 @@ struct DirectoryView: View {
         let results = await fetchCatalogPages(client: model.client, account: account, requests: requests, offsets: offsets, limit: 100)
         guard generation == id, context == requested, !Task.isCancelled, model.isCurrent(account) else { return }
         var collected = freshPage ? [] : items
+        var invalidCount = freshPage ? 0 : invalidItemCount
         var seen = Set(collected.map(\.id))
         var received = false
         for result in results {
@@ -312,7 +316,7 @@ struct DirectoryView: View {
                     (!requested.vrOnly || CatalogSearchMatching.isVR(item)) && seen.insert(item.id).inserted
                 }
                 offsets[result.index] = page.nextOffset
-                invalidItemCount += page.invalidItemCount
+                invalidCount += page.invalidItemCount
                 if requests.count == 1 { totalCount = page.totalCount }
             case .failure(let error):
                 if error is CancellationError { continue }
@@ -321,9 +325,10 @@ struct DirectoryView: View {
             }
         }
         if received {
+            invalidItemCount = invalidCount
             items = requests.count == 1 ? collected : sortedMedia(collected, by: requested.sort)
             if requests.count == 1 {
-                model.catalogCache.storeDirectory(.init(items: items, offset: offsets.first ?? nil, invalidItemCount: invalidItemCount),
+                model.catalogCache.storeDirectory(.init(items: items, offset: offsets.first ?? nil, totalCount: totalCount, invalidItemCount: invalidCount),
                                                   for: account.profile, parentID: folder?.id, query: requested.query,
                                                   sort: requested.sort, filter: requested.filter)
             } else if !hasMore { totalCount = collected.count }

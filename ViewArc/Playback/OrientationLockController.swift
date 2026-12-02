@@ -1,6 +1,6 @@
 import UIKit
 
-enum PlaybackScreenOrientation: CaseIterable, Hashable, Identifiable {
+enum PlaybackScreenOrientation: CaseIterable, Hashable, Identifiable, Sendable {
     case automatic, portrait, landscapeLeft, landscapeRight, portraitUpsideDown
 
     var id: Self { self }
@@ -31,8 +31,12 @@ final class OrientationLockController {
     static let shared = OrientationLockController()
 
     private final class Request: Sendable {
+        let mode: PlaybackScreenOrientation
         let mask: UIInterfaceOrientationMask
-        init(mask: UIInterfaceOrientationMask) { self.mask = mask }
+        init(mode: PlaybackScreenOrientation, mask: UIInterfaceOrientationMask) {
+            self.mode = mode
+            self.mask = mask
+        }
     }
 
     private let requests = NSMapTable<UIWindowScene, Request>.weakToStrongObjects()
@@ -46,23 +50,34 @@ final class OrientationLockController {
     }
 
     func setMode(_ mode: PlaybackScreenOrientation, in scene: UIWindowScene,
-                 onDenied: @escaping @MainActor () -> Void) {
+                 onDenied: @escaping @MainActor (PlaybackScreenOrientation) -> Void) {
         guard let mask = mode.mask else {
             requests.removeObject(forKey: scene)
             updateControllers(in: scene)
             return
         }
         let previous = requests.object(forKey: scene)
-        let request = Request(mask: mask)
+        let request = Request(mode: mode, mask: mask)
         requests.setObject(request, forKey: scene)
         updateControllers(in: scene)
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self, weak scene] _ in
             Task { @MainActor in
                 guard let self, let scene, self.requests.object(forKey: scene) === request else { return }
-                if let previous { self.requests.setObject(previous, forKey: scene) }
-                else { self.requests.removeObject(forKey: scene) }
+                let orientation: UIInterfaceOrientation
+                if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
+                else { orientation = scene.interfaceOrientation }
+                let currentMask = UIInterfaceOrientationMask(rawValue: 1 << orientation.rawValue)
+                let restoredMode: PlaybackScreenOrientation
+                // The previous choice may also have been denied while this request was pending.
+                if let previous, previous.mask == currentMask {
+                    self.requests.setObject(Request(mode: previous.mode, mask: previous.mask), forKey: scene)
+                    restoredMode = previous.mode
+                } else {
+                    self.requests.removeObject(forKey: scene)
+                    restoredMode = .automatic
+                }
                 self.updateControllers(in: scene)
-                onDenied()
+                onDenied(restoredMode)
             }
         }
     }
