@@ -1,5 +1,5 @@
 import XCTest
-@testable import ViewArc
+import ViewArcPlaybackCore
 
 final class ProgressiveMediaRangeTests: XCTestCase {
     func testReturnsLengthForMatchingPartialResponse() throws {
@@ -12,8 +12,10 @@ final class ProgressiveMediaRangeTests: XCTestCase {
 
     func testFullResponseOnlyPassesForUnrangedOrZeroBasedRequests() throws {
         XCTAssertNil(try length(nil, status: 200))
-        XCTAssertNil(try length("bytes=0-1", status: 200))
         XCTAssertNil(try length("bytes=0-", status: 200))
+        XCTAssertThrowsError(try length("bytes=0-1", status: 200)) { error in
+            XCTAssertEqual(error as? ProgressiveMediaRange.Failure, .ignored)
+        }
         XCTAssertThrowsError(try length("bytes=1-", status: 200)) { error in
             XCTAssertEqual(error as? ProgressiveMediaRange.Failure, .ignored)
         }
@@ -57,6 +59,19 @@ final class ProgressiveMediaRangeTests: XCTestCase {
         XCTAssertThrowsError(try length("bytes=0-", "bytes 0-9/100", contentEncoding: "gzip")) { error in
             XCTAssertEqual(error as? ProgressiveMediaRange.Failure, .encodedContent)
         }
+    }
+
+    func testResumeAcceptsOnlyTheRemainingRangeOfTheSameRepresentation() throws {
+        var resume = try XCTUnwrap(ProgressiveMediaRange.Resume(status: 206, contentRange: "bytes 100-199/300",
+                                                               length: 100, eTag: "\"video-v1\"", contentEncoding: nil))
+        resume.bytesSent = 30
+        XCTAssertEqual(resume.range, "bytes=130-199")
+        XCTAssertTrue(resume.accepts(status: 206, contentRange: "bytes 130-199/300", contentLength: " 70 ", eTag: "\"video-v1\"", contentEncoding: nil))
+        XCTAssertFalse(resume.accepts(status: 206, contentRange: "bytes 130-199/300", contentLength: "70", eTag: "\"video-v2\"", contentEncoding: nil))
+        XCTAssertFalse(resume.accepts(status: 206, contentRange: "bytes 129-199/300", contentLength: "71", eTag: "\"video-v1\"", contentEncoding: nil))
+        XCTAssertFalse(resume.accepts(status: 206, contentRange: "bytes 130-199/301", contentLength: "70", eTag: "\"video-v1\"", contentEncoding: nil))
+        XCTAssertNil(ProgressiveMediaRange.Resume(status: 200, contentRange: nil, length: 100,
+                                                 eTag: "W/\"video-v1\"", contentEncoding: nil))
     }
 
     private func length(_ requestedRange: String?, _ contentRange: String? = nil, status: Int = 206,

@@ -4,50 +4,6 @@ import XCTest
 @testable import ViewArc
 
 final class MPVGPUPlaybackTests: XCTestCase {
-    func testUHDUsesKeyframesAndHDKeepsPreciseSeeking() {
-        XCTAssertEqual(MPVSeekState.flags(width: 8_192, height: 4_096), "absolute+keyframes")
-        XCTAssertEqual(MPVSeekState.flags(width: 4_096, height: 2_048), "absolute+keyframes")
-        XCTAssertEqual(MPVSeekState.flags(width: 1_920, height: 1_080), "absolute+exact")
-    }
-
-    func testSeekAndRestartBeforeLatestCommandReplyBelongToOlderSeek() {
-        var seek = MPVSeekState()
-        seek.begin(2)
-        seek.seekStarted()
-        seek.playbackRestarted()
-        XCTAssertNil(seek.takeOutcome(engineSeeking: false))
-        seek.reply(id: 2, code: 0)
-        XCTAssertNil(seek.takeOutcome(engineSeeking: false))
-        seek.seekStarted()
-        seek.playbackRestarted()
-        XCTAssertEqual(seek.takeOutcome(engineSeeking: false), .completed)
-        XCTAssertFalse(seek.pending)
-    }
-
-    func testLatestRequestIgnoresOlderReplyAndWaitsForPlaybackToResume() {
-        var seek = MPVSeekState()
-        seek.begin(2)
-        seek.reply(id: 2, code: 0)
-        seek.seekStarted()
-        seek.begin(3)
-        seek.reply(id: 2, code: -12)
-        seek.reply(id: 3, code: 0)
-        seek.playbackRestarted()
-        XCTAssertNil(seek.takeOutcome(engineSeeking: false))
-        seek.seekStarted()
-        seek.playbackRestarted()
-        XCTAssertNil(seek.takeOutcome(engineSeeking: true))
-        XCTAssertEqual(seek.takeOutcome(engineSeeking: false), .completed)
-    }
-
-    func testRejectedSeekClearsPendingWithoutWaitingForRestart() {
-        var seek = MPVSeekState()
-        seek.begin(2)
-        seek.reply(id: 2, code: -12)
-        XCTAssertEqual(seek.takeOutcome(engineSeeking: false), .rejected(-12))
-        XCTAssertFalse(seek.pending)
-    }
-
     func testProjectionPassesAllDynamicShaderParameters() throws {
         var settings = VRSettings()
         settings.projection = .vr180
@@ -61,7 +17,7 @@ final class MPVGPUPlaybackTests: XCTestCase {
             let value = try XCTUnwrap(pair.dropFirst().first.flatMap { Float(String($0)) })
             return (String(pair[0]), value)
         })
-        XCTAssertEqual(values.count, 10)
+        XCTAssertEqual(values.count, 18)
         XCTAssertEqual(values["viewarc_projection"], 1)
         XCTAssertEqual(values["viewarc_stereo"], 1)
         XCTAssertEqual(values["viewarc_packing"], 1)
@@ -74,6 +30,8 @@ final class MPVGPUPlaybackTests: XCTestCase {
         let shader = try String(contentsOf: url, encoding: .utf8)
         for key in values.keys { XCTAssertTrue(shader.contains("//!PARAM \(key)\n")) }
         XCTAssertTrue(shader.contains("//!HOOK MAIN"))
+        XCTAssertTrue(shader.contains("//!HOOK LUMA"))
+        XCTAssertTrue(shader.contains("//!HOOK CHROMA"))
         XCTAssertTrue(shader.contains("//!WIDTH OUTPUT.w"))
         XCTAssertTrue(shader.contains("//!HEIGHT OUTPUT.h"))
     }

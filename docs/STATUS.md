@@ -1,25 +1,38 @@
 # 实现与验证记录
 
-## 当前阶段
+## ViewArc 0.1.0（构建 9）
 
-这是 0.1.0（构建 8）的源码修订。mpv 路径保留 VideoToolbox 原尺寸硬解。完整的 UHD NV12／P010 全景输入在 libplacebo 进行 RGB 合成前从原始亮度和色度平面投影到视口。连续跳转按当前请求的回执与后续播放事件更新状态，本地和远程 UHD 都按关键帧跳转。Jellyfin `Tags` 参与 VR 识别，中继在播放器断开时取消对应的旧上游请求。
-
-| 交付环节 | 记录 |
+| 交付环节 | 状态 |
 | --- | --- |
-| 源码 | SwiftUI、Jellyfin 本地包、AVFoundation、libmpv、Metal 和回环串流已完成当前修订。 |
-| Windows 源码查阅 | 已核对 mpv 0.41.0 的绝对跳转事件顺序，以及 libplacebo 7.360.1 的平面钩子与合成顺序。 |
-| Swift 单测 | 已更新现有跳转用例的预期。构建 8 未执行测试。 |
-| Xcode 实际编译 | 构建 8 待无签名编译与 IPA 打包。 |
-| 真机安装和功能 | 交付无签名 IPA，由用户自行签名、安装和验证。 |
-| 人工体验 | 待按 [人工验收清单](DEVICE-ACCEPTANCE.md) 走查。iPad 单列 18.x、26.x 的窗口表现和真机功能。 |
+| 源码实现 | Jellyfin 和图片管线、播放与中继、VR 和字幕、播放器界面、iPad 导航及媒体库改造已接入。 |
+| 源码核对 | 已对照接口、依赖锁和打包配置检查改动。 |
+| 自动化测试 | 已补充测试源码。本轮未执行。 |
+| Xcode 实际编译 | 待生成无签名设备版 IPA。 |
+| 真机安装与功能验证 | 待用户安装，使用真实 Jellyfin／OpenList／115 及目标片源确认。 |
+| 人工体验 | 待按 [人工验收清单](DEVICE-ACCEPTANCE.md) 记录。 |
 
-## 验证边界
+## 源码改动
 
-- 当前工程包含 34 个 Xcode 对象。已核对 MPVKit 产品和固定提交，也已核对 `Libmpv` 发布包的校验和、iOS 真机 arm64 及模拟器切片。SwiftPM 实际解析、完整依赖链接、Swift 类型检查、Metal 编译和 iOS 运行待 Xcode 验证。
-- Jellyfin 的请求、分页及串流路由包含自动化用例。尚待真实反向代理、超过万条的真实目录，以及用户服务器上的 Direct Play、Remux、HLS 转码和观看进度往返测试。
-- 搜索呈现 Jellyfin 返回的顺序，部分服务端版本会限制候选数量。实际 AV 轨道无法唯一匹配时，播放诊断与上报保留未知，需要用带可辨别音轨和字幕的样片核对映射。
-- VR 贴图、左右眼采样及 HLS 重写有用例。Metal 编译、纹理像素布局、横竖屏的 Core Motion 朝向、8-bit 与 10-bit / HDR 转换、不同设备的零拷贝路径和回环请求均待 Apple 平台验证。HDR 的显示效果和高分辨率的性能需要对应真机与样片。
-- mpv 使用 VideoToolbox 表面导入和 Vulkan／MoltenVK 的 GPU 呈现。实际支持的 HEVC 档次、NV12／P010、HDR、8192 × 4096 持续 60 fps、关键帧恢复耗时和窗口缩放需在目标 iPhone、iPad 上确认。硬件配置不支持指定片源时，mpv 直放报告失败。远程直放的落点受关键帧间隔影响。 [mpv 表面导入](https://github.com/mpv-player/mpv/blob/v0.41.0/video/out/hwdec/hwdec_vt_pl.m)
-- 手机头显的双目同屏、瞳距及镜片畸变、双鱼眼和 Cubemap 当前未实现。WebDAV、Files、SMB、Emby 未接入。目录和详情使用账户隔离的内存快照，图片使用有容量和寿命上限的本机缓存。视频本体按需读取。
-- 需要服务端预先打开的直播流、DVD／Blu-ray／ISO 直放当前未接入。移除账号会删除本机凭据，服务端 Token 由 Jellyfin 账号管理。
-- 按 [无签名 IPA 打包说明](BUILD.md) 交付。Jellyfin／OpenList／115 连接、真实片源和设备表现由用户验收。
+| 改造范围 | 文件与职责 |
+| --- | --- |
+| Jellyfin 与工程 | `Packages/ViewArcCore` 新增 Jellyfin 目录接口、图片请求和媒体元数据，拆出播放协议及 VR 投影模块。`ImagePipeline.swift`、`ThumbnailDiskCache.swift` 负责图片缓存。`Config`、`PrivacyInfo.xcprivacy`、`scripts/package-unsigned-ipa.sh` 和工作流承接版本、隐私和无签名打包。 |
+| 播放引擎 | `MPVPlayback.swift`、`MPVPlaybackSurface.swift`、`PlaybackEngine.swift`、`PlaybackController.swift` 负责 GPU、跳转、引擎及生命周期。`MediaRelay.swift`、`RelayTransfer.swift`、`RelayUpstream.swift` 负责回环请求。`AudioLifecycleController.swift`、`DiagnosticsRecorder.swift` 管理系统音频和脱敏诊断。 |
+| VR、字幕与连播 | `VRSettings.swift`、`VRVideoFormat.swift`、`VRStateController.swift`、两套着色器和 `PanoramaRenderer.swift` 负责投影、姿态和 HDR。`SubtitleController.swift`、`SidecarSubtitleStore.swift`、`VRSubtitleViews.swift`、`PlaybackQueue.swift`、`PlayerGestureOverlay.swift`、`RemoteCommandBridge.swift`、`OrientationLockController.swift` 承接字幕、队列与交互。 |
+| 播放界面 | `ArcTheme.swift`、`ArcComponents.swift`、`ArcStyle.swift`、`PlayerScreen.swift`、`PlaybackSurface.swift`、`PlayerLiveDrawer.swift`、`SubtitleOptionsView.swift` 和 `DiagnosticsDetailView.swift`。 |
+| iPad 和媒体库 | `ViewArcApp.swift`、`CatalogViews.swift`、`CatalogSnapshotCache.swift`、`DirectoryView.swift`、`GlobalSearchView.swift`、`MediaDetailsView.swift`、`SeriesDetailView.swift`、`PersonDetailView.swift`、`PlaybackLaunchCoordinator.swift`、`UserDataStore.swift`、`ServersView.swift`、`LANDiscovery.swift` 和 `AccountVault.swift`。 |
+
+源码核对中同时处理了四处状态问题。迟到的跳转事件仅能结束对应请求。拖动取消旧连接后，正在暂停的上游请求也随之取消。切段时按语言与轨道信息选择新片源字幕，显式关闭会保留，旧段停止上报先于新段开始。收藏与已看状态按账号、条目和字段处理同时写入，失败会回到之前的状态。
+
+新增及更新的测试源码覆盖 Jellyfin 请求和字段、VR 命名与几何、字幕解析、连续跳转与超时、外部直链缓存、HTTP 429 和 Range、回环重签和断流续传、引擎切换与后台命令、播放上报顺序，以及收藏与已看状态。
+
+## 播放路径与真机验证边界
+
+- mpv 将原尺寸 VideoToolbox 解码表面交给 Vulkan／MoltenVK。全景着色器从 NV12／P010 原始亮度和色度平面投影视口，再合成输出。平面片源使用正常画幅和旋转信息。支持原生路径的全景从 `AVPlayerItemVideoOutput` 提供 NV12／P010，由 Metal 纹理缓存读取。
+- 本地与远程 UHD 跳转使用关键帧。拖动提交后的播放恢复、8K HEVC `hev1`／`hvc1` 持续 60 fps、HDR 色彩、120 Hz 体感界面和后台恢复都需要对应设备、网络和真实片源确认。
+- 远程直链缓存按当前播放会话使用。符合条件的过期跳转可重签。同一媒体传输中断后，续读需要能核对同一端点、强 ETag 和 Range 边界。外部 DNS 主机的后续跳转限在已获委派的同一主机上。可分类为公网的 IP 字面量允许有限的 HTTPS 高端口；外部请求始终匿名发送。HTTP 429 按上游限流处理。
+- Jellyfin UDP 广播发现取决于系统局域网权限及 Apple 的 multicast entitlement。默认工程保留手动地址登录入口。 [Apple 局域网隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+- iPhone 和 iPad 均使用同一原生工程。着色器、原生 HDR、字幕、PiP、锁屏媒体命令、iPad 侧边栏及窄窗口行为待 Xcode 与实机验证。图片缓存和首页快照按账号隔离；视频按需串流。
+
+## 无签名交接
+
+在指定提交运行 `bash scripts/package-unsigned-ipa.sh`，交付 `ViewArc-*-unsigned.ipa` 和源码提交号。 [构建说明](BUILD.md)

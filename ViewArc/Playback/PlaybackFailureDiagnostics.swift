@@ -6,6 +6,7 @@ enum PlaybackFailurePhase: String {
     case externalOpening = "mpv 打开媒体"
     case reading = "播放期间读取媒体"
     case playerState = "读取系统播放器状态"
+    case audioSession = "启动音频会话"
 
     var message: String {
         switch self {
@@ -14,6 +15,7 @@ enum PlaybackFailurePhase: String {
         case .externalOpening: "mpv 未能打开原片。请查看播放诊断。"
         case .reading: "播放期间读取媒体失败。请查看诊断。"
         case .playerState: "系统返回了无法识别的播放状态。"
+        case .audioSession: "音频设备暂时无法用于播放。"
         }
     }
 }

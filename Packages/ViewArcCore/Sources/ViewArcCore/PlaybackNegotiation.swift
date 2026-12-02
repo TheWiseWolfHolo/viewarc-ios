@@ -135,9 +135,12 @@ extension JellyfinClient {
 
         let chosenSubtitle = subtitleStreamIndex ?? boundSubtitle
         if let chosenSubtitle, chosenSubtitle >= 0 {
-            guard chosenSubtitle == boundSubtitle, query.value("SubtitleMethod")?.lowercased() == "hls",
-                  source.subtitleStreams.contains(where: { $0.index == chosenSubtitle && $0.isTextSubtitleStream })
-            else { return nil }
+            guard chosenSubtitle == boundSubtitle,
+                  let stream = source.subtitleStreams.first(where: { $0.index == chosenSubtitle && $0.isTextSubtitleStream }),
+                  let method = query.value("SubtitleMethod").flatMap(PlaybackSubtitleDelivery.init),
+                  method == .hls || (method == .external && stream.isExternal && stream.codec.map {
+                      ApplePlaybackProfile.externalSubtitleFormats.contains($0.lowercased())
+                  } == true) else { return nil }
         }
         if subtitleStreamIndex == -1, let boundSubtitle, boundSubtitle >= 0 { return nil }
 
@@ -274,7 +277,8 @@ struct PlaybackInfoRequest: Encodable {
         allowVideoStreamCopy = !forceCompatibility
         allowAudioStreamCopy = !forceCompatibility
         maxStreamingBitrate = forceCompatibility ? CompatibilityLimits.streamingBitrate : nil
-        deviceProfile = ApplePlaybackProfile(forceCompatibility: forceCompatibility)
+        deviceProfile = ApplePlaybackProfile(forceCompatibility: forceCompatibility,
+                                             offersDirectPlay: enableDirectPlay && !forceCompatibility)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -288,20 +292,29 @@ struct PlaybackInfoRequest: Encodable {
 }
 
 private struct ApplePlaybackProfile: Encodable {
-    let name = "ViewArc AVFoundation"
+    static let externalSubtitleFormats = ["srt", "ass", "ssa", "vtt", "webvtt", "subrip"]
+    let name = "ViewArc AVFoundation and libmpv"
     let maxStreamingBitrate: Int
     let maxStaticBitrate = 240_000_000
     let directPlayProfiles = [
-        DirectPlayProfile(container: "mp4,m4v,mov", type: "Video", videoCodec: "h264,hevc",
-                          audioCodec: "aac,ac3,eac3,alac,mp3,pcm_s16le,pcm_s24le"),
+        DirectPlayProfile(container: "mp4,m4v,mov,mkv,webm,ts,flv,avi", type: "Video", videoCodec: "h264,hevc,vp9,av1",
+                          audioCodec: "aac,ac3,eac3,alac,mp3,opus,flac,vorbis,dts,truehd,pcm_s16le,pcm_s24le"),
     ]
     let transcodingProfiles: [TranscodingProfile]
-    let subtitleProfiles = [SubtitleProfile(format: "mov_text", method: "Embed"),
-                            SubtitleProfile(format: "webvtt", method: "Hls")]
+    let subtitleProfiles: [SubtitleProfile]
 
-    init(forceCompatibility: Bool) {
+    init(forceCompatibility: Bool, offersDirectPlay: Bool) {
         maxStreamingBitrate = forceCompatibility ? CompatibilityLimits.streamingBitrate : 240_000_000
         transcodingProfiles = [TranscodingProfile(forceCompatibility: forceCompatibility)]
+        let hls = [SubtitleProfile(format: "webvtt", method: "Hls")]
+        if offersDirectPlay {
+            let external = Self.externalSubtitleFormats.map { SubtitleProfile(format: $0, method: "External") }
+            let embedded = ["srt", "ass", "ssa", "mov_text", "webvtt", "pgssub", "dvdsub"]
+                .map { SubtitleProfile(format: $0, method: "Embed") }
+            subtitleProfiles = hls + external + embedded
+        } else {
+            subtitleProfiles = hls
+        }
     }
 
     enum CodingKeys: String, CodingKey {

@@ -1,0 +1,299 @@
+import Combine
+import Foundation
+import ImageIO
+import UIKit
+import ViewArcCore
+
+@MainActor
+final class ThumbnailStore {
+    private struct MemoryEntry {
+        let image: UIImage
+        let bytes: Int
+        var accessed: UInt64
+    }
+
+    private struct Flight {
+        let id: UUID
+        let task: Task<UIImage, any Error>
+        var consumers: Set<UUID>
+    }
+
+    private let disk = ThumbnailDiskCache()
+    private let memoryLimit = Int(min(256 * 1_024 * 1_024, max(96 * 1_024 * 1_024, ProcessInfo.processInfo.physicalMemory / 32)))
+    private let countLimit = 400
+    private let placeholders = NSCache<NSString, UIImage>()
+    private var memory: [ThumbnailCacheKey: MemoryEntry] = [:]
+    private var memoryBytes = 0
+    private var accessOrder: UInt64 = 0
+    private var inFlight: [ThumbnailCacheKey: Flight] = [:]
+    private var generation = 0
+    private var pendingClear: Task<Bool, Never>?
+    private var memoryWarnings: AnyCancellable?
+
+    init() {
+        placeholders.countLimit = 100
+        memoryWarnings = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.clearMemory() }
+            }
+    }
+
+    static func widthBucket(_ width: Int) -> Int {
+        [240, 400, 640, 960, 1_600].first { $0 >= width } ?? 1_600
+    }
+
+    static func artworkKey(for account: JellyfinAccount, item: MediaItem, width: Int,
+                           preferred: [ImageKind] = [.primary]) -> [ThumbnailCacheKey] {
+        let size = widthBucket(width)
+        return item.images(preferred: preferred).map { key(for: account, image: $0, width: size) }
+    }
+
+    func cachedImage(for key: ThumbnailCacheKey) -> UIImage? {
+        guard let entry = memory[key] else { return nil }
+        accessOrder += 1
+        memory[key]?.accessed = accessOrder
+        return entry.image
+    }
+
+    func cachedImage(for account: JellyfinAccount, item: MediaItem, width: Int,
+                     preferred: [ImageKind] = [.primary]) -> UIImage? {
+        for key in Self.artworkKey(for: account, item: item, width: width, preferred: preferred) {
+            if let image = cachedImage(for: key) { return image }
+        }
+        return nil
+    }
+
+    func placeholder(for item: MediaItem, preferred: [ImageKind]) -> UIImage? {
+        guard let hash = item.images(preferred: preferred).compactMap(\.blurHash).first else { return nil }
+        let cacheKey = hash as NSString
+        if let image = placeholders.object(forKey: cacheKey) { return image }
+        guard let image = BlurHashDecoder.image(for: hash) else { return nil }
+        placeholders.setObject(image, forKey: cacheKey)
+        return image
+    }
+
+    func image(client: JellyfinClient, account: JellyfinAccount, item: MediaItem, width: Int,
+               preferred: [ImageKind] = [.primary]) async throws -> UIImage {
+        let width = Self.widthBucket(width)
+        if let cached = cachedImage(for: account, item: item, width: width, preferred: preferred) { return cached }
+        let candidates = item.images(preferred: preferred)
+        for (index, candidate) in candidates.enumerated() {
+            do {
+                return try await load(client: client, account: account, image: candidate, width: width)
+            } catch JellyfinError.notFound where index < candidates.count - 1 {
+                continue
+            }
+        }
+        throw JellyfinError.notFound
+    }
+
+    @discardableResult
+    func clear(for accountID: String? = nil) -> Task<Bool, Never> {
+        let accountDigest = accountID.map { ThumbnailCacheKey.digest([$0]) }
+        generation += 1
+        let staleFlights = inFlight.keys.filter { accountDigest == nil || $0.accountDigest == accountDigest }
+        for key in staleFlights { inFlight.removeValue(forKey: key)?.task.cancel() }
+        if let accountDigest {
+            let keys = memory.keys.filter { $0.accountDigest == accountDigest }
+            for key in keys { memoryBytes -= memory.removeValue(forKey: key)?.bytes ?? 0 }
+            // BlurHash entries have no account ID and may be reused by several accounts.
+            placeholders.removeAllObjects()
+        } else {
+            clearMemory()
+        }
+        let previous = pendingClear
+        let generation = generation
+        let operation = Task { [disk] in
+            _ = await previous?.value
+            return await disk.clear(for: accountDigest, through: generation)
+        }
+        pendingClear = operation
+        return operation
+    }
+
+    func totalBytes() async -> Int {
+        _ = await pendingClear?.value
+        return await disk.totalBytes()
+    }
+
+    func setDiskLimit(_ bytes: Int) async {
+        _ = await pendingClear?.value
+        await disk.setByteLimit(bytes)
+    }
+
+    private static func key(for account: JellyfinAccount, image: ImageReference, width: Int) -> ThumbnailCacheKey {
+        ThumbnailCacheKey(accountID: account.profile.id, itemID: image.itemID, width: width,
+                          artworkIdentity: ThumbnailCacheKey.digest([image.kind.rawValue, image.tag, image.index.map { String($0) } ?? ""]))
+    }
+
+    private func load(client: JellyfinClient, account: JellyfinAccount, image: ImageReference, width: Int) async throws -> UIImage {
+        try Task.checkCancellation()
+        let key = Self.key(for: account, image: image, width: width)
+        if let image = cachedImage(for: key) { return image }
+        let consumer = UUID()
+        let flight: Flight
+        if var existing = inFlight[key] {
+            existing.consumers.insert(consumer)
+            flight = existing
+        } else {
+            flight = startLoad(client: client, account: account, image: image, width: width, key: key, consumer: consumer)
+        }
+        inFlight[key] = flight
+        let flightID = flight.id
+        return try await withTaskCancellationHandler {
+            defer { finished(consumer, flightID: flightID, key: key) }
+            let result = try await flight.task.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in self?.finished(consumer, flightID: flightID, key: key) }
+        }
+    }
+
+    private func startLoad(client: JellyfinClient, account: JellyfinAccount, image: ImageReference, width: Int,
+                           key: ThumbnailCacheKey, consumer: UUID) -> Flight {
+        let generation = generation
+        let clear = pendingClear
+        let task = Task { [weak self, disk] in
+            _ = await clear?.value
+            try Task.checkCancellation()
+            if let data = await disk.data(for: key, generation: generation) {
+                if let cached = await Self.downsample(data, width: width) {
+                    try Task.checkCancellation()
+                    guard let self else { throw CancellationError() }
+                    return remember(cached, for: key)
+                }
+                await disk.remove(key, generation: generation)
+            }
+            try Task.checkCancellation()
+            let data = try await client.image(for: account, itemID: image.itemID, kind: image.kind, tag: image.tag,
+                                              width: width, index: image.index)
+            guard let fetched = await Self.downsample(data, width: width) else { throw JellyfinError.invalidResponse }
+            try Task.checkCancellation()
+            await disk.store(data, for: key, generation: generation)
+            try Task.checkCancellation()
+            guard let self else { throw CancellationError() }
+            return remember(fetched, for: key)
+        }
+        return Flight(id: UUID(), task: task, consumers: [consumer])
+    }
+
+    private func finished(_ consumer: UUID, flightID: UUID, key: ThumbnailCacheKey) {
+        guard var flight = inFlight[key], flight.id == flightID else { return }
+        flight.consumers.remove(consumer)
+        if flight.consumers.isEmpty {
+            inFlight.removeValue(forKey: key)
+            flight.task.cancel()
+        } else {
+            inFlight[key] = flight
+        }
+    }
+
+    private func remember(_ bitmap: ThumbnailBitmap, for key: ThumbnailCacheKey) -> UIImage {
+        let image = bitmap.image
+        let result = UIImage(cgImage: image)
+        let cost = image.bytesPerRow * image.height
+        guard cost <= memoryLimit else { return result }
+        memoryBytes -= memory.removeValue(forKey: key)?.bytes ?? 0
+        while memory.count >= countLimit || memoryBytes + cost > memoryLimit {
+            guard let oldest = memory.min(by: { $0.value.accessed < $1.value.accessed }) else { break }
+            memoryBytes -= oldest.value.bytes
+            memory.removeValue(forKey: oldest.key)
+        }
+        accessOrder += 1
+        memory[key] = MemoryEntry(image: result, bytes: cost, accessed: accessOrder)
+        memoryBytes += cost
+        return result
+    }
+
+    private func clearMemory() {
+        memory.removeAll()
+        memoryBytes = 0
+        placeholders.removeAllObjects()
+    }
+
+    private struct ThumbnailBitmap: @unchecked Sendable {
+        // ImageIO produces immutable thumbnails.
+        let image: CGImage
+    }
+
+    private nonisolated static func downsample(_ data: Data, width: Int) async -> ThumbnailBitmap? {
+        await Task.detached(priority: .utility) { () -> ThumbnailBitmap? in
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: width,
+                  ] as CFDictionary) else { return nil }
+            return ThumbnailBitmap(image: image)
+        }.value
+    }
+}
+
+@MainActor
+enum BlurHashDecoder {
+    private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~".utf8)
+
+    static func image(for hash: String) -> UIImage? {
+        let bytes = Array(hash.utf8)
+        func decode(_ start: Int, _ count: Int) -> Int? {
+            guard start + count <= bytes.count else { return nil }
+            var value = 0
+            for character in bytes[start..<(start + count)] {
+                guard let digit = alphabet.firstIndex(of: character) else { return nil }
+                value = value * 83 + digit
+            }
+            return value
+        }
+        guard (6...166).contains(bytes.count), let size = decode(0, 1), size < 81,
+              let strength = decode(1, 1), let dc = decode(2, 4), dc <= 0xff_ff_ff else { return nil }
+        let xCount = size % 9 + 1
+        let yCount = size / 9 + 1
+        let components = xCount * yCount
+        guard bytes.count == 4 + components * 2 else { return nil }
+        let maximum = Double(strength + 1) / 166
+        func srgbToLinear(_ value: Int) -> Double {
+            let v = Double(value) / 255
+            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        func linearToSRGB(_ value: Double) -> UInt8 {
+            let v = min(1, max(0, value))
+            let converted = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055
+            return UInt8(clamping: Int((converted * 255).rounded()))
+        }
+        func ac(_ value: Int) -> Double {
+            let v = Double(value - 9) / 9
+            return v * abs(v) * maximum
+        }
+        var colors = [(srgbToLinear(dc >> 16), srgbToLinear((dc >> 8) & 255), srgbToLinear(dc & 255))]
+        for index in 1..<components {
+            guard let value = decode(4 + index * 2, 2), value < 19 * 19 * 19 else { return nil }
+            colors.append((ac(value / (19 * 19)), ac((value / 19) % 19), ac(value % 19)))
+        }
+        let width = 16, height = 12
+        let xTerms = (0..<width).map { x in (0..<xCount).map { cos(.pi * Double(x * $0) / Double(width)) } }
+        let yTerms = (0..<height).map { y in (0..<yCount).map { cos(.pi * Double(y * $0) / Double(height)) } }
+        var pixels = [UInt8]()
+        pixels.reserveCapacity(width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                var red = 0.0, green = 0.0, blue = 0.0
+                for (index, color) in colors.enumerated() {
+                    let basis = xTerms[x][index % xCount] * yTerms[y][index / xCount]
+                    red += color.0 * basis
+                    green += color.1 * basis
+                    blue += color.2 * basis
+                }
+                pixels.append(contentsOf: [linearToSRGB(red), linearToSRGB(green), linearToSRGB(blue), 255])
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let cgImage = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                                    space: colorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}

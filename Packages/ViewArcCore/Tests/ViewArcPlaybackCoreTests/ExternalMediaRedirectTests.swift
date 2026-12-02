@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import ViewArc
+import ViewArcPlaybackCore
 
 final class ExternalMediaRedirectTests: XCTestCase {
     private let jellyfin = "jellyfin.media.example.net"
@@ -58,6 +58,17 @@ final class ExternalMediaRedirectTests: XCTestCase {
         XCTAssertEqual(decision(for: link, delegatedHost: "assets.example.net"), .rejected)
         XCTAssertEqual(ExternalMediaRedirect.evaluate(link, jellyfinHost: jellyfin + ".") { _ in false },
                        .rejected)
+    }
+
+    func testOnlyPublicIPLiteralsCanUseAlternateHTTPSPorts() throws {
+        for address in ["8.8.8.8", "[2606:4700:4700::1111]"] {
+            let link = try XCTUnwrap(URL(string: "https://\(address):8443/video.mp4"))
+            guard case .allowed = decision(for: link) else { return XCTFail("Expected a public IP literal") }
+        }
+        for address in ["100.64.0.1", "192.168.1.1", "169.254.169.254", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "assets.example.net"] {
+            let link = try XCTUnwrap(URL(string: "https://\(address):8443/video.mp4"))
+            XCTAssertEqual(decision(for: link), .rejected)
+        }
     }
 
     func testAnonymousRequestsCarryOnlySafeHeadersAndTheOriginalURL() throws {

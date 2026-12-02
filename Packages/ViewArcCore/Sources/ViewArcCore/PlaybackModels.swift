@@ -25,6 +25,8 @@ public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, Cust
     public let name: String?
     public let container: String?
     public let bitrate: Int?
+    public let size: Int64?
+    public let path: String?
     public let runtimeTicks: Int64?
     public let video3DFormat: String?
     public let mediaStreams: [MediaStreamInfo]
@@ -41,9 +43,15 @@ public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, Cust
     public var videoStream: MediaStreamInfo? { mediaStreams.first { $0.kind == "Video" } }
     public var audioStreams: [MediaStreamInfo] { mediaStreams.filter { $0.kind == "Audio" } }
     public var subtitleStreams: [MediaStreamInfo] { mediaStreams.filter { $0.kind == "Subtitle" } }
+    public var fileName: String? {
+        guard let path else { return nil }
+        let mediaPath = path.contains("://") ? URLComponents(string: path)?.path : path
+        return mediaPath?.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init)
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", container = "Container", bitrate = "Bitrate", runtimeTicks = "RunTimeTicks"
+        case size = "Size", path = "Path"
         case video3DFormat = "Video3DFormat", mediaStreams = "MediaStreams"
         case defaultAudioStreamIndex = "DefaultAudioStreamIndex", defaultSubtitleStreamIndex = "DefaultSubtitleStreamIndex"
         case supportsDirectPlay = "SupportsDirectPlay", supportsDirectStream = "SupportsDirectStream"
@@ -58,6 +66,8 @@ public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, Cust
         name = try fields.decodeIfPresent(String.self, forKey: .name)
         container = try fields.decodeIfPresent(String.self, forKey: .container)
         bitrate = try fields.decodeIfPresent(Int.self, forKey: .bitrate)
+        size = try fields.decodeIfPresent(Int64.self, forKey: .size)
+        path = try fields.decodeIfPresent(String.self, forKey: .path)
         runtimeTicks = try fields.decodeIfPresent(Int64.self, forKey: .runtimeTicks)
         video3DFormat = try fields.decodeIfPresent(String.self, forKey: .video3DFormat)
         mediaStreams = try fields.decodeIfPresent([MediaStreamInfo].self, forKey: .mediaStreams) ?? []
@@ -76,7 +86,7 @@ public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, Cust
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable {
+public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable, CustomStringConvertible, CustomReflectable {
     public let index: Int
     public let kind: String
     public let codec: String?
@@ -94,6 +104,19 @@ public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable {
     public let isDefault: Bool
     public let isForced: Bool
     public let isTextSubtitleStream: Bool
+    public let deliveryURL: String?
+    public let supportsExternalStream: Bool
+    public let path: String?
+    public let displayLanguage: String?
+    public let averageFrameRate: Double?
+    public let realFrameRate: Double?
+    public let channels: Int?
+    public let channelLayout: String?
+    public let profile: String?
+    public let codecTag: String?
+    public let colorSpace: String?
+    public let colorTransfer: String?
+    public let colorPrimaries: String?
 
     let delivery: PlaybackSubtitleDelivery?
 
@@ -105,6 +128,10 @@ public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable {
         case videoRangeType = "VideoRangeType", video3DFormat = "Video3DFormat"
         case isExternal = "IsExternal", isDefault = "IsDefault", isForced = "IsForced"
         case isTextSubtitleStream = "IsTextSubtitleStream", delivery = "DeliveryMethod"
+        case deliveryURL = "DeliveryUrl", supportsExternalStream = "SupportsExternalStream", path = "Path"
+        case displayLanguage = "DisplayLanguage", averageFrameRate = "AverageFrameRate", realFrameRate = "RealFrameRate"
+        case channels = "Channels", channelLayout = "ChannelLayout", profile = "Profile", codecTag = "CodecTag"
+        case colorSpace = "ColorSpace", colorTransfer = "ColorTransfer", colorPrimaries = "ColorPrimaries"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -129,7 +156,23 @@ public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable {
         isTextSubtitleStream = try fields.decodeIfPresent(Bool.self, forKey: .isTextSubtitleStream)
             ?? (kind == "Subtitle" && codec.map { textCodecs.contains($0.lowercased()) } == true)
         delivery = try fields.decodeIfPresent(String.self, forKey: .delivery).flatMap(PlaybackSubtitleDelivery.init)
+        deliveryURL = try fields.decodeIfPresent(String.self, forKey: .deliveryURL)
+        supportsExternalStream = try fields.decodeIfPresent(Bool.self, forKey: .supportsExternalStream) ?? false
+        path = try fields.decodeIfPresent(String.self, forKey: .path)
+        displayLanguage = try fields.decodeIfPresent(String.self, forKey: .displayLanguage)
+        averageFrameRate = try fields.decodeIfPresent(Double.self, forKey: .averageFrameRate)
+        realFrameRate = try fields.decodeIfPresent(Double.self, forKey: .realFrameRate)
+        channels = try fields.decodeIfPresent(Int.self, forKey: .channels)
+        channelLayout = try fields.decodeIfPresent(String.self, forKey: .channelLayout)
+        profile = try fields.decodeIfPresent(String.self, forKey: .profile)
+        codecTag = try fields.decodeIfPresent(String.self, forKey: .codecTag)
+        colorSpace = try fields.decodeIfPresent(String.self, forKey: .colorSpace)
+        colorTransfer = try fields.decodeIfPresent(String.self, forKey: .colorTransfer)
+        colorPrimaries = try fields.decodeIfPresent(String.self, forKey: .colorPrimaries)
     }
+
+    public var description: String { "MediaStreamInfo(index: \(index))" }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
 public enum PlaybackMode: String, CaseIterable, Hashable, Sendable {

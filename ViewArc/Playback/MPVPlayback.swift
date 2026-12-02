@@ -3,72 +3,35 @@ import Foundation
 import Libmpv
 import QuartzCore
 import ViewArcCore
-
-struct MPVSeekState {
-    enum Outcome: Equatable { case completed, rejected(Int32) }
-
-    private var requestID: UInt64?
-    private var acknowledged = false
-    private var observedSeek = false
-    private var restarted = false
-    private var rejection: Int32?
-
-    var pending: Bool { requestID != nil }
-
-    static func usesKeyframes(width: Int64?, height: Int64?) -> Bool {
-        (width ?? 0) >= 3_840 || (height ?? 0) >= 2_160
-    }
-
-    static func flags(width: Int64?, height: Int64?) -> String {
-        usesKeyframes(width: width, height: height) ? "absolute+keyframes" : "absolute+exact"
-    }
-
-    mutating func begin(_ id: UInt64) {
-        self = Self()
-        requestID = id
-    }
-
-    mutating func reply(id: UInt64, code: Int32) {
-        guard requestID == id else { return }
-        if code < 0 { rejection = code }
-        else { acknowledged = true }
-    }
-
-    mutating func seekStarted() {
-        // mpv queues an absolute seek, replies, then emits SEEK from the playloop.
-        // Events before this request's reply can still belong to the previous seek.
-        guard acknowledged else { return }
-        observedSeek = true
-        restarted = false
-    }
-
-    mutating func playbackRestarted() {
-        if observedSeek { restarted = true }
-    }
-
-    mutating func takeOutcome(engineSeeking: Bool) -> Outcome? {
-        if let rejection {
-            self = Self()
-            return .rejected(rejection)
-        }
-        guard acknowledged, restarted, !engineSeeking else { return nil }
-        self = Self()
-        return .completed
-    }
-}
+import ViewArcPlaybackCore
 
 @MainActor
 final class MPVPlayback {
+    private struct PlaneAlignment: Equatable {
+        let width: Int64
+        let height: Int64
+
+        init(settings: VRSettings) {
+            if settings.projection == .cubemap3x2 || settings.projection == .eac360 {
+                width = settings.stereo == .sideBySide ? 12 : 6
+                height = settings.stereo == .topBottom ? 8 : 4
+            } else {
+                width = 4
+                height = 4
+            }
+        }
+    }
     struct Failure: Error {
         let code: Int32
     }
 
-    struct Track {
+    struct Track: Equatable {
         let type: String
         let id: String
         let streamIndex: Int?
         let title: String
-        let isTextSubtitle: Bool
+        let codec: String
+        let externalPath: String?
 
         var option: PlaybackTrack { PlaybackTrack(id: id, title: title) }
     }
@@ -94,17 +57,25 @@ final class MPVPlayback {
         var subtitleText = ""
         var videoTrackCount = 0
         var stereo: VRStereoLayout?
+        var reversedStereo = false
+        var framesPerSecond: Double?
+        var bitrate: Double?
+        var hdrTransfer: String?
         var hardwareDecode = false
         var hardwareFormat: String?
         var videoConfigured = false
         var projectingVideoPlanes = false
         var droppedFrames: Int64?
+        var decoderWarnings = 0
+        var audioWarnings = 0
+        var videoWarnings = 0
+        var subtitleError: Int32?
     }
 
     private enum Property: UInt64, CaseIterable {
         case position, duration, cacheDuration, buffering, seeking, paused, seekable
         case audio, subtitle, subtitleText, hardwareDecode, droppedFrames, stereo
-        case decodedWidth, decodedHeight, hardwareFormat, videoConfigured
+        case decodedWidth, decodedHeight, hardwareFormat, videoConfigured, trackCount, framesPerSecond, bitrate, transfer
 
         var observation: (name: String, format: mpv_format) {
             switch self {
@@ -125,6 +96,10 @@ final class MPVPlayback {
             case .decodedHeight: ("video-dec-params/h", MPV_FORMAT_INT64)
             case .hardwareFormat: ("video-dec-params/hw-pixelformat", MPV_FORMAT_STRING)
             case .videoConfigured: ("vo-configured", MPV_FORMAT_FLAG)
+            case .trackCount: ("track-list/count", MPV_FORMAT_INT64)
+            case .framesPerSecond: ("estimated-vf-fps", MPV_FORMAT_DOUBLE)
+            case .bitrate: ("video-bitrate", MPV_FORMAT_DOUBLE)
+            case .transfer: ("video-dec-params/gamma", MPV_FORMAT_STRING)
             }
         }
     }
@@ -144,13 +119,14 @@ final class MPVPlayback {
     private struct Client: @unchecked Sendable {
         let handle: OpaquePointer
         let layer: CAMetalLayer
+        let wakeSignal: WakeSignal
 
         func destroy() {
-            withExtendedLifetime(layer) { mpv_terminate_destroy(handle) }
+            withExtendedLifetime((layer, wakeSignal)) { mpv_terminate_destroy(handle) }
         }
     }
     private let client: Client
-    private let wakeSignal = WakeSignal()
+    private var wakeSignal: WakeSignal { client.wakeSignal }
     private let sourceWidth: Int64?
     private let sourceHeight: Int64?
     private var closed = false
@@ -164,17 +140,36 @@ final class MPVPlayback {
     private var fullSizeVideoPlanes = false
     private var submittedPlaneMode = false
     private var planeModeReplyID: UInt64?
+    private let shader: URL
+    private var projectionEnabled: Bool
+    private var planeAlignment: PlaneAlignment
+    private var extendedDisplay: Bool
+    private var wideDisplay: Bool
+    private var audioOnly = false
+    private var subtitleAddReplies: Set<UInt64> = []
+    private var sidecarStreamIDs: [String: Int] = [:]
 
     private var handle: OpaquePointer { client.handle }
+    var selectedSubtitleTrackID: String? { state.selectedSubtitle }
+    var currentSubtitleText: String { state.subtitleText }
 
     init(localURL: URL, resume: Double, rate: Float, stream: MediaStreamInfo?, layer: CAMetalLayer,
-         shader: URL, projection: String) throws {
+         shader: URL, projection: String, settings: VRSettings, extendedDisplay: Bool = true, wideDisplay: Bool = true) throws {
         guard let handle = mpv_create() else { throw Failure(code: -1) }
-        client = Client(handle: handle, layer: layer)
+        client = Client(handle: handle, layer: layer, wakeSignal: WakeSignal())
         sourceWidth = stream?.width.map { Int64($0) }
         sourceHeight = stream?.height.map { Int64($0) }
+        self.shader = shader
+        let projectionEnabled = settings.usesMetal
+        self.projectionEnabled = projectionEnabled
+        planeAlignment = PlaneAlignment(settings: settings)
+        self.extendedDisplay = extendedDisplay
+        self.wideDisplay = wideDisplay
         self.projection = projection
         lastProjection = projection + ",viewarc_plane_mode=0"
+        let largerMemory = ProcessInfo.processInfo.physicalMemory >= 7 * 1024 * 1024 * 1024
+        let allowsSoftwareDecode = (sourceWidth.map { $0 <= 3_840 } ?? false)
+            && (sourceHeight.map { $0 <= 2_160 } ?? false)
         do {
             var window = Int64(UInt(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
             try Self.check(mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &window))
@@ -182,17 +177,27 @@ final class MPVPlayback {
                 ("config", "no"), ("terminal", "no"), ("input-default-bindings", "no"),
                 ("autoload-files", "no"), ("access-references", "no"), ("demuxer", "lavf"),
                 ("vo", "gpu-next"), ("gpu-api", "vulkan"), ("gpu-context", "moltenvk"),
-                ("hwdec", "videotoolbox"), ("hwdec-software-fallback", "no"), ("osd-level", "0"),
-                ("glsl-shaders", shader.path), ("glsl-shader-opts", lastProjection),
-                ("keepaspect", "no"), ("video-rotate", "no"),
-                ("target-colorspace-hint", "yes"), ("target-colorspace-hint-mode", "source"),
+                ("hwdec", "videotoolbox"), ("hwdec-software-fallback", allowsSoftwareDecode ? "yes" : "no"), ("osd-level", "0"),
+                ("glsl-shaders", projectionEnabled ? shader.path : ""), ("glsl-shader-opts", lastProjection),
+                ("keepaspect", projectionEnabled ? "no" : "yes"), ("video-rotate", projectionEnabled ? "no" : "0"),
+                ("scale", "bilinear"), ("cscale", "bilinear"), ("dscale", "bilinear"), ("dither-depth", "no"),
+                ("deband", "no"), ("correct-downscaling", "no"), ("sigmoid-upscaling", "no"),
+                ("video-sync", "audio"), ("framedrop", "vo"),
+                ("target-colorspace-hint", extendedDisplay ? "yes" : "no"), ("target-colorspace-hint-mode", "source"),
+                ("tone-mapping", "spline"), ("target-prim", extendedDisplay ? "auto" : (wideDisplay ? "display-p3" : "bt.709")),
+                ("target-trc", extendedDisplay ? "auto" : "srgb"),
                 ("pause", "yes"), ("speed", String(rate)), ("start", String(resume)),
                 ("hr-seek", MPVSeekState.usesKeyframes(width: sourceWidth, height: sourceHeight) ? "no" : "default"),
-                ("cache", "yes"), ("cache-secs", "20"), ("demuxer-max-bytes", "128MiB"),
-                ("demuxer-max-back-bytes", "16MiB"), ("sub-visibility", "no")
+                ("cache", "yes"), ("cache-secs", largerMemory ? "30" : "20"),
+                ("demuxer-max-bytes", largerMemory ? "256MiB" : "128MiB"),
+                ("demuxer-max-back-bytes", largerMemory ? "64MiB" : "32MiB"),
+                ("cache-pause-wait", largerMemory ? "3" : "2"), ("cache-pause-initial", "yes"),
+                ("sub-visibility", "no"), ("sub-font-provider", "auto"),
+                ("embeddedfonts", "yes"), ("sub-font", "PingFang SC"), ("volume-max", "250")
             ]
             for (name, value) in options { try Self.check(mpv_set_option_string(handle, name, value)) }
             try Self.check(mpv_initialize(handle))
+            try Self.check(mpv_request_log_messages(handle, "warn"))
             for property in Property.allCases {
                 let (name, format) = property.observation
                 try Self.check(mpv_observe_property(handle, property.rawValue, name, format))
@@ -237,12 +242,36 @@ final class MPVPlayback {
         mpv_set_wakeup_callback(handle, Self.wakeup, Unmanaged.passUnretained(wakeSignal).toOpaque())
     }
 
-    func updateProjection(_ projection: String) {
+    func updateProjection(_ projection: String, settings: VRSettings) {
         self.projection = projection
+        let enabled = settings.usesMetal
+        let alignment = PlaneAlignment(settings: settings)
+        if planeAlignment != alignment {
+            planeAlignment = alignment
+            fullSizeVideoPlanes = supportsFullSizePlanes()
+        }
+        if projectionEnabled != enabled {
+            projectionEnabled = enabled
+            setProperty("glsl-shaders", enabled ? shader.path : "")
+            setProperty("keepaspect", enabled ? "no" : "yes")
+            setProperty("video-rotate", enabled ? "no" : "0")
+            lastProjection = ""
+            if !enabled { state.projectingVideoPlanes = false }
+        }
         applyProjection()
     }
 
+    func setDisplay(extended enabled: Bool, wideGamut: Bool) {
+        guard extendedDisplay != enabled || wideDisplay != wideGamut else { return }
+        extendedDisplay = enabled
+        wideDisplay = wideGamut
+        setProperty("target-colorspace-hint", enabled ? "yes" : "no")
+        setProperty("target-prim", enabled ? "auto" : (wideGamut ? "display-p3" : "bt.709"))
+        setProperty("target-trc", enabled ? "auto" : "srgb")
+    }
+
     private func applyProjection() {
+        guard projectionEnabled else { return }
         let parameters = projection + ",viewarc_plane_mode=\(fullSizeVideoPlanes ? 1 : 0)"
         guard parameters != lastProjection else { return }
         let changesMode = fullSizeVideoPlanes != submittedPlaneMode
@@ -262,24 +291,56 @@ final class MPVPlayback {
         }
     }
 
-    func setPaused(_ paused: Bool) { mpv_set_property_string(handle, "pause", paused ? "yes" : "no") }
-    func setRate(_ rate: Float) { mpv_set_property_string(handle, "speed", String(rate)) }
+    func setPaused(_ paused: Bool) { setProperty("pause", paused ? "yes" : "no") }
+    func setRate(_ rate: Float) { setProperty("speed", String(rate)) }
 
-    func seek(to seconds: Double) -> Int32 {
+    func setProperty(_ name: String, _ value: String) {
+        value.withCString { pointer in
+            var pointer: UnsafePointer<CChar>? = pointer
+            _ = mpv_set_property_async(handle, 0, name, MPV_FORMAT_STRING, &pointer)
+        }
+    }
+
+    func setAudioOnly(_ enabled: Bool) {
+        guard audioOnly != enabled else { return }
+        audioOnly = enabled
+        setProperty("vid", enabled ? "no" : "auto")
+    }
+    func reloadAudio() { command(["ao-reload"]) }
+    func setSpeechEnhancement(_ enabled: Bool) {
+        if enabled { command(["af", "add", "@viewarc-speech:lavfi=[acompressor=threshold=0.1:ratio=3:attack=10:release=100]"]) }
+        else { command(["af", "remove", "@viewarc-speech"]) }
+    }
+
+    func seek(to seconds: Double) -> (id: UInt64, code: Int32) {
         commandID += 1
         let flags = MPVSeekState.flags(width: state.decodedWidth ?? sourceWidth, height: state.decodedHeight ?? sourceHeight)
         let result = command(["seek", String(seconds), flags], reply: commandID)
         if result >= 0 { seekState.begin(commandID) }
-        return result
+        return (commandID, result)
     }
 
+    func expireSeek(id: UInt64) -> Bool { seekState.expire(id: id) }
+
     func selectAudio(_ id: String) {
-        mpv_set_property_string(handle, "aid", id)
+        setProperty("aid", id)
     }
 
     func selectSubtitle(_ id: String?) {
-        mpv_set_property_string(handle, "sid", id ?? "no")
-        updateSubtitleVisibility(for: id)
+        setProperty("sid", id ?? "no")
+    }
+
+    func addSubtitle(_ url: URL, streamIndex: Int? = nil) {
+        let path = url.isFileURL ? url.path : url.absoluteString
+        if let track = state.tracks.first(where: { $0.externalPath == path }) {
+            selectSubtitle(track.id)
+            return
+        }
+        if let streamIndex { sidecarStreamIDs[path] = streamIndex }
+        commandID += 1
+        let result = command(["sub-add", path, "select"], reply: commandID)
+        if result >= 0 { subtitleAddReplies.insert(commandID) }
+        else { state.subtitleError = result }
     }
 
     func applyRequestedTracks(_ route: PlaybackRoute) -> String? {
@@ -287,13 +348,13 @@ final class MPVPlayback {
            let track = state.tracks.first(where: { $0.type == "audio" && $0.streamIndex == index }) {
             selectAudio(track.id)
         }
-        if let index = route.subtitleStreamIndex {
+        if let index = route.subtitleStreamIndex, index < 0 {
+            selectSubtitle(nil)
+        } else if let index = route.subtitleStreamIndex, route.subtitleDelivery != .external {
             guard let track = state.tracks.first(where: { $0.type == "sub" && $0.streamIndex == index }) else {
                 return "原片中未找到所选字幕。"
             }
             selectSubtitle(track.id)
-        } else {
-            updateSubtitleVisibility(for: state.selectedSubtitle)
         }
         if let index = route.audioStreamIndex,
            !state.tracks.contains(where: { $0.type == "audio" && $0.streamIndex == index }) {
@@ -323,10 +384,22 @@ final class MPVPlayback {
                 }
             case MPV_EVENT_COMMAND_REPLY:
                 if event.reply_userdata == 1, event.error < 0 { state.errorCode = event.error }
+                if subtitleAddReplies.remove(event.reply_userdata) != nil {
+                    if event.error < 0 { state.subtitleError = event.error }
+                    else { state.subtitleError = nil; tracksChanged = true }
+                }
                 seekState.reply(id: event.reply_userdata, code: event.error)
+            case MPV_EVENT_LOG_MESSAGE:
+                if let message = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee,
+                   let prefix = message.prefix {
+                    let component = String(cString: prefix)
+                    if component.hasPrefix("vd") { state.decoderWarnings += 1 }
+                    else if component.hasPrefix("ao") || component.hasPrefix("ad") { state.audioWarnings += 1 }
+                    else if component.hasPrefix("vo") { state.videoWarnings += 1 }
+                }
             case MPV_EVENT_SET_PROPERTY_REPLY:
                 if event.reply_userdata == planeModeReplyID {
-                    if event.error >= 0 { state.projectingVideoPlanes = submittedPlaneMode }
+                    if event.error >= 0 { state.projectingVideoPlanes = projectionEnabled && submittedPlaneMode }
                     planeModeReplyID = nil
                 }
             case MPV_EVENT_SEEK:
@@ -388,6 +461,7 @@ final class MPVPlayback {
         case .hardwareDecode: state.hardwareDecode = string == "videotoolbox"
         case .droppedFrames: state.droppedFrames = integer
         case .stereo:
+            state.reversedStereo = string == "sbs2r" || string == "ab2r"
             switch string {
             case "sbs2l", "sbs2r": state.stereo = .sideBySide
             case "ab2l", "ab2r": state.stereo = .topBottom
@@ -397,6 +471,10 @@ final class MPVPlayback {
         case .decodedHeight: state.decodedHeight = integer
         case .hardwareFormat: state.hardwareFormat = string
         case .videoConfigured: state.videoConfigured = flag
+        case .trackCount: tracksChanged = true
+        case .framesPerSecond: state.framesPerSecond = number.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        case .bitrate: state.bitrate = number.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        case .transfer: state.hdrTransfer = string == "pq" ? "PQ" : string == "hlg" ? "HLG" : nil
         }
     }
 
@@ -421,7 +499,8 @@ final class MPVPlayback {
         guard let pixelFormat, ["nv12", "p010", "p010le", "p010be"].contains(pixelFormat),
               let width = integers["w"], let height = integers["h"],
               MPVSeekState.usesKeyframes(width: width, height: height), width > 0, height > 0,
-              width.isMultiple(of: 4), height.isMultiple(of: 4), integers["rotate"] == 0 else { return false }
+              width.isMultiple(of: planeAlignment.width), height.isMultiple(of: planeAlignment.height),
+              integers["rotate"] == 0 else { return false }
         if integers["crop-w"] == nil, integers["crop-h"] == nil { return true }
         return integers["crop-x"] == 0 && integers["crop-y"] == 0
             && integers["crop-w"] == width && integers["crop-h"] == height
@@ -429,7 +508,7 @@ final class MPVPlayback {
 
     private func loadTracks() {
         tracksChanged = false
-        let count = max(0, integer("track-list/count") ?? 0)
+        let count = min(1_024, max(0, integer("track-list/count") ?? 0))
         var tracks: [Track] = []
         state.videoTrackCount = 0
         for index in 0..<count {
@@ -441,21 +520,17 @@ final class MPVPlayback {
             }
             guard (type == "audio" || type == "sub"), let id = integer("\(key)/id") else { continue }
             let title = string("\(key)/title") ?? string("\(key)/lang") ?? "\(type == "audio" ? "音轨" : "字幕") \(id)"
-            let streamIndex = integer("\(key)/ff-index").flatMap { $0 >= 0 ? Int(exactly: $0) : nil }
+            let externalPath = type == "sub" ? string("\(key)/external-filename") : nil
+            let streamIndex: Int?
+            if let externalPath { streamIndex = sidecarStreamIDs[externalPath] }
+            else { streamIndex = integer("\(key)/ff-index").flatMap { $0 >= 0 ? Int(exactly: $0) : nil } }
             let codec = string("\(key)/codec") ?? ""
-            let bitmap = codec.hasPrefix("dvd_subtitle") || codec.hasPrefix("dvb_subtitle")
-                || codec == "hdmv_pgs_subtitle" || codec == "xsub"
             tracks.append(.init(type: type, id: String(id), streamIndex: streamIndex,
-                                title: String(title.prefix(150)), isTextSubtitle: !bitmap))
+                                title: String(title.prefix(150)), codec: codec, externalPath: externalPath))
         }
         state.tracks = tracks
         state.selectedAudio = integer("aid").map { String($0) }
         state.selectedSubtitle = integer("sid").map { String($0) }
-    }
-
-    private func updateSubtitleVisibility(for id: String?) {
-        let track = state.tracks.first { $0.type == "sub" && $0.id == id }
-        mpv_set_property_string(handle, "sub-visibility", track?.isTextSubtitle == false ? "yes" : "no")
     }
 
     private func integer(_ property: String) -> Int64? {

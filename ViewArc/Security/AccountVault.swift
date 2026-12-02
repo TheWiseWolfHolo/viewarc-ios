@@ -14,12 +14,10 @@ struct AccountVault {
         if status == errSecItemNotFound { return [] }
         try check(status)
         guard let records = raw as? [[String: Any]] else { throw AccountVaultError.invalidRecord }
-        return try records.map { attributes in
-            guard let metadata = attributes[kSecAttrGeneric as String] as? Data else {
-                throw AccountVaultError.invalidRecord
-            }
-            do { return try JSONDecoder().decode(AccountProfile.self, from: metadata) }
-            catch { throw AccountVaultError.invalidRecord }
+        let decoder = JSONDecoder()
+        return records.compactMap { attributes in
+            guard let metadata = attributes[kSecAttrGeneric as String] as? Data else { return nil as AccountProfile? }
+            return try? decoder.decode(AccountProfile.self, from: metadata)
         }
         .sorted { lhs, rhs in
             let order = lhs.serverName.localizedStandardCompare(rhs.serverName)

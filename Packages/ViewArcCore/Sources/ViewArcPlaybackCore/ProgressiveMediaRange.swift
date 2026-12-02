@@ -1,7 +1,7 @@
 import Foundation
 
-enum ProgressiveMediaRange {
-    enum Failure: String, Error, Equatable, Sendable {
+public enum ProgressiveMediaRange {
+    public enum Failure: String, Error, Equatable, Sendable {
         case ignored = "服务器忽略了媒体分段请求"
         case invalidContentRange = "服务器返回的媒体分段范围无效"
         case mismatchedOffset = "服务器返回的媒体分段与请求不符"
@@ -9,13 +9,13 @@ enum ProgressiveMediaRange {
         case mismatchedLength = "媒体分段长度与返回范围不符"
     }
 
-    private struct Bounds {
+    struct Bounds {
         let start: Int64
         let end: Int64
         let total: Int64?
 
         init?(_ value: String) {
-            let fields = value.split(separator: " ", maxSplits: 1)
+            let fields = value.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
             guard fields.count == 2, fields[0].lowercased() == "bytes" else { return nil }
             let offsetsAndTotal = fields[1].split(separator: "/", omittingEmptySubsequences: false)
             guard offsetsAndTotal.count == 2 else { return nil }
@@ -34,7 +34,47 @@ enum ProgressiveMediaRange {
         }
     }
 
-    static func contentLength(status: Int, requestedRange: String?, contentRange: String?,
+    public struct Resume {
+        let start: Int64
+        let end: Int64
+        let total: Int64
+        public let validator: String
+        public var bytesSent: Int64 = 0
+
+        public var remaining: Int64 { end - start + 1 - bytesSent }
+        public var range: String { "bytes=\(start + bytesSent)-\(end)" }
+
+        public init?(status: Int, contentRange: String?, length: Int64?, eTag: String?, contentEncoding: String?) {
+            guard contentEncoding.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() == "identity" }) ?? true,
+                  let length, length > 0, let eTag = eTag?.trimmingCharacters(in: .whitespaces),
+                  eTag.utf8.count <= 256, eTag.first == "\"", eTag.last == "\"", eTag.count >= 2,
+                  !eTag.dropFirst().dropLast().contains("\""), !eTag.contains("\r"), !eTag.contains("\n") else { return nil }
+            if status == 206 {
+                guard let contentRange, let bounds = Bounds(contentRange), let total = bounds.total,
+                      bounds.end - bounds.start == length - 1 else { return nil }
+                self.start = bounds.start
+                self.end = bounds.end
+                self.total = total
+            } else {
+                self.start = 0
+                self.end = length - 1
+                self.total = length
+            }
+            self.validator = eTag
+        }
+
+        public func accepts(status: Int, contentRange: String?, contentLength: String?, eTag: String?, contentEncoding: String?) -> Bool {
+            guard status == 206, eTag?.trimmingCharacters(in: .whitespaces) == validator,
+                  let contentRange, let bounds = Bounds(contentRange), bounds.total == total, bounds.end == end else { return false }
+            if case .success(let length) = ProgressiveMediaRange.contentLength(
+                status: status, requestedRange: range, contentRange: contentRange,
+                contentLength: contentLength, contentEncoding: contentEncoding
+            ) { return length == remaining }
+            return false
+        }
+    }
+
+    public static func contentLength(status: Int, requestedRange: String?, contentRange: String?,
                               contentLength: String?, contentEncoding: String?) -> Result<Int64?, Failure> {
         guard let requestedRange else {
             return status == 206 ? .failure(.mismatchedOffset) : .success(nil)
@@ -43,7 +83,7 @@ enum ProgressiveMediaRange {
         let parts = requestedRange.dropFirst("bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
         guard parts.count == 2 else { return .failure(.mismatchedOffset) }
         if status == 200 {
-            return number(parts[0]) == 0 ? .success(nil) : .failure(.ignored)
+            return number(parts[0]) == 0 && parts[1].isEmpty ? .success(nil) : .failure(.ignored)
         }
 
         if let contentEncoding, contentEncoding.trimmingCharacters(in: .whitespaces).lowercased() != "identity" {
@@ -63,7 +103,9 @@ enum ProgressiveMediaRange {
             }
         }
         let length = bounds.end - bounds.start + 1
-        if let contentLength, number(contentLength[...]) != length { return .failure(.mismatchedLength) }
+        if let contentLength, number(contentLength.trimmingCharacters(in: .whitespaces)[...]) != length {
+            return .failure(.mismatchedLength)
+        }
         return .success(length)
     }
 

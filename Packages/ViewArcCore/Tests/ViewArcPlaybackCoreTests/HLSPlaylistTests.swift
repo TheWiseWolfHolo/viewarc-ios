@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import ViewArc
+import ViewArcPlaybackCore
 
 final class HLSPlaylistTests: XCTestCase {
     private let base = URL(string: "https://private.example/jellyfin/videos/root/master.m3u8")!

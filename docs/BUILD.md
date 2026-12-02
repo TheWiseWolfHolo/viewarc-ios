@@ -1,74 +1,46 @@
 # 构建与无签名 IPA 打包
 
-构建主机使用支持所选 Xcode 的 macOS。最低工具链为 Xcode 26.0、Swift 6.2、iOS 26.0 SDK，对应 macOS 15.6 起。较新的 Xcode 可能需要更新的 macOS。App 的部署目标为 iOS / iPadOS 18.0。核心包使用 Swift 6 语言模式，App 与宿主测试使用 Swift 5 语言模式并开启 `targeted` 并发检查。 [Apple Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)
+最低工具链为 Xcode 26.0、Swift 6.2 和 iOS 26.0 SDK。Xcode 26.0 需要 macOS 15.6 或更新版本，较新的 Xcode 可能需要更新的 macOS。App 的部署目标为 iOS 和 iPadOS 18.0。SwiftPM 包采用 Swift 6，App 与宿主测试采用 Swift 5 语言模式并开启 `targeted` 并发检查。 [Apple Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)
 
-仓库包含完整的 `.xcodeproj`、共享方案、资源与本地 SwiftPM 包。应用链接本地 `Packages/ViewArcCore` 和 `MPVKit` 1.0.0。Xcode 首次解析时需要访问 GitHub 仓库及该版本的发布资产。共享 `Package.resolved` 固定源码提交，SwiftPM 按上游清单的校验和验证下载的 XCFramework。首次解析可以更新锁文件格式，须保留原有版本和提交。无需安装 XcodeGen、CocoaPods 或 Homebrew 包。 [依赖与校验和](THIRD-PARTY.md)
+仓库包含完整的 `ViewArc.xcodeproj`、`ViewArc` 共享方案和资源。本地 SwiftPM 产品包含 Jellyfin 接口和模型、播放协议处理和全景投影三个模块。外部 SwiftPM 依赖为 MPVKit 1.0.0。首次构建需要访问 GitHub 和该版本的发布资产，SwiftPM 根据上游清单验证 XCFramework 校验和。 [依赖与校验和](THIRD-PARTY.md)
 
 ## 交付无签名 IPA
 
-打包交接只需编译设备版 Release，并把 `ViewArc.app` 放入 IPA 的 `Payload` 目录。用户自行签名、安装和验收。选定 Xcode 后，在仓库根目录执行：
+在指定源码提交的仓库根目录执行以下命令。脚本解析锁定的 MPVKit 版本，用设备版 Release 编译 `ViewArc.app`，并生成 `build/ViewArc-<版本>-b<构建号>-<短提交哈希>-unsigned.ipa`。脚本核对包内提交号、最低系统、设备族、arm64 架构及渲染资源，最后打印产物路径。用户自行签名、安装和验收。
 
 ```bash
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
-  -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build/DerivedData" \
-  CODE_SIGNING_ALLOWED=NO build
+bash scripts/package-unsigned-ipa.sh
 ```
 
-构建成功后，将 `.app` 打包成 `build/ViewArc-unsigned.ipa`：
+交付 IPA 时附上实际提交哈希和包内 `CFBundleVersion`。设备编译、签名、安装和人工验收分别记录。
 
-```bash
-stage="$(mktemp -d "${TMPDIR:-/tmp}/viewarc-ipa.XXXXXXXX")" &&
-  mkdir "$stage/Payload" &&
-  ditto "$PWD/build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app" "$stage/Payload/ViewArc.app" &&
-  ditto -c -k --keepParent "$stage/Payload" "$PWD/build/ViewArc-unsigned.ipa"
-```
+## 用户按需运行自动测试
 
-交付 IPA 时附上实际提交哈希与包内 `CFBundleVersion`。测试由用户另外安排。
-
-## 按需运行无签名构建与自动测试
-
-此节用于单独安排的构建与测试。选定 Xcode 后，在仓库根目录运行脚本：
+准备好 Xcode 和已安装的 iOS 模拟器后，可在仓库根目录运行以下命令。脚本先运行 SwiftPM 测试和 iPhone 模拟器宿主测试，再编译无签名设备版 Release。使用 `--both-families` 可增加 iPad 模拟器，使用 `VIEWARC_TEST_DESTINATION` 可指定一台模拟器并覆盖默认选择。
 
 ```bash
 xcodebuild -version
 xcrun swift --version
 xcodebuild -showsdks
 bash scripts/check-macos.sh
-```
 
-脚本先解析 SwiftPM 包，再运行核心包测试及 iPhone、iPad 模拟器上的 App 宿主测试，最后编译无签名 Release 真机产物。若其中一台模拟器测试失败，脚本仍会尝试另一台和真机构建。
+# 在已安装的最新 iOS 18.x runtime 中覆盖 iPhone 和 iPad。
+VIEWARC_SIMULATOR_RUNTIME=18 bash scripts/check-macos.sh --both-families
 
-```bash
-xcrun simctl list runtimes
-xcrun simctl list devices available
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -showdestinations
-
-# 在已安装的最新 18.x runtime 中覆盖 iPhone 和 iPad。
-VIEWARC_SIMULATOR_RUNTIME=18 bash scripts/check-macos.sh
-
-# 仅测试一台选定的模拟器，方便复现错误或指定 iPad 机型。
+# 指定一台已安装的模拟器。
 VIEWARC_TEST_DESTINATION='platform=iOS Simulator,id=<UDID>' bash scripts/check-macos.sh
 ```
 
-`VIEWARC_SIMULATOR_RUNTIME` 可填系统主版本或更具体的版本，例如 `18.0` 或 `26.5`。`VIEWARC_TEST_DESTINATION` 优先。构建脚本使用已安装的 runtime。需要补齐 18.x 时，可从 Xcode Settings 的 Components 下载，或按 Apple 说明通过 `xcodebuild -downloadPlatform iOS -exportPath "$PWD/build" -buildVersion 18.0` 下载并使用 `-importPlatform` 安装。运行前确认 Xcode 已列出对应的 iPhone 与 iPad。 [Apple 模拟器组件安装](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
+`VIEWARC_SIMULATOR_RUNTIME` 可填系统主版本或更具体的版本，例如 `18` 或 `26.5`。可用 `xcrun simctl list runtimes` 和 `xcrun simctl list devices available` 查看当前安装的版本与设备。需要补齐 runtime 时，在 Xcode Settings 的 Components 中下载。 [Apple 模拟器组件安装](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
 
-可以单独执行以下步骤，从第一条报错开始排查：
+SwiftPM 三个模块的测试可在 macOS 或 Linux 的 Swift 6 工具链中独立运行。宿主测试需要 Xcode。
 
 ```bash
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -list
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -resolvePackageDependencies
-xcrun swift test --package-path Packages/ViewArcCore
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Debug \
-  -destination 'platform=iOS Simulator,id=<UDID>' CODE_SIGNING_ALLOWED=NO test
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
-  -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData \
-  CODE_SIGNING_ALLOWED=NO build
+swift test --package-path Packages/ViewArcCore
 ```
 
-脚本写入 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app`，以及分别标记 `iPhone`、`iPad` 或 `explicit` 的 `build/ViewArc-*.xcresult`。可读取构建产物的 `Info.plist` 核对设备族 `UIDeviceFamily` 包含 `1` 和 `2`，`MinimumOSVersion` 为 `18.0`。
+两个脚本共用 `build/SourcePackages` 的 SwiftPM 缓存和 `build/DerivedData` 的编译产物。设备版位于 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app`，宿主测试结果位于 `build/ViewArc-*.xcresult`。
 
 ## 私有仓库的 macOS 工作流
 
-源码、构建记录和无签名产物在私有仓库和获准的构建环境内交接。 [第三方组件与许可证](THIRD-PARTY.md)
-
-`.github/workflows/macos.yml` 使用 `macos-26`。需要单独运行自动测试时，可在 Actions 页手动启动 **Xcode unsigned build and tests**。它运行上述脚本，使用 runner 自带的 iPhone 与 iPad 模拟器和只读仓库权限。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
+`.github/workflows/macos.yml` 中的 **Xcode unsigned build and tests** 可在 Actions 手动启动。默认运行 macOS 设备版无签名打包并上传 IPA。主动选择 `run_tests` 时会追加 Linux SwiftPM 测试与 macOS 模拟器测试。工作流使用只读仓库权限，源码和构建产物在私有仓库及获准的构建环境内交接。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)

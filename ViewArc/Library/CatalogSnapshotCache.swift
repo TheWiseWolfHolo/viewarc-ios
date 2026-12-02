@@ -8,7 +8,7 @@ struct CatalogSnapshot<Value> {
 
 @MainActor
 final class CatalogSnapshotCache {
-    enum Shelf: Hashable { case libraries, resume, recent }
+    enum Shelf: String, Hashable, CaseIterable { case libraries, resume, recent, nextUp, favorites, collections }
 
     struct Directory {
         let items: [MediaItem]
@@ -18,7 +18,7 @@ final class CatalogSnapshotCache {
 
     private enum Scope: Hashable {
         case shelf(Shelf)
-        case directory(parent: String?, query: String, sort: MediaSort)
+        case directory(parent: String?, query: String, sort: MediaSort, filter: MediaFilter)
         case item(String)
     }
 
@@ -35,24 +35,44 @@ final class CatalogSnapshotCache {
 
     private let clock = ContinuousClock()
     private var entries: [Key: Entry] = [:]
+    private let shelfDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("ViewArcCatalog", isDirectory: true)
 
     func shelf(_ shelf: Shelf, for account: AccountProfile) -> CatalogSnapshot<[MediaItem]>? {
-        read(.shelf(shelf), for: account)
+        if let snapshot: CatalogSnapshot<[MediaItem]> = read(.shelf(shelf), for: account) { return snapshot }
+        guard let url = shelfFile(shelf, account: account),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count <= 512 * 1024,
+              let items = try? JSONDecoder().decode([MediaItem].self, from: data) else { return nil }
+        write(items, scope: .shelf(shelf), for: account)
+        let key = Key(account: AppModel.preferenceID(account.id), scope: .shelf(shelf))
+        entries[key]?.invalidated = true
+        return CatalogSnapshot(value: items, isFresh: false)
     }
 
     func storeShelf(_ items: [MediaItem], _ shelf: Shelf, for account: AccountProfile) {
-        if items.count <= 600 { write(items, scope: .shelf(shelf), for: account) }
+        guard items.count <= 600 else { return }
+        write(items, scope: .shelf(shelf), for: account)
+        guard let url = shelfFile(shelf, account: account), let shelfDirectory,
+              let data = try? JSONSerialization.data(withJSONObject: items.prefix(48).map(shelfRecord)),
+              data.count <= 512 * 1024 else { return }
+        do {
+            try FileManager.default.createDirectory(at: shelfDirectory, withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            // The in-memory snapshot is still available for this session.
+        }
     }
 
-    func directory(for account: AccountProfile, parentID: String?, query: String, sort: MediaSort)
+    func directory(for account: AccountProfile, parentID: String?, query: String, sort: MediaSort, filter: MediaFilter = .init())
         -> CatalogSnapshot<Directory>? {
-        read(directoryScope(parentID: parentID, query: query, sort: sort), for: account)
+        read(directoryScope(parentID: parentID, query: query, sort: sort, filter: filter), for: account)
     }
 
-    func storeDirectory(_ directory: Directory, for account: AccountProfile, parentID: String?, query: String, sort: MediaSort) {
+    func storeDirectory(_ directory: Directory, for account: AccountProfile, parentID: String?, query: String, sort: MediaSort,
+                        filter: MediaFilter = .init()) {
         // A capped snapshot must retain the matching offset, so keep the last complete one.
         if directory.items.count <= 600 {
-            write(directory, scope: directoryScope(parentID: parentID, query: query, sort: sort), for: account)
+            write(directory, scope: directoryScope(parentID: parentID, query: query, sort: sort, filter: filter), for: account)
         }
     }
 
@@ -67,16 +87,53 @@ final class CatalogSnapshotCache {
     func invalidatePlayback(for account: AccountProfile, itemID: String) {
         let id = AppModel.preferenceID(account.id)
         entries[Key(account: id, scope: .shelf(.resume))]?.invalidated = true
+        entries[Key(account: id, scope: .shelf(.nextUp))]?.invalidated = true
+        entries[Key(account: id, scope: .shelf(.favorites))]?.invalidated = true
         entries[Key(account: id, scope: .item(AppModel.preferenceID(itemID)))]?.invalidated = true
     }
 
     func remove(for account: AccountProfile) {
         let id = AppModel.preferenceID(account.id)
         entries = entries.filter { $0.key.account != id }
+        for shelf in Shelf.allCases {
+            if let url = shelfFile(shelf, account: account) { try? FileManager.default.removeItem(at: url) }
+        }
     }
 
-    private func directoryScope(parentID: String?, query: String, sort: MediaSort) -> Scope {
-        .directory(parent: parentID.map(AppModel.preferenceID), query: AppModel.preferenceID(query), sort: sort)
+    private func shelfFile(_ shelf: Shelf, account: AccountProfile) -> URL? {
+        shelfDirectory?.appendingPathComponent("\(AppModel.preferenceID(account.id))-\(shelf.rawValue).json")
+    }
+
+    private func shelfRecord(_ item: MediaItem) -> [String: Any] {
+        var record: [String: Any] = ["Id": item.id, "Name": item.name, "Type": item.kind, "IsFolder": item.isFolder]
+        if item.isPlayable { record["MediaType"] = "Video" }
+        else if !item.isFolder { record["LocationType"] = "Virtual" }
+        record["ParentId"] = item.parentID
+        record["ProductionYear"] = item.productionYear
+        record["RunTimeTicks"] = item.runtimeTicks
+        record["CollectionType"] = item.collectionType
+        record["SeriesId"] = item.seriesID
+        record["SeasonId"] = item.seasonID
+        record["IndexNumber"] = item.indexNumber
+        record["ParentIndexNumber"] = item.parentIndexNumber
+        record["SeriesName"] = item.subtitle
+        record["Tags"] = item.tags
+        record["Genres"] = item.genres
+        record["PrimaryImageAspectRatio"] = item.primaryImageAspectRatio
+        record["ImageTags"] = item.artwork.imageTags
+        record["BackdropImageTags"] = item.artwork.backdropImageTags
+        record["ParentBackdropItemId"] = item.artwork.parentBackdropItemID
+        record["ParentBackdropImageTags"] = item.artwork.parentBackdropImageTags
+        record["ParentThumbItemId"] = item.artwork.parentThumbItemID
+        record["ParentThumbImageTag"] = item.artwork.parentThumbImageTag
+        var userData: [String: Any] = ["IsFavorite": item.isFavorite, "Played": item.isPlayed]
+        userData["PlaybackPositionTicks"] = item.positionTicks
+        record["UserData"] = userData
+        return record
+    }
+
+    private func directoryScope(parentID: String?, query: String, sort: MediaSort, filter: MediaFilter) -> Scope {
+        .directory(parent: parentID.map(AppModel.preferenceID), query: AppModel.preferenceID(query), sort: sort, filter: filter)
     }
 
     private func read<Value>(_ scope: Scope, for account: AccountProfile) -> CatalogSnapshot<Value>? {

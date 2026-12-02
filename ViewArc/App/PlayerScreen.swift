@@ -1,12 +1,16 @@
 import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
 import ViewArcCore
 
 @MainActor
 struct PlayerScreen: View {
     let model: AppModel
-    let presentation: PlayerPresentation
-    let onRetry: (Double, PlaybackTrackSelection) -> Void
-    let onCompatibility: (Double, PlaybackTrackSelection) -> Void
+    let account: JellyfinAccount
+    let initialPresentation: PlayerPresentation
+    let queueItems: [PlaybackQueueItem]
+    let onRetry: (PlayerPresentation, Double, PlaybackTrackSelection) -> Void
+    let onCompatibility: (PlayerPresentation, Double, PlaybackTrackSelection) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -15,23 +19,74 @@ struct PlayerScreen: View {
     @State private var controls = true
     @State private var controlsRevision = 0
     @State private var options = false
+    @State private var drawerTab: PlayerDrawerTab = .picture
+    @State private var showingDiagnostics = false
+    @State private var showingStats = false
+    @State private var screenLocked = false
+    @State private var showUnlock = false
+    @State private var remainingTime = false
+    @State private var showBuffering = false
     @State private var draggedPosition: Double?
+    @State private var currentPresentation: PlayerPresentation?
+    @State private var queue: PlaybackQueue?
+    @State private var queueIssue: String?
+    @State private var segments: [MediaSegment] = []
+    @State private var skippedSegments: Set<String> = []
+    @State private var showingSubtitlePicker = false
+    @State private var lockedOrientation = false
+    @State private var temporaryRate: Float?
+    @State private var previousRate: Float?
+    @State private var adjustment: PlayerGestureAdjustment?
+    @State private var adjustmentRevision = 0
+    @State private var preview: UIImage?
+    @State private var previewTile: UIImage?
+    @State private var previewTileIndex: Int?
+    @State private var windowScene: UIWindowScene?
+    @State private var unmutedVolume: Float = 1
+    @State private var jumpFeedback: Int?
+    @State private var showPanoramaSuggestion = false
+    @State private var lastPanoramaSuggestion: UUID?
+    @State private var remoteBridge = RemoteCommandBridge()
+    @State private var pictureInPicture = PlayerPictureInPicture()
+    @AppStorage("playback.autoAdvance") private var autoAdvance = true
+    @AppStorage("playback.partDelay") private var partDelay = 1
+    @AppStorage("playback.skipSegments") private var autoSkipSegments = false
+    @AppStorage("playback.autoLandscape") private var autoLandscape = false
+    @AppStorage("playback.doubleTapAction") private var doubleTapReset = true
+    @AppStorage("playback.doubleTapSeconds") private var doubleTapSeconds = 10
+    @AppStorage("playback.backgroundAudio") private var backgroundAudio = false
     @FocusState private var keyboardControls: Bool
 
-    var body: some View {
+    private var presentation: PlayerPresentation { currentPresentation ?? initialPresentation }
+    private var chapters: [Double] { presentation.item.chapters.map { Double($0.startPositionTicks) / 1e7 } }
+    private var flatNative: Bool { !controller.isExternalPlayback && !controller.vrSettings.usesMetal }
+    private var nativeWorldSubtitle: Bool {
+        !controller.isExternalPlayback && controller.showsPanoramaSurface && controller.vrSettings.projection != .flat
+            && controller.vrSettings.display != .headset && controller.subtitles.preferences.presentation == .world
+    }
+
+    private var stage: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PlaybackSurface(controller: controller)
+            PlaybackSurface(controller: controller, nativeLayer: { layer in
+                pictureInPicture.attach(controller.vrSettings.usesMetal ? nil : layer)
+            })
                 .ignoresSafeArea()
-                .onTapGesture {
-                    keyboardControls = !voiceOver
-                    setControls(!controls)
-                }
                 .accessibilityHidden(true)
+            if !nativeWorldSubtitle {
+                VRSubtitleOverlay(text: controller.subtitleText, preferences: controller.subtitles.preferences,
+                                  settings: controller.vrSettings, controlsVisible: controls && !screenLocked,
+                                  italic: controller.subtitles.currentCueIsItalic)
+                    .allowsHitTesting(false)
+            }
+            GeometryReader { proxy in
+                gestures(size: proxy.size)
+            }
+            .ignoresSafeArea().accessibilityHidden(true)
 
             if controller.isSeekingMPV {
                 ProgressView().tint(.white).accessibilityLabel("正在跳转")
-            } else if controller.status == .loading || controller.status == .buffering {
+            } else if controller.status == .loading || showBuffering {
                 ProgressView().tint(.white).accessibilityLabel("正在缓冲")
             } else if controller.isPlaying, controller.awaitingFirstVideoFrame {
                 ProgressView().tint(.white).accessibilityLabel("正在准备视频画面")
@@ -47,10 +102,20 @@ struct PlayerScreen: View {
                     }
                     ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
                 }
-                .padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .padding(16).frame(maxWidth: 340)
+                .background(ArcTheme.surfaceGlassTint, in: .rect(cornerRadius: 14))
             }
 
-            if controls || controller.status == .failed || voiceOver {
+            if !screenLocked, controls || controller.status == .failed || voiceOver {
+                VStack {
+                    ArcTheme.playerTopScrim.frame(height: 112)
+                    Spacer(minLength: 0)
+                    ArcTheme.playerBottomScrim.frame(height: 172)
+                }
+                .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+                if !options, controller.status == .ready || controller.status == .buffering || controller.status == .ended {
+                    centerControls
+                }
                 VStack(spacing: 0) {
                     header
                     if let notice = controller.trackSelectionNotice, controller.status != .failed {
@@ -67,44 +132,188 @@ struct PlayerScreen: View {
                 .padding(.vertical, 8)
                 .transition(.opacity)
             }
+            if showingStats, !screenLocked, !options {
+                VStack {
+                    HStack { PlayerStatsOverlay(lines: controller.playbackStats); Spacer() }
+                    Spacer()
+                }
+                .padding(.leading, 16).padding(.top, 62).allowsHitTesting(false)
+            }
+            if options, !screenLocked { liveDrawer }
+            if let adjustment, !screenLocked { adjustmentOverlay(adjustment) }
+            if let temporaryRate, !screenLocked {
+                VStack { Text("\(temporaryRate.formatted())×").font(ArcTheme.timecode).padding(9)
+                    .background(.regularMaterial, in: Capsule()).padding(.top, 56); Spacer() }
+                    .allowsHitTesting(false)
+            }
+            if let jumpFeedback, !screenLocked {
+                HStack {
+                    if jumpFeedback > 0 { Spacer() }
+                    Label("\(jumpFeedback > 0 ? "+" : "")\(jumpFeedback) 秒", systemImage: jumpFeedback > 0 ? "forward.fill" : "backward.fill")
+                        .font(.headline.monospacedDigit()).padding(22)
+                        .background(.regularMaterial, in: Circle())
+                    if jumpFeedback < 0 { Spacer() }
+                }.padding(48).allowsHitTesting(false)
+            }
+            if let segment = activeSegment, !screenLocked, !options, !autoSkipSegments {
+                VStack { Spacer(); HStack { Spacer(); ArcFilterPill(title: segment.kind.lowercased() == "intro" ? "跳过片头" : "跳过片尾") {
+                    skipSegment(segment)
+                } } }.padding(.trailing, 18).padding(.bottom, controls ? 110 : 24)
+            }
+            if showPanoramaSuggestion, !screenLocked, !options, controller.vrSettings.projection == .flat {
+                VStack {
+                    HStack(spacing: 8) {
+                        ArcFilterPill(title: "2∶1 超高分画面 · 切换 VR180 左右") {
+                            showPanoramaSuggestion = false
+                            controller.selectVR180SideBySide()
+                        }
+                        ArcGlassCircleButton(title: "关闭投影建议", symbol: "xmark", size: 32) { showPanoramaSuggestion = false }
+                    }
+                    .padding(.horizontal, 8).background(.regularMaterial, in: Capsule())
+                    Spacer()
+                }.padding(.top, controls ? 66 : 16)
+            }
+            if let seconds = queue?.secondsRemaining, let next = queue?.next {
+                VStack(spacing: 8) {
+                    Text("即将播放 \(next.subtitle ?? next.title)").font(.headline)
+                    Text(String(seconds)).font(.title2.monospacedDigit())
+                    HStack {
+                        ArcFilterPill(title: "取消") { queue?.cancelAutoAdvance() }
+                        ArcFilterPill(title: "现在播放", selected: true) { openQueueItem(next) }
+                    }
+                }.padding(14).background(ArcTheme.surfaceGlassTint, in: .rect(cornerRadius: 14))
+            }
+            if let queueIssue {
+                VStack { Spacer(); Label(queueIssue, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(ArcTheme.warning).padding(10).background(.regularMaterial, in: Capsule()) }
+                    .padding(.bottom, 116).allowsHitTesting(false)
+            }
+            if screenLocked, showUnlock {
+                VStack {
+                    Spacer()
+                    ArcFilterPill(title: "屏幕已锁定 · 点按解锁", symbol: "lock.fill") {
+                        screenLocked = false
+                        showUnlock = false
+                        setControls(true)
+                    }
+                }
+                .padding(.bottom, 12)
+                .transition(.opacity)
+            }
         }
+    }
+
+    var body: some View {
+        stage.background(PlayerWindowReader { windowScene = $0 }.allowsHitTesting(false))
         .focusable(!voiceOver)
         .focused($keyboardControls)
         .focusEffectDisabled()
         .onKeyPress(.space, phases: .down) { _ in
-            guard !options, !voiceOver else { return .ignored }
+            guard !options, !voiceOver, !screenLocked else { return .ignored }
             togglePlayback()
             return .handled
         }
         .onKeyPress(.escape, phases: .down) { _ in
-            guard !options else { return .ignored }
+            guard !screenLocked else { return .ignored }
+            if options { closeDrawer(); return .handled }
             dismiss()
             return .handled
         }
         .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
-            handleArrow(press.key)
+            handleArrow(press.key, fast: press.modifiers.contains(.shift))
         }
-        .statusBarHidden(!controls && !voiceOver)
+        .onKeyPress(keys: ["j", "l", "r", "c", "[", "]", "m"], phases: [.down]) { press in
+            handleShortcut(press.key)
+        }
+        .statusBarHidden((!controls || screenLocked) && !voiceOver)
         .preferredColorScheme(.dark)
         .persistentSystemOverlays(controls ? .automatic : .hidden)
-        .task {
+        .task(id: presentation.id) {
             keyboardControls = !voiceOver
+            if queue == nil, !queueItems.isEmpty { queue = PlaybackQueue(items: queueItems, startingAt: presentation.item.id) }
+            controller.backgroundAudioEnabled = backgroundAudio
+            pictureInPicture.onActiveChanged = { [weak controller] in controller?.isPictureInPictureActive = $0 }
+            if autoLandscape { OrientationLockController.shared.preferLandscape(in: windowScene) }
+            configureRemoteControls()
             await controller.open(presentation.input)
         }
-        .onChange(of: scenePhase, initial: true) { _, phase in controller.setScenePhase(phase) }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            controller.setScenePhase(phase)
+            if phase != .active { queue?.cancelAutoAdvance() }
+        }
+        .onChange(of: flatNative, initial: true) { _, flat in
+            controller.player.allowsExternalPlayback = flat
+            if !flat { pictureInPicture.attach(nil) }
+        }
+        .onChange(of: windowScene) { _, scene in
+            if autoLandscape { OrientationLockController.shared.preferLandscape(in: scene) }
+        }
+        .onChange(of: PlaybackAttempt.ticks(controller.position) / 10_000_000) { _, _ in
+            publishNowPlaying()
+            if autoSkipSegments, let segment = activeSegment { skipSegment(segment) }
+        }
+        .onChange(of: controller.isPlaying) { _, _ in publishNowPlaying() }
+        .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
+        .onChange(of: queueItems) { _, items in
+            if queue == nil, !items.isEmpty {
+                queue = PlaybackQueue(items: items, startingAt: presentation.item.id)
+                configureRemoteControls()
+            }
+        }
+        .onChange(of: controller.status) { _, status in
+            if status == .ended, autoAdvance, scenePhase == .active {
+                queue?.scheduleAutoAdvance(partDelay: partDelay, open: openNext)
+            }
+        }
+        .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
+        .task(id: presentation.item.id) { await loadSegments() }
+        .task(id: previewRequest) { await loadPreview(previewRequest) }
+        .task(id: adjustmentRevision) {
+            guard adjustment != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+            adjustment = nil
+        }
+        .task(id: jumpFeedback) {
+            guard jumpFeedback != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            jumpFeedback = nil
+        }
         .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled }
-        .task(id: controlsRevision) { await hideControlsIfPlaying() }
-        .onChange(of: controller.isPlaying) { _, _ in setControls(true) }
-        .onChange(of: controller.trackSelectionNotice) { _, notice in
-            if notice != nil { setControls(true) }
+        .task(id: ControlsTimer(revision: controlsRevision, playing: controller.isPlaying)) { await hideControlsIfPlaying() }
+        .task(id: controller.status == .ready ? presentation.id : nil) {
+            let id = presentation.id
+            guard controller.status == .ready, lastPanoramaSuggestion != id, controller.manualVRFormat == nil,
+                  let video = presentation.input.route.source.videoStream,
+                  controller.vrSettings.suggestsPanorama(width: video.width, height: video.height) else { return }
+            lastPanoramaSuggestion = id
+            showPanoramaSuggestion = true
+            do { try await Task.sleep(for: .seconds(5)) } catch {
+                if presentation.id == id { showPanoramaSuggestion = false }
+                return
+            }
+            if presentation.id == id { showPanoramaSuggestion = false }
+        }
+        .task(id: controller.status) {
+            showBuffering = false
+            guard controller.status == .buffering else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+                showBuffering = controller.status == .buffering
+            } catch { return }
+        }
+        .task(id: showUnlock) {
+            guard showUnlock, screenLocked, !voiceOver else { return }
+            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+            showUnlock = false
         }
         .onChange(of: controller.manualVRFormat) { _, format in
             VRVideoFormatPreferences.save(format, for: presentation.formatKey)
         }
         .task(id: controller.vrSettings) {
             let settings = controller.vrSettings
+            let mediaKey = presentation.mediaKey
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            if controller.status != .idle { VRPreferences.save(settings, for: presentation.mediaKey) }
+            if controller.status != .idle, presentation.mediaKey == mediaKey { VRPreferences.save(settings, for: mediaKey) }
         }
         .onDisappear {
             if controller.status != .idle {
@@ -112,109 +321,135 @@ struct PlayerScreen: View {
                 VRVideoFormatPreferences.save(controller.manualVRFormat, for: presentation.formatKey)
             }
             model.latestPlaybackDiagnostic = diagnosticText
+            remoteBridge.deactivate()
+            queue?.cancelAutoAdvance()
+            OrientationLockController.shared.setLocked(false, scene: windowScene)
             controller.close()
         }
-        .sheet(isPresented: $options, onDismiss: {
+        .sheet(isPresented: $showingDiagnostics, onDismiss: {
             keyboardControls = !voiceOver
             setControls(true)
         }) {
-            NavigationStack { settings }
-                .presentationDetents([.medium, .large])
+            NavigationStack { DiagnosticsDetailView(diagnostic: diagnosticText, notice: model.playbackReportIssue, canSave: true) }
+        }
+        .fileImporter(isPresented: $showingSubtitlePicker, allowedContentTypes: Self.subtitleTypes) { result in
+            Task {
+                do { try await controller.attachSubtitleFile(result.get()) }
+                catch is CancellationError { return }
+                catch { queueIssue = arcMessage(error) }
+            }
         }
     }
 
     private var header: some View {
         HStack(spacing: 12) {
-            control("关闭播放", symbol: "xmark") { dismiss() }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(presentation.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text("\(presentation.input.route.mode.displayName) · \(controller.videoFormatLabel)")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            ArcGlassCircleButton(title: "关闭播放", symbol: "xmark", size: 40) { dismiss() }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(presentation.title).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                if let subtitle = queue?.current?.subtitle { Text(subtitle).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.72)) }
             }
             Spacer(minLength: 6)
-            Menu {
-                Button { controller.useAutomaticVRFormat() } label: {
-                    if controller.manualVRFormat == nil { Label("自动识别", systemImage: "checkmark") }
-                    else { Text("自动识别") }
+            if controller.vrSettings.projection != .flat {
+                ArcGlassCircleButton(title: "重置视角", symbol: "scope") {
+                    controller.resetView()
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 }
-                Divider()
-                ForEach(VRProjection.allCases) { projection in
-                    Button {
-                        controller.selectProjection(projection)
-                    } label: {
-                        if controller.manualVRFormat != nil, controller.vrSettings.projection == projection {
-                            Label(projection.title, systemImage: "checkmark")
-                        } else {
-                            Text(projection.title)
-                        }
+            }
+            Menu {
+                Button(showingStats ? "隐藏实时统计" : "显示实时统计", systemImage: "waveform.path.ecg") { showingStats.toggle() }
+                Button("播放诊断", systemImage: "doc.text.magnifyingglass") { showingDiagnostics = true }
+                Button("锁定屏幕", systemImage: "lock") {
+                    closeDrawer()
+                    screenLocked = true
+                    showUnlock = true
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                }
+                Button(lockedOrientation ? "解除方向锁定" : "锁定方向", systemImage: "lock.rotation") {
+                    lockedOrientation.toggle()
+                    OrientationLockController.shared.setLocked(lockedOrientation, scene: windowScene)
+                }
+                if flatNative {
+                    Button("画中画", systemImage: "pip.enter") { pictureInPicture.toggle() }
+                }
+                if presentation.input.route.mode != .transcode {
+                    Button("兼容播放选项", systemImage: "slider.horizontal.3") {
+                        onCompatibility(presentation, controller.position, controller.currentTrackSelection())
+                        dismiss()
                     }
                 }
-                if controller.vrSettings.projection != .flat {
-                    Button("重置视角", systemImage: "scope") { controller.resetView() }
-                }
             } label: {
-                Label("切换投影", systemImage: "viewfinder").labelStyle(.iconOnly)
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                Label("更多", systemImage: "ellipsis").labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle()).contentShape(Rectangle())
             }
-            control("播放选项", symbol: "ellipsis") { options = true }
         }
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .frame(maxWidth: 760)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
         .foregroundStyle(.white)
         .buttonStyle(.plain)
         .controlSize(.large)
     }
 
     private var transport: some View {
-        VStack(spacing: 1) {
+        VStack(spacing: 2) {
             if let issue = controller.seekIssue, controller.status != .failed {
                 Text(issue).font(.footnote).foregroundStyle(.secondary)
             }
             if controller.duration > 0 {
-                Slider(value: $draggedPosition.orValue(controller.sliderPosition), in: 0...controller.duration) { editing in
-                    if editing {
-                        draggedPosition = draggedPosition ?? controller.sliderPosition
-                    } else if let position = draggedPosition {
-                        seek(to: position)
+                let position = draggedPosition ?? controller.sliderPosition
+                HStack(spacing: 10) {
+                    Text(arcTime(position)).frame(minWidth: 42, alignment: .leading)
+                    ArcScrubber(position: position, duration: controller.duration, buffered: controller.bufferedPosition,
+                                chapters: chapters, editing: draggedPosition != nil, enabled: controller.canSeek,
+                                onChange: { draggedPosition = $0 }, onCommit: { target in
+                        seek(to: target)
                         draggedPosition = nil
                         setControls(true)
+                    }, onAdjust: skip)
+                    .overlay(alignment: .top) {
+                        if let draggedPosition {
+                            VStack(spacing: 4) {
+                                if let preview {
+                                    Image(uiImage: preview).resizable().scaledToFit().frame(width: 156, height: 88)
+                                        .clipShape(.rect(cornerRadius: 8))
+                                }
+                                Text(arcTime(draggedPosition)).font(ArcTheme.timecode)
+                                    .padding(.horizontal, 15).padding(.vertical, 7)
+                                    .background(.regularMaterial, in: Capsule())
+                            }.offset(y: preview == nil ? -30 : -123).allowsHitTesting(false).accessibilityHidden(true)
+                        }
                     }
+                    Button {
+                        remainingTime.toggle()
+                    } label: {
+                        Text(remainingTime ? "−" + arcTime(controller.duration - position) : arcTime(controller.duration))
+                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    }.buttonStyle(.plain).accessibilityLabel(remainingTime ? "剩余时间" : "总时长")
                 }
-                .disabled(!controller.canSeek)
-                .accessibilityLabel("播放进度")
-                .accessibilityValue(formatTime(draggedPosition ?? controller.sliderPosition))
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: skip(10)
-                    case .decrement: skip(-10)
-                    @unknown default: break
+                .font(ArcTheme.timecode).monospacedDigit().foregroundStyle(.white)
+            }
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ArcFilterPill(title: "\(controller.rate.formatted())×") { openDrawer(.playback) }
+                    ArcFilterPill(title: "音轨与字幕", symbol: "captions.bubble") { openDrawer(.tracks) }
+                    ArcFilterPill(title: controller.vrSettings.projection.title, symbol: "viewfinder") { openDrawer(.picture) }
+                    if queue?.items.isEmpty == false {
+                        ArcFilterPill(title: "分段与章节", symbol: "list.bullet") { openDrawer(.playback) }
                     }
+                    if let next = queue?.next { ArcFilterPill(title: "下一段", symbol: "forward.end.fill") { openQueueItem(next) } }
+                    if flatNative { PlayerAirPlayPicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay") }
                 }
-                HStack {
-                    Text(formatTime(draggedPosition ?? controller.sliderPosition))
-                    Spacer()
-                    Text(formatTime(controller.duration))
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
             }
-            HStack(spacing: 26) {
-                control("后退 10 秒", symbol: "gobackward.10") { skip(-10); setControls(true) }
-                control(controller.isPlaying ? "暂停" : "播放", symbol: controller.isPlaying ? "pause.fill" : "play.fill") {
-                    togglePlayback()
-                }.font(.title2)
-                control("前进 10 秒", symbol: "goforward.10") { skip(10); setControls(true) }
-            }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.plain)
-            .font(.title3.weight(.semibold))
-            .frame(minHeight: 44)
-            .disabled(controller.status == .idle || controller.status == .loading || controller.status == .failed)
+            .scrollIndicators(.hidden)
         }
-        .padding(.horizontal, 14).padding(.vertical, 8)
         .frame(maxWidth: 650)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var centerControls: some View {
+        HStack(spacing: UIDevice.current.userInterfaceIdiom == .pad ? 64 : 36) {
+            ArcGlassCircleButton(title: "后退 10 秒", symbol: "gobackward.10", size: 48) { skip(-10); setControls(true) }
+            ArcGlassCircleButton(title: controller.isPlaying ? "暂停" : "播放",
+                                 symbol: controller.isPlaying ? "pause.fill" : "play.fill", size: 64) { togglePlayback() }
+            ArcGlassCircleButton(title: "前进 10 秒", symbol: "goforward.10", size: 48) { skip(10); setControls(true) }
+        }
+        .foregroundStyle(.white)
     }
 
     private var playerError: some View {
@@ -228,7 +463,7 @@ struct PlayerScreen: View {
             ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
             if presentation.input.route.mode != .transcode {
                 Button("返回查看兼容选项") {
-                    onCompatibility(controller.position, controller.currentTrackSelection())
+                    onCompatibility(presentation, controller.position, controller.currentTrackSelection())
                     dismiss()
                 }
             }
@@ -237,97 +472,183 @@ struct PlayerScreen: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private var settings: some View {
+    private var liveDrawer: some View {
+        GeometryReader { proxy in
+            let horizontal = proxy.size.width > proxy.size.height
+            let wide = UIDevice.current.userInterfaceIdiom == .pad
+            PlayerLiveDrawer(selection: $drawerTab, onClose: closeDrawer, onDiagnostics: {
+                closeDrawer()
+                showingDiagnostics = true
+            }) {
+                pictureOptions
+            } tracks: {
+                trackOptions
+            } playback: {
+                timelineOptions
+            }
+            .frame(width: horizontal ? min(wide ? 340 : 304, proxy.size.width * 0.46) : max(0, proxy.size.width - 24),
+                   height: horizontal ? max(0, proxy.size.height - 24) : max(0, proxy.size.height * 0.44))
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: horizontal ? .trailing : .bottom)
+            .transition(.move(edge: horizontal ? .trailing : .bottom).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder private var pictureOptions: some View {
         @Bindable var controller = controller
-        return Form {
-            Section("画面") {
-                Picker("投影", selection: Binding(
-                    get: { controller.manualVRFormat?.projection },
-                    set: { value in
-                        if let value { controller.selectProjection(value) }
-                        else { controller.useAutomaticVRFormat() }
-                    }
-                )) {
-                    Text("自动识别").tag(nil as VRProjection?)
-                    ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
-                }
-                Picker("立体布局", selection: Binding(get: { controller.vrSettings.stereo }, set: controller.selectStereo)) {
-                    ForEach(VRStereoLayout.allCases) { Text($0.title).tag($0) }
-                }
-                if controller.vrSettings.stereo != .mono {
-                    Picker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: controller.selectPacking)) {
-                        Text("自动").tag(StereoPacking.automatic)
-                        Text("全分辨率").tag(StereoPacking.full)
-                        Text("半分辨率").tag(StereoPacking.half)
-                    }
-                    Picker("眼位", selection: $controller.vrSettings.eye) {
-                        ForEach(VREye.allCases) { Text($0.title).tag($0) }
-                    }
-                }
-                if controller.vrSettings.projection != .flat {
-                    Toggle("陀螺仪", isOn: $controller.vrSettings.motionEnabled)
-                    VStack(alignment: .leading) {
-                        Text("视野 \(Int(controller.vrSettings.fieldOfView))°")
-                        Slider(value: $controller.vrSettings.fieldOfView, in: 35...115, step: 1)
-                            .accessibilityLabel("视野角度")
-                    }
-                    VStack(alignment: .leading) {
-                        Text("拖动灵敏度")
-                        Slider(value: $controller.vrSettings.sensitivity, in: 0.25...3)
-                            .accessibilityLabel("拖动灵敏度")
-                    }
-                    Button("重置视角", systemImage: "scope") { controller.resetView() }
-                }
+        Picker("投影", selection: Binding(
+            get: { controller.manualVRFormat?.projection },
+            set: { value in
+                if let value { controller.selectProjection(value) }
+                else { controller.useAutomaticVRFormat() }
             }
-            Section("播放") {
-                if let notice = controller.trackSelectionNotice {
-                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+        )) {
+            Text("自动识别").tag(nil as VRProjection?)
+            ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
+        }
+        Picker("立体布局", selection: Binding(get: { controller.vrSettings.stereo }, set: controller.selectStereo)) {
+            ForEach(VRStereoLayout.allCases) { Text($0.title).tag($0) }
+        }
+        Picker("显示方式", selection: $controller.vrSettings.display) {
+            ForEach(VRDisplayMode.allCases) { Text($0.title).tag($0) }
+        }
+        if controller.vrSettings.display == .headset {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("瞳距偏移 \(controller.vrSettings.ipdShift, specifier: "%.2f")").monospacedDigit()
+                Slider(value: $controller.vrSettings.ipdShift, in: -0.15...0.15).accessibilityLabel("瞳距偏移")
+            }
+            Slider(value: $controller.vrSettings.distortionK1, in: 0...0.5) { Text("镜片畸变") }
+            Slider(value: $controller.vrSettings.distortionK2, in: 0...0.5) { Text("边缘校正") }
+        }
+        Toggle("水平翻转", isOn: $controller.vrSettings.horizontalFlip)
+        Toggle("垂直翻转", isOn: $controller.vrSettings.verticalFlip)
+        if controller.vrSettings.stereo != .mono {
+            Picker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: controller.selectPacking)) {
+                ForEach(StereoPacking.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Picker("眼位", selection: $controller.vrSettings.eye) {
+                ForEach(VREye.allCases) { Text($0.title).tag($0) }
+            }
+            Toggle("互换左右眼", isOn: Binding(get: { controller.vrSettings.eyeSwap }, set: controller.selectEyeSwap))
+        }
+        if controller.vrSettings.projection != .flat {
+            Toggle("陀螺仪", isOn: $controller.vrSettings.motionEnabled)
+            Toggle("地平线锁定", isOn: $controller.vrSettings.horizonLock)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("躺看仰角 \(Int(controller.vrSettings.tiltOffset))°").monospacedDigit()
+                Slider(value: $controller.vrSettings.tiltOffset, in: -45...45, step: 1).accessibilityLabel("躺看仰角")
+            }
+            HStack {
+                ArcFilterPill(title: "标准", selected: controller.vrSettings.tiltOffset == 0) { controller.vrSettings.tiltOffset = 0 }
+                ArcFilterPill(title: "半躺", selected: controller.vrSettings.tiltOffset == 20) { controller.vrSettings.tiltOffset = 20 }
+                ArcFilterPill(title: "仰卧", selected: controller.vrSettings.tiltOffset == 40) { controller.vrSettings.tiltOffset = 40 }
+            }
+            Button("以当前姿势设为水平", systemImage: "level") {
+                controller.resetView()
+                controller.vrSettings.tiltOffset = 0
+                VRStateController.shared.calibrateLevel()
+            }.frame(minHeight: 44)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("视野 \(Int(controller.vrSettings.fieldOfView))°").monospacedDigit()
+                Slider(value: $controller.vrSettings.fieldOfView, in: 35...115, step: 1).accessibilityLabel("视野角度")
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text("拖动灵敏度")
+                Slider(value: $controller.vrSettings.sensitivity, in: 0.25...3).accessibilityLabel("拖动灵敏度")
+            }
+            Button("重置视角", systemImage: "scope") { controller.resetView() }.frame(minHeight: 44)
+        } else {
+            Picker("画面比例", selection: $controller.vrSettings.flatFill) {
+                ForEach(VRFlatFill.allCases) { Text($0.title).tag($0) }
+            }
+        }
+    }
+
+    @ViewBuilder private var trackOptions: some View {
+        @Bindable var controller = controller
+        if let notice = controller.trackSelectionNotice {
+            Text(notice).font(.footnote).foregroundStyle(ArcTheme.textSecondary)
+        }
+        if !controller.audioOptions.isEmpty {
+            Picker("音轨", selection: Binding(
+                get: { controller.selectedAudioID },
+                set: { if let id = $0 { controller.selectAudio(id) } }
+            )) {
+                if controller.selectedAudioID == nil { Text("当前音轨").tag(nil as String?) }
+                ForEach(controller.audioOptions) { Text($0.title).tag(Optional($0.id)) }
+            }
+        }
+        if !controller.subtitleOptions.isEmpty {
+            Picker("字幕", selection: Binding(get: { controller.selectedSubtitleID }, set: controller.selectSubtitle)) {
+                if controller.canDisableSubtitle || controller.selectedSubtitleID == nil {
+                    Text("关闭").tag(nil as String?)
                 }
-                Picker("速度", selection: Binding(get: { controller.rate }, set: { controller.setRate($0) })) {
-                    ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
-                        Text("\(rate.formatted())×").tag(rate)
-                    }
-                }
-                if !controller.audioOptions.isEmpty {
-                    Picker("切换音轨", selection: Binding(
-                        get: { controller.selectedAudioID },
-                        set: { if let id = $0 { controller.selectAudio(id) } }
-                    )) {
-                        if controller.selectedAudioID == nil { Text("当前音轨").tag(nil as String?) }
-                        ForEach(controller.audioOptions) { Text($0.title).tag(Optional($0.id)) }
-                    }
-                }
-                if !controller.subtitleOptions.isEmpty {
-                    Picker("切换字幕", selection: Binding(
-                        get: { controller.selectedSubtitleID }, set: { controller.selectSubtitle($0) }
-                    )) {
-                        if controller.canDisableSubtitle || controller.selectedSubtitleID == nil {
-                            Text(controller.canDisableSubtitle ? "关闭" : "当前未显示字幕").tag(nil as String?)
+                ForEach(controller.subtitleOptions) { Text($0.title).tag(Optional($0.id)) }
+            }
+        }
+        if controller.audioOptions.isEmpty, controller.subtitleOptions.isEmpty {
+            Text("当前片源暂无可切换轨道").foregroundStyle(ArcTheme.textSecondary)
+        }
+        if controller.isExternalPlayback {
+            Stepper("音频延迟 \(controller.audioDelay, specifier: "%.1f") 秒", value: $controller.audioDelay, in: -5...5, step: 0.1)
+                .monospacedDigit()
+            Toggle("增强人声", isOn: $controller.speechEnhancement)
+        }
+        Button("导入本机字幕", systemImage: "doc.badge.plus") { showingSubtitlePicker = true }.frame(minHeight: 44)
+        Divider()
+        SubtitleOptionsView(preferences: Binding(get: { controller.subtitles.preferences }, set: { controller.subtitles.preferences = $0 }))
+    }
+
+    @ViewBuilder private var timelineOptions: some View {
+        Picker("倍速", selection: Binding(get: { controller.rate }, set: controller.setRate)) {
+            ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { rate in
+                Text("\(rate.formatted())×").monospacedDigit().tag(rate)
+            }
+        }
+        if let queue, !queue.items.isEmpty {
+            ArcSectionHeader(title: "分段与剧集")
+            ForEach(queue.items) { entry in
+                Button { openQueueItem(entry) } label: {
+                    HStack(spacing: 8) {
+                        MediaArtwork(model: model, account: account, item: entry.item, width: 240, ratio: 16 / 9,
+                                     preferred: [.thumb, .backdrop, .primary]).frame(width: 78)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title).lineLimit(1)
+                            if let subtitle = entry.subtitle { Text(subtitle).font(.caption).monospacedDigit() }
                         }
-                        ForEach(controller.subtitleOptions) { Text($0.title).tag(Optional($0.id)) }
-                    }
+                        Spacer(minLength: 0)
+                        if queue.current?.id == entry.id { Image(systemName: "checkmark") }
+                    }.frame(minHeight: 44).contentShape(Rectangle())
                 }
-            }
-            Section("诊断") {
-                if let issue = model.playbackReportIssue { Text(issue).foregroundStyle(.secondary) }
-                Text(diagnosticText).font(.footnote.monospaced()).textSelection(.enabled)
-                ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
+                .buttonStyle(.plain).disabled(queue.isSwitching)
             }
         }
-        .navigationTitle("播放选项").navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) { Button("完成") { options = false } }
+        if !chapters.isEmpty {
+            ArcSectionHeader(title: "章节")
+            ForEach(Array(presentation.item.chapters.enumerated()), id: \.offset) { index, chapter in
+                Button { seek(to: Double(chapter.startPositionTicks) / 1e7) } label: {
+                    HStack {
+                        Text(chapter.name ?? "第 \(index + 1) 章")
+                        Spacer()
+                        Text(arcTime(Double(chapter.startPositionTicks) / 1e7)).font(ArcTheme.timecode)
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
         }
+    }
+
+    private func openDrawer(_ tab: PlayerDrawerTab) {
+        drawerTab = tab
+        withAnimation(ArcTheme.drawerAnimation) { options = true }
+    }
+
+    private func closeDrawer() {
+        withAnimation(ArcTheme.drawerAnimation) { options = false }
+        keyboardControls = !voiceOver
+        setControls(true)
     }
 
     private var diagnosticText: String { controller.diagnostics }
-
-    private func control(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol).labelStyle(.iconOnly)
-                .frame(width: 44, height: 44).contentShape(Rectangle())
-        }
-    }
 
     private func togglePlayback() {
         if controller.status == .ended {
@@ -352,18 +673,214 @@ struct PlayerScreen: View {
     }
 
     private func retry(from position: Double) {
-        onRetry(position, controller.currentTrackSelection())
+        onRetry(presentation, position, controller.currentTrackSelection())
         dismiss()
     }
 
-    private func handleArrow(_ key: KeyEquivalent) -> KeyPress.Result {
-        guard !options, !voiceOver, draggedPosition == nil else { return .ignored }
+    private static let subtitleTypes = ["srt", "ass", "ssa", "vtt", "sup"].compactMap { UTType(filenameExtension: $0) }
+
+    private func gestures(size: CGSize) -> some View {
+        PlayerGestureOverlay(isVR: controller.vrSettings.projection != .flat, locked: screenLocked,
+                             seekStep: Double(doubleTapSeconds), volume: controller.volume, actions: .init(tap: {
+            keyboardControls = !voiceOver
+            if screenLocked { showUnlock = true }
+            else { setControls(!controls) }
+        }, centerDoubleTap: {
+            if controller.vrSettings.projection != .flat, doubleTapReset {
+                controller.resetView()
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } else { togglePlayback() }
+        }, skip: { delta in
+            skip(delta)
+            let amount = Int(delta)
+            jumpFeedback = (jumpFeedback ?? 0).signum() == amount.signum() ? (jumpFeedback ?? 0) + amount : amount
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }, pan: { delta in
+            controller.vrSettings.pan(horizontal: Double(delta.width), vertical: Double(delta.height),
+                                       viewportHeight: Double(max(1, size.height)), viewportAspect: Double(size.width / max(1, size.height)))
+        }, pinch: { scale in
+            let tangent = tan(controller.vrSettings.constrainedFieldOfView * .pi / 360)
+            controller.vrSettings.fieldOfView = min(115, max(35, 360 / .pi * atan(tangent / Double(scale))))
+        }, temporaryRate: { speed in
+            if let speed {
+                if previousRate == nil { previousRate = controller.rate }
+                controller.setRate(speed)
+            } else if let previousRate {
+                controller.setRate(previousRate)
+                self.previousRate = nil
+            }
+            temporaryRate = speed
+        }, scrub: { fraction in
+            guard controller.canSeek else { return }
+            let start = draggedPosition ?? controller.sliderPosition
+            draggedPosition = min(controller.duration, max(0, start + fraction * min(controller.duration, 300)))
+            if !controls { setControls(true) }
+        }, scrubCommit: { committed in
+            if committed, let draggedPosition { seek(to: draggedPosition) }
+            draggedPosition = nil
+            setControls(true)
+        }, adjustment: { change in
+            if case .volume(let volume) = change { controller.volume = volume }
+            adjustment = change
+            adjustmentRevision += 1
+        }))
+    }
+
+    private func adjustmentOverlay(_ adjustment: PlayerGestureAdjustment) -> some View {
+        let value: Float
+        let symbol: String
+        let side: Alignment
+        switch adjustment {
+        case .brightness(let brightness): (value, symbol, side) = (brightness, "sun.max.fill", .leading)
+        case .volume(let volume): (value, symbol, side) = (volume, "speaker.wave.2.fill", .trailing)
+        }
+        return VStack(spacing: 7) {
+            GeometryReader { proxy in
+                Capsule().fill(.white.opacity(0.22)).overlay(alignment: .bottom) {
+                    Capsule().fill(.white).frame(height: proxy.size.height * CGFloat(value))
+                }
+            }.frame(width: 4, height: 78)
+            Image(systemName: symbol).font(.caption)
+        }
+        .frame(width: 36, height: 144).background(.regularMaterial, in: Capsule())
+        .padding(.horizontal, 20).frame(maxWidth: .infinity, alignment: side).allowsHitTesting(false)
+    }
+
+    private func openQueueItem(_ entry: PlaybackQueueItem) {
+        Task { await queue?.activate(entry, open: openNext) }
+    }
+
+    private func openNext(_ entry: PlaybackQueueItem) async -> Bool {
+        let old = presentation
+        do {
+            let next = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
+                entry.item, attempt: PlaybackAttempt(sourceID: nil, audioIndex: nil, subtitleIndex: nil, position: 0, mode: nil),
+                inheritedSettings: controller.vrSettings,
+                inheritedTracks: (old.input.route.source, controller.currentTrackSelection())
+            )
+            guard !Task.isCancelled, model.isCurrent(account), presentation.id == old.id else { return false }
+            VRPreferences.save(controller.vrSettings, for: old.mediaKey)
+            await controller.closeAndWaitForReport()
+            guard !Task.isCancelled, model.isCurrent(account) else { return false }
+            currentPresentation = next
+            showPanoramaSuggestion = false
+            previewTile = nil
+            previewTileIndex = nil
+            skippedSegments = []
+            queueIssue = nil
+            closeDrawer()
+            return true
+        } catch is CancellationError { return false }
+        catch {
+            model.handle(error, account: account)
+            queueIssue = arcMessage(error)
+            return false
+        }
+    }
+
+    private func configureRemoteControls() {
+        remoteBridge.activate(.init(setPlaying: { target in
+            if target != controller.isPlaying { togglePlayback() }
+        }, toggle: togglePlayback, seek: seek, skip: skip,
+        previous: queue?.items.isEmpty == false ? { if let previous = queue?.previous { openQueueItem(previous) } } : nil,
+        next: queue?.items.isEmpty == false ? { if let next = queue?.next { openQueueItem(next) } } : nil))
+        publishNowPlaying()
+    }
+
+    private func publishNowPlaying() {
+        remoteBridge.publish(title: presentation.title, subtitle: queue?.current?.subtitle,
+                             duration: controller.duration, position: controller.position, rate: controller.isPlaying ? controller.rate : 0)
+    }
+
+    private var activeSegment: MediaSegment? {
+        segments.first { segment in
+            guard !skippedSegments.contains(segment.id), ["intro", "outro"].contains(segment.kind.lowercased()) else { return false }
+            let ticks = PlaybackAttempt.ticks(controller.position)
+            return segment.startTicks <= ticks && ticks < segment.endTicks
+        }
+    }
+
+    private func loadSegments() async {
+        let itemID = presentation.item.id
+        segments = []
+        do {
+            let available = try await model.client.mediaSegments(for: account, itemID: itemID)
+            if !Task.isCancelled, presentation.item.id == itemID { segments = available }
+        } catch { model.handle(error, account: account) }
+    }
+
+    private func skipSegment(_ segment: MediaSegment) {
+        guard controller.canSeek else { return }
+        skippedSegments.insert(segment.id)
+        seek(to: Double(segment.endTicks) / 1e7)
+    }
+
+    private struct PreviewRequest: Hashable {
+        let item: String
+        let source: String
+        let info: TrickplayInfo
+        let tile: Int
+        let cell: Int
+    }
+
+    private var previewRequest: PreviewRequest? {
+        let source = presentation.input.route.source.id
+        guard let position = draggedPosition, position.isFinite,
+              let info = presentation.item.trickplay[source]?.values.filter({ (1...1920).contains($0.width) })
+                .min(by: { abs($0.width - 320) < abs($1.width - 320) }), (1...1080).contains(info.height),
+              (1...48).contains(info.tileWidth), (1...48).contains(info.tileHeight), info.interval > 0, info.thumbnailCount > 0 else { return nil }
+        let sample = Int(min(Double(info.thumbnailCount - 1), max(0, position * 1000 / Double(info.interval))))
+        let perTile = info.tileWidth * info.tileHeight
+        return PreviewRequest(item: presentation.item.id, source: source, info: info, tile: sample / perTile, cell: sample % perTile)
+    }
+
+    private func loadPreview(_ request: PreviewRequest?) async {
+        guard let request else { preview = nil; return }
+        do {
+            if previewTileIndex != request.tile || previewTile == nil {
+                try await Task.sleep(for: .milliseconds(90))
+                let data = try await model.client.trickplayTile(for: account, itemID: request.item, width: request.info.width,
+                                                               index: request.tile, mediaSourceID: request.source)
+                guard !Task.isCancelled, previewRequest == request else { return }
+                previewTile = UIImage(data: data)
+                previewTileIndex = request.tile
+            }
+            guard let sheet = previewTile?.cgImage else { preview = nil; return }
+            let row = request.cell / request.info.tileWidth
+            let column = request.cell % request.info.tileWidth
+            let rect = CGRect(x: CGFloat(column * request.info.width), y: CGFloat(row * request.info.height),
+                              width: CGFloat(request.info.width), height: CGFloat(request.info.height))
+            preview = sheet.cropping(to: rect).map { UIImage(cgImage: $0) }
+        } catch is CancellationError { return }
+        catch { preview = nil }
+    }
+
+    private func handleShortcut(_ key: KeyEquivalent) -> KeyPress.Result {
+        guard !screenLocked, !options, !voiceOver else { return .ignored }
+        switch key {
+        case "j": skip(-10)
+        case "l": skip(10)
+        case "r": controller.resetView()
+        case "c": openDrawer(.tracks)
+        case "[": controller.setRate(max(0.5, controller.rate - 0.25))
+        case "]": controller.setRate(min(3, controller.rate + 0.25))
+        case "m":
+            if controller.volume > 0 { unmutedVolume = controller.volume; controller.volume = 0 }
+            else { controller.volume = unmutedVolume }
+        default: return .ignored
+        }
+        setControls(true)
+        return .handled
+    }
+
+    private func handleArrow(_ key: KeyEquivalent, fast: Bool) -> KeyPress.Result {
+        guard !options, !voiceOver, !screenLocked, draggedPosition == nil else { return .ignored }
         if controller.vrSettings.projection == .flat {
-            if key == .leftArrow { skip(-10) }
-            else if key == .rightArrow { skip(10) }
+            if key == .leftArrow { skip(fast ? -30 : -10) }
+            else if key == .rightArrow { skip(fast ? 30 : 10) }
             else { return .ignored }
         } else {
-            let step = Double.pi / 45
+            let step = Double.pi / (fast ? 15 : 45)
             if key == .leftArrow { controller.vrSettings.yaw -= step }
             if key == .rightArrow { controller.vrSettings.yaw += step }
             if key == .upArrow { controller.vrSettings.pitch = min(.pi / 2, controller.vrSettings.pitch + step) }
@@ -374,32 +891,19 @@ struct PlayerScreen: View {
     }
 
     private func setControls(_ visible: Bool) {
-        withAnimation(.easeInOut(duration: 0.18)) { controls = visible }
+        withAnimation(ArcTheme.hudAnimation) { controls = visible }
         controlsRevision += 1
     }
 
     private func hideControlsIfPlaying() async {
-        guard controls, !voiceOver, controller.isPlaying, !options, draggedPosition == nil else { return }
+        guard controls, !voiceOver, !screenLocked, controller.isPlaying, !options, draggedPosition == nil else { return }
         do { try await Task.sleep(for: .seconds(4)) } catch { return }
         guard controller.isPlaying, !options, draggedPosition == nil else { return }
         setControls(false)
     }
 
-    private func formatTime(_ seconds: Double) -> String {
-        let time = Int(min(359_999, max(0, seconds.isFinite ? seconds : 0)))
-        if time >= 3600 { return String(format: "%d:%02d:%02d", time / 3600, time / 60 % 60, time % 60) }
-        return String(format: "%d:%02d", time / 60, time % 60)
-    }
-}
-
-private extension Binding where Value == Double? {
-    func orValue(_ value: Double) -> Binding<Double> {
-        Binding<Double>(get: { wrappedValue ?? value }, set: { wrappedValue = $0 })
-    }
-}
-
-private extension PlaybackMode {
-    var displayName: String {
-        switch self { case .directPlay: "直接播放"; case .remux: "转封装"; case .transcode: "服务器转码" }
+    private struct ControlsTimer: Equatable {
+        let revision: Int
+        let playing: Bool
     }
 }

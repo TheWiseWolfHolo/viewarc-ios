@@ -13,16 +13,22 @@ public struct JellyfinClient: Sendable {
     }()
 
     let deviceID: String
+    private let appVersion: String
+    private let device: String
     private let transport: JellyfinTransport
-    private let thumbnailPermits = ThumbnailPermits()
+    let thumbnailPermits = ThumbnailPermits()
 
-    public init() {
-        self.init(transport: JellyfinTransport(), deviceID: Self.sessionDeviceID)
+    public init(appVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
+                device: String = "iPhone or iPad") {
+        self.init(transport: JellyfinTransport(), deviceID: Self.sessionDeviceID, appVersion: appVersion, device: device)
     }
 
-    init(transport: JellyfinTransport, deviceID: String = "ViewArcTests") {
+    init(transport: JellyfinTransport, deviceID: String = "ViewArcTests", appVersion: String = "dev",
+         device: String = "iPhone or iPad") {
         self.transport = transport
         self.deviceID = deviceID
+        self.appVersion = Self.authorizationField(appVersion)
+        self.device = Self.authorizationField(device)
     }
 
     public func authenticate(server: ServerAddress, username: String, password: String) async throws -> JellyfinAccount {
@@ -78,17 +84,19 @@ public struct JellyfinClient: Sendable {
     }
 
     public func items(for account: JellyfinAccount, parentID: String? = nil, query: String? = nil,
-                      sort: MediaSort = .nameAscending, offset: Int = 0, limit: Int = 200) async throws -> MediaPage {
+                      sort: MediaSort = .nameAscending, filter: MediaFilter = .init(),
+                      offset: Int = 0, limit: Int = 200) async throws -> MediaPage {
         let term = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard offset >= 0, (1...200).contains(limit), term.utf8.count <= 1_024 else { throw JellyfinError.invalidResponse }
         var parameters: [URLQueryItem] = [
-            .init(name: "recursive", value: term.isEmpty ? "false" : "true"),
+            .init(name: "recursive", value: (filter.recursive ?? !term.isEmpty) ? "true" : "false"),
             .init(name: "startIndex", value: String(offset)),
             .init(name: "limit", value: String(limit)),
             .init(name: "enableTotalRecordCount", value: "true"),
             .init(name: "collapseBoxSetItems", value: "false"),
         ]
         parameters += Self.itemFields
+        parameters += filter.query
         if let parentID { parameters.append(.init(name: "parentId", value: parentID)) }
         if term.isEmpty {
             parameters += sort.query
@@ -102,14 +110,14 @@ public struct JellyfinClient: Sendable {
 
     public func item(for account: JellyfinAccount, id: String) async throws -> MediaItem {
         try await groupedCall(["Items", id], account: account,
-                              query: [.init(name: "fields", value: Self.itemFieldNames + ",MediaSources")],
+                              query: [.init(name: "fields", value: Self.detailFieldNames), .init(name: "enableUserData", value: "true")],
                               byteLimit: 2 * 1024 * 1024)
     }
 
-    public func recent(for account: JellyfinAccount) async throws -> [MediaItem] {
-        let raw: [ItemEntry] = try await groupedCall(["Items", "Latest"], account: account, query: Self.itemFields + [
-            .init(name: "limit", value: "24"), .init(name: "groupItems", value: "false"),
-        ])
+    public func recent(for account: JellyfinAccount, parentID: String? = nil, limit: Int = 24) async throws -> [MediaItem] {
+        var query = Self.itemFields + [try Self.limitParameter(limit), .init(name: "groupItems", value: "false")]
+        if let parentID { query.append(.init(name: "parentId", value: parentID)) }
+        let raw: [ItemEntry] = try await groupedCall(["Items", "Latest"], account: account, query: query)
         var seen: Set<String> = []
         return raw.compactMap(\.item).filter { seen.insert($0.id).inserted }
     }
@@ -117,29 +125,9 @@ public struct JellyfinClient: Sendable {
     public func resume(for account: JellyfinAccount) async throws -> [MediaItem] {
         let raw: ItemList = try await groupedCall(["UserItems", "Resume"], account: account, query: Self.itemFields + [
             .init(name: "limit", value: "24"), .init(name: "enableTotalRecordCount", value: "false"),
+            .init(name: "mediaTypes", value: "Video"),
         ])
         return raw.items
-    }
-
-    public func setFavorite(for account: JellyfinAccount, itemID: String, isFavorite: Bool) async throws {
-        try await perform(["UserFavoriteItems", itemID], server: account.profile.server,
-                          query: [.init(name: "userId", value: account.profile.userID)], token: account.accessToken,
-                          method: isFavorite ? "POST" : "DELETE", byteLimit: 64 * 1024)
-    }
-
-    public func imageRequest(for account: JellyfinAccount, item: MediaItem, width: Int) throws -> URLRequest {
-        try request(["Items", item.id, "Images", "Primary"], server: account.profile.server, query: [
-            .init(name: "maxWidth", value: String(min(max(width, 32), 1_024))),
-            .init(name: "quality", value: "80"),
-        ], token: account.accessToken, accept: "image/*")
-    }
-
-    public func thumbnail(for account: JellyfinAccount, item: MediaItem, width: Int) async throws -> Data {
-        try await thumbnailPermits.withPermit {
-            let image = try imageRequest(for: account, item: item, width: width)
-            return try await data(for: image, within: account.profile.server, token: account.accessToken,
-                                  byteLimit: 3 * 1024 * 1024)
-        }
     }
 
     public func playbackAuthorization(for account: JellyfinAccount) -> PlaybackAuthorization {
@@ -160,19 +148,23 @@ public struct JellyfinClient: Sendable {
         return try JellyfinAccount(profile: profile, accessToken: result.accessToken)
     }
 
-    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio,Tags"
+    // IDs, indexes, image tags and blur hashes are ordinary DTO members, outside the ItemFields enum.
+    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio,Tags,ChildCount,RecursiveItemCount"
+    private static let detailFieldNames = itemFieldNames
+        + ",MediaSources,Chapters,Trickplay,Path,Genres,People,Studios,DateCreated,OriginalTitle,Taglines"
+        + ",ExternalUrls,LocalTrailerCount,SpecialFeatureCount"
 
-    private static let itemFields: [URLQueryItem] = [
+    static let itemFields: [URLQueryItem] = [
         .init(name: "fields", value: itemFieldNames),
-        .init(name: "imageTypeLimit", value: "1"), .init(name: "enableImageTypes", value: "Primary"),
+        .init(name: "imageTypeLimit", value: "1"), .init(name: "enableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
         .init(name: "enableUserData", value: "true"),
     ]
 
-    private func groupedCall<T: Decodable>(_ path: [String], account: JellyfinAccount, query: [URLQueryItem] = [],
-                                          byteLimit: Int = 2 * 1024 * 1024) async throws -> T {
+    func groupedCall<T: Decodable>(_ path: [String], account: JellyfinAccount, query: [URLQueryItem] = [],
+                                   method: String = "GET", byteLimit: Int = 2 * 1024 * 1024) async throws -> T {
         try await call(path, server: account.profile.server,
                        query: [.init(name: "userId", value: account.profile.userID)] + query,
-                       token: account.accessToken, byteLimit: byteLimit)
+                       token: account.accessToken, method: method, byteLimit: byteLimit)
     }
 
     func call<T: Decodable>(_ path: [String], server: ServerAddress, query: [URLQueryItem] = [], token: String? = nil,
@@ -194,7 +186,7 @@ public struct JellyfinClient: Sendable {
         _ = try await data(for: request, within: server, token: token, byteLimit: byteLimit)
     }
 
-    private func request(_ path: [String], server: ServerAddress, query: [URLQueryItem] = [], token: String? = nil,
+    func request(_ path: [String], server: ServerAddress, query: [URLQueryItem] = [], token: String? = nil,
                          method: String = "GET", body: (any Encodable)? = nil, accept: String = "application/json") throws -> URLRequest {
         var request = URLRequest(url: try server.apiURL(path, query: query))
         request.httpMethod = method
@@ -211,16 +203,19 @@ public struct JellyfinClient: Sendable {
     }
 
     private func authorization(token: String?) -> String {
-        // Jellyfin parses URL-encoded parameter values in MediaBrowser authorization.
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-        var fields = "MediaBrowser Client=\"ViewArc\", Device=\"iOS\", DeviceId=\"\(deviceID)\", Version=\"0.1.0\""
-        if let token, let encoded = token.addingPercentEncoding(withAllowedCharacters: allowed) {
-            fields += ", Token=\"\(encoded)\""
+        var fields = "MediaBrowser Client=\"ViewArc\", Device=\"\(device)\", DeviceId=\"\(Self.authorizationField(deviceID))\", Version=\"\(appVersion)\""
+        if let token {
+            fields += ", Token=\"\(Self.authorizationField(token))\""
         }
         return fields
     }
 
-    private func data(for request: URLRequest, within server: ServerAddress, token: String?,
+    private static func authorizationField(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    }
+
+    func data(for request: URLRequest, within server: ServerAddress, token: String?,
                       unauthorized: JellyfinError = .sessionExpired, byteLimit: Int,
                       distinguishAuthorization: Bool = true) async throws -> Data {
         let result = try await transport.send(request, within: server, byteLimit: byteLimit)

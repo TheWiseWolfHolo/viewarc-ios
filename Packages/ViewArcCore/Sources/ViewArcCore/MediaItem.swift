@@ -20,13 +20,16 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
     public let hasPrimaryImage: Bool
     public let primaryImageTag: String?
     public let mediaSources: [MediaSourceInfo]?
+    public let details: MediaMetadata
+    public let artwork: MediaImages
+    public let userData: UserItemData?
 
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", parentID = "ParentId", overview = "Overview"
         case productionYear = "ProductionYear", runtimeTicks = "RunTimeTicks", video3DFormat = "Video3DFormat", tags = "Tags"
         case primaryImageAspectRatio = "PrimaryImageAspectRatio", seriesName = "SeriesName"
         case type = "Type", mediaType = "MediaType", locationType = "LocationType", isFolder = "IsFolder"
-        case imageTags = "ImageTags", userData = "UserData", mediaSources = "MediaSources"
+        case userData = "UserData", mediaSources = "MediaSources"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -59,8 +62,10 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
         let potentialVideo = mediaType == "video" || ((mediaType == nil || mediaType == "unknown" || mediaType == "")
             && !nonVideoKinds.contains(kind))
         isPlayable = !isFolder && location != "Virtual" && potentialVideo
-        let userData = try fields.decodeIfPresent(UserItemData.self, forKey: .userData)
-        let images = try fields.decodeIfPresent([String: String].self, forKey: .imageTags)
+        userData = try fields.decodeIfPresent(UserItemData.self, forKey: .userData)
+        details = try MediaMetadata(from: decoder)
+        artwork = try MediaImages(from: decoder)
+        let images = artwork.imageTags
         primaryImageTag = (images?["Primary"]).flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
         isFavorite = userData?.isFavorite ?? false
         isPlayed = userData?.played ?? false
@@ -70,28 +75,41 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
         mediaSources = try? fields.decodeIfPresent([MediaSourceInfo].self, forKey: .mediaSources)
     }
 
-    struct UserItemData: Decodable {
-        let isFavorite: Bool?
-        let played: Bool?
-        let positionTicks: Int64?
-
-        private enum CodingKeys: String, CodingKey {
-            case isFavorite = "IsFavorite", played = "Played", positionTicks = "PlaybackPositionTicks"
-        }
-    }
 }
 
 public enum MediaSort: String, CaseIterable, Hashable, Sendable {
     case nameAscending
     case nameDescending
     case recent
+    case serverDefault
+    case dateAddedAscending
+    case releaseDateDescending
+    case releaseDateAscending
+    case communityRatingDescending
+    case criticRatingDescending
+    case datePlayedDescending
+    case runtimeDescending
+    case runtimeAscending
+    case random
 
     var query: [URLQueryItem] {
-        switch self {
-        case .nameAscending: [.init(name: "sortBy", value: "SortName,DateCreated"), .init(name: "sortOrder", value: "Ascending")]
-        case .nameDescending: [.init(name: "sortBy", value: "SortName,DateCreated"), .init(name: "sortOrder", value: "Descending")]
-        case .recent: [.init(name: "sortBy", value: "DateCreated,SortName"), .init(name: "sortOrder", value: "Descending")]
+        let order: (String, Bool)? = switch self {
+        case .serverDefault: nil
+        case .nameAscending: ("SortName,DateCreated", true)
+        case .nameDescending: ("SortName,DateCreated", false)
+        case .recent: ("DateCreated,SortName", false)
+        case .dateAddedAscending: ("DateCreated,SortName", true)
+        case .releaseDateDescending: ("PremiereDate,SortName", false)
+        case .releaseDateAscending: ("PremiereDate,SortName", true)
+        case .communityRatingDescending: ("CommunityRating,SortName", false)
+        case .criticRatingDescending: ("CriticRating,SortName", false)
+        case .datePlayedDescending: ("DatePlayed,SortName", false)
+        case .runtimeDescending: ("Runtime,SortName", false)
+        case .runtimeAscending: ("Runtime,SortName", true)
+        case .random: ("Random", true)
         }
+        guard let (fields, ascending) = order else { return [] }
+        return [.init(name: "sortBy", value: fields), .init(name: "sortOrder", value: ascending ? "Ascending" : "Descending")]
     }
 }
 

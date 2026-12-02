@@ -1,9 +1,9 @@
 import Foundation
 
-enum HLSPlaylist {
-    enum InvalidPlaylist: Error { case encoding, structure, unsupportedTag, invalidURI }
+public enum HLSPlaylist {
+    public enum InvalidPlaylist: Error { case encoding, structure, unsupportedTag, invalidURI }
 
-    static func rewrite(
+    public static func rewrite(
         _ data: Data,
         relativeTo responseURL: URL,
         allowVariant: (URL) -> Bool = { _ in true },
@@ -82,7 +82,7 @@ enum HLSPlaylist {
         return rewritten
     }
 
-    static func preservesStreamCopy(_ url: URL) -> Bool {
+    public static func preservesStreamCopy(_ url: URL) -> Bool {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         return items.allSatisfy { item in
             switch item.name.lowercased() {

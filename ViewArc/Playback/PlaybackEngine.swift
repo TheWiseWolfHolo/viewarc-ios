@@ -1,0 +1,91 @@
+import AVFoundation
+import Foundation
+import ViewArcCore
+
+@MainActor
+protocol PlaybackEngine: AnyObject {
+    func setPaused(_ paused: Bool)
+    func setRate(_ rate: Float)
+    func setVideoEnabled(_ enabled: Bool)
+}
+
+extension PlaybackEngine {
+    func setVideoEnabled(_ enabled: Bool) {}
+
+    func resume(at rate: Float) {
+        setRate(rate)
+        setPaused(false)
+    }
+}
+
+@MainActor
+final class AVPlaybackEngine: PlaybackEngine {
+    let player = AVPlayer()
+
+    init() {
+        player.allowsExternalPlayback = false
+        player.automaticallyWaitsToMinimizeStalling = true
+    }
+
+    func setPaused(_ paused: Bool) {
+        if paused { player.pause() } else { player.play() }
+    }
+
+    func setRate(_ rate: Float) {
+        player.defaultRate = rate
+        if player.timeControlStatus == .playing { player.rate = rate }
+    }
+}
+
+extension MPVPlayback: PlaybackEngine {
+    func setVideoEnabled(_ enabled: Bool) { setAudioOnly(!enabled) }
+}
+
+enum PlaybackEngineSuspension: Equatable {
+    case pause, audioOnly, keepPictureInPicture
+
+    init(backgroundAudio: Bool, pictureInPicture: Bool) {
+        if pictureInPicture { self = .keepPictureInPicture }
+        else { self = backgroundAudio ? .audioOnly : .pause }
+    }
+
+    @MainActor
+    func apply(to engine: any PlaybackEngine) {
+        switch self {
+        case .pause: engine.setPaused(true)
+        case .audioOnly: engine.setVideoEnabled(false)
+        case .keepPictureInPicture: break
+        }
+    }
+}
+
+enum PlaybackEngineSelection {
+    static func prefersNative(route: PlaybackRoute, settings: VRSettings) -> Bool {
+        guard route.mode == .directPlay else { return true }
+        let source = route.source
+        guard let video = source.videoStream else { return false }
+        let audioIndex = route.audioStreamIndex ?? source.defaultAudioStreamIndex
+        let audio = source.audioStreams.first(where: { $0.index == audioIndex }) ?? source.audioStreams.first
+        let subtitleIndex = route.subtitleStreamIndex ?? source.defaultSubtitleStreamIndex
+        let subtitle = source.subtitleStreams.first(where: { $0.index == subtitleIndex })
+        return supportsNativeDirect(container: source.container, videoCodec: video.codec, videoTag: video.codecTag,
+                                    audioCodec: audio.map { $0.codec ?? "" },
+                                    requiresSubtitleRendering: subtitle.map { !$0.isTextSubtitleStream || SubtitlePreferences.needsMPV($0.codec) } ?? false,
+                                    projectionEnabled: settings.usesMetal)
+    }
+
+    static func supportsNativeDirect(container: String?, videoCodec: String?, videoTag: String?, audioCodec: String?,
+                                     requiresSubtitleRendering: Bool, projectionEnabled: Bool) -> Bool {
+        let containers = container?.lowercased().split(separator: ",") ?? []
+        guard !projectionEnabled, !requiresSubtitleRendering,
+              containers.contains(where: { $0 == "mp4" || $0 == "mov" || $0 == "m4v" }),
+              let videoCodec = videoCodec?.lowercased(),
+              videoCodec == "h264" || (videoCodec == "hevc" && videoTag?.lowercased() != "hev1") else { return false }
+        return audioCodec.map { ["aac", "ac3", "eac3", "alac", "mp3"].contains($0.lowercased()) } ?? true
+    }
+
+    static func canSwitchToMPV(permitted: Bool, usingMPV: Bool, switchedBefore: Bool, hasVideo: Bool,
+                               relayHadIssue: Bool, localURLAvailable: Bool) -> Bool {
+        permitted && !usingMPV && !switchedBefore && hasVideo && !relayHadIssue && localURLAvailable
+    }
+}

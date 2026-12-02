@@ -179,7 +179,7 @@ private final class TransferDelegate: NSObject, URLSessionDataDelegate, @uncheck
 }
 
 actor ThumbnailPermits {
-    private var available = 4
+    private var available = 8
     private var waiters: [(UUID, CheckedContinuation<Void, any Error>)] = []
 
     func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {

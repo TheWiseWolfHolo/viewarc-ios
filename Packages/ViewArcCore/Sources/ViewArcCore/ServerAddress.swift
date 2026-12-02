@@ -5,11 +5,17 @@ public struct ServerAddress: Hashable, Sendable, Codable {
 
     public init(_ input: String) throws {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let raw = trimmed.contains("://") ? trimmed : "https://" + trimmed
+        let raw = trimmed.contains("://") ? trimmed : Self.suggestedScheme(for: trimmed) + "://" + trimmed
         guard !trimmed.isEmpty, raw.utf8.count <= 2_048,
               !raw.unicodeScalars.contains(where: CharacterSet.whitespacesAndNewlines.contains),
-              var components = URLComponents(string: raw),
-              let scheme = components.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              var components = URLComponents(string: raw) else { throw JellyfinError.invalidServerAddress }
+        let webSuffix = "/web/index.html"
+        if components.percentEncodedPath.lowercased().hasSuffix(webSuffix) {
+            components.percentEncodedPath.removeLast(webSuffix.count)
+            components.query = nil
+            components.fragment = nil
+        }
+        guard let scheme = components.scheme?.lowercased(), ["https", "http"].contains(scheme),
               let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil,
@@ -25,6 +31,26 @@ public struct ServerAddress: Hashable, Sendable, Codable {
         url = normalized
     }
 
+    public static func suggestedScheme(for address: String) -> String {
+        if let explicit = URLComponents(string: address)?.scheme?.lowercased(), address.contains("://") {
+            return explicit
+        }
+        guard let components = URLComponents(string: "https://" + address),
+              let hostname = components.host?.lowercased() else { return "https" }
+        if components.port == 8_096 || hostname == "localhost" || hostname.hasSuffix(".local") { return "http" }
+        let host = hostname.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let octets = host.split(separator: ".")
+        if octets.count == 4, let first = UInt8(octets[0]), let second = UInt8(octets[1]),
+           UInt8(octets[2]) != nil, UInt8(octets[3]) != nil,
+           first == 10 || first == 127 || (first == 172 && (16...31).contains(second))
+            || (first == 192 && second == 168) || (first == 169 && second == 254) {
+            return "http"
+        }
+        if host.contains(":"), host == "::1" || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            return "http"
+        }
+        return "https"
+    }
     public init(from decoder: any Decoder) throws {
         try self.init(decoder.singleValueContainer().decode(String.self))
     }

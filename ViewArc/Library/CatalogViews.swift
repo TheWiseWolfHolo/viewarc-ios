@@ -7,6 +7,8 @@ struct HomeView: View {
     let account: JellyfinAccount
     @State private var home: HomeContent
     @State private var loadingRevision: Int?
+    @State private var pendingServerChange: AccountProfile?
+    @State private var perLibrary: [String: [MediaItem]] = [:]
 
     init(model: AppModel, account: JellyfinAccount) {
         self.model = model
@@ -15,21 +17,33 @@ struct HomeView: View {
         _home = State(initialValue: HomeContent(
             libraries: Shelf(items: cache.shelf(.libraries, for: account.profile)?.value),
             resume: Shelf(items: cache.shelf(.resume, for: account.profile)?.value),
-            recent: Shelf(items: cache.shelf(.recent, for: account.profile)?.value)
+            recent: Shelf(items: cache.shelf(.recent, for: account.profile)?.value),
+            nextUp: Shelf(items: cache.shelf(.nextUp, for: account.profile)?.value),
+            favorites: Shelf(items: cache.shelf(.favorites, for: account.profile)?.value),
+            collections: Shelf(items: cache.shelf(.collections, for: account.profile)?.value)
         ))
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 30) {
-                Text(account.profile.serverName)
-                    .font(.system(.largeTitle, design: .serif, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, 20)
+                serverHeading
 
-                shelf("继续观看", content: home.resume, ratio: 16 / 9, showProgress: true)
+                shelf("继续观看", content: Shelf(items: home.resume.items?.filter {
+                    $0.isPlayable && !model.userData.value(.watched, item: $0, account: account)
+                }, issue: home.resume.issue), ratio: 16 / 9, showProgress: true)
                 shelf("媒体库", content: home.libraries, ratio: 1.55)
+                shelf("接下来观看", content: home.nextUp, ratio: 16 / 9)
                 shelf("最近添加", content: home.recent, ratio: 2 / 3)
+                ForEach(home.libraries.items ?? [], id: \.id) { library in
+                    if let entries = perLibrary[library.id], !entries.isEmpty {
+                        shelf("\(library.name) · 最近添加", content: Shelf(items: entries), ratio: 2 / 3, destination: library)
+                    }
+                }
+                shelf("我的收藏", content: Shelf(items: home.favorites.items?.filter {
+                    model.userData.value(.favorite, item: $0, account: account)
+                }, issue: home.favorites.issue), ratio: 2 / 3)
+                shelf("合集", content: home.collections, ratio: 2 / 3)
             }
             .padding(.vertical, 16)
             .frame(maxWidth: 1060, alignment: .leading)
@@ -42,16 +56,51 @@ struct HomeView: View {
         .background(ArcPalette.background)
         .task(id: model.libraryRevision) { await reload() }
         .refreshable { await reload(force: true) }
+        .confirmUnencryptedHTTP($pendingServerChange) { profile in
+            model.allowHTTP(to: profile.server)
+            model.select(profile)
+        }
+    }
+
+    private var serverHeading: some View {
+        HStack {
+            Menu {
+                ForEach(model.profiles, id: \.id) { profile in
+                    Button(profile.serverName) {
+                        if model.requiresHTTPConsent(for: profile.server) { pendingServerChange = profile }
+                        else { model.select(profile) }
+                    }
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Text(account.profile.serverName).font(.system(size: 28, weight: .bold)).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.caption.weight(.semibold))
+                }.frame(minHeight: 44).accessibilityLabel("切换服务器，当前 \(account.profile.serverName)")
+            }.buttonStyle(.plain)
+            Spacer()
+            Button { model.requestedTab = "settings" } label: {
+                Image(systemName: "person.crop.circle.fill").font(.system(size: 29))
+                    .frame(width: 44, height: 44).accessibilityLabel("账号设置")
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20).foregroundStyle(ArcTheme.textPrimary)
     }
 
     @ViewBuilder
-    private func shelf(_ title: String, content: Shelf, ratio: CGFloat, showProgress: Bool = false) -> some View {
+    private func shelf(_ title: String, content: Shelf, ratio: CGFloat, showProgress: Bool = false,
+                       destination: MediaItem? = nil) -> some View {
         if content.items?.isEmpty == true, content.issue == nil, title != "媒体库" {
             EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 13) {
-                Text(title).font(.title3.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader).padding(.horizontal, 20)
+                HStack {
+                    ArcSectionHeader(title: title)
+                    if let destination {
+                        NavigationLink(value: destination) {
+                            Image(systemName: "chevron.right").frame(width: 44, height: 44).accessibilityLabel("查看全部")
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal, 20)
                 if let entries = content.items {
                     if entries.isEmpty {
                         if title == "媒体库" {
@@ -97,8 +146,31 @@ struct HomeView: View {
         async let recent = fetch(.recent, previous: home.recent, force: force, revision: revision) {
             try await model.client.recent(for: account)
         }
-        let fresh = await HomeContent(libraries: libraries, resume: resume, recent: recent)
-        if !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) { home = fresh }
+        async let nextUp = fetch(.nextUp, previous: home.nextUp, force: force, revision: revision) {
+            try await model.client.nextUp(for: account, limit: 16)
+        }
+        async let favorites = fetch(.favorites, previous: home.favorites, force: force, revision: revision) {
+            try await model.client.favorites(for: account, limit: 16)
+        }
+        async let collections = fetch(.collections, previous: home.collections, force: force, revision: revision) {
+            var filter = MediaFilter()
+            filter.includeItemTypes = ["BoxSet"]
+            filter.recursive = true
+            return try await model.client.items(for: account, filter: filter, offset: 0, limit: 16).items
+        }
+        let fresh = await HomeContent(libraries: libraries, resume: resume, recent: recent, nextUp: nextUp,
+                                      favorites: favorites, collections: collections)
+        guard !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) else { return }
+        home = fresh
+        for library in (fresh.libraries.items ?? []).prefix(6) {
+            if !force, perLibrary[library.id] != nil { continue }
+            do {
+                let entries = try await model.client.recent(for: account, parentID: library.id, limit: 12)
+                guard !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) else { return }
+                perLibrary[library.id] = entries
+            } catch is CancellationError { return }
+            catch { model.handle(error, account: account) }
+        }
     }
 
     private func fetch(_ shelf: CatalogSnapshotCache.Shelf, previous: Shelf, force: Bool, revision: Int,
@@ -127,6 +199,9 @@ struct HomeView: View {
         var libraries: Shelf
         var resume: Shelf
         var recent: Shelf
+        var nextUp: Shelf
+        var favorites: Shelf
+        var collections: Shelf
     }
 }
 
@@ -136,106 +211,72 @@ struct LibrariesView: View {
     let account: JellyfinAccount
     @State private var libraries: [MediaItem]?
     @State private var issue: String?
-    @State private var loading = false
-    @State private var selection: LibraryRoot?
-    @State private var detailPath: [MediaItem] = []
-    @State private var compactColumn: NavigationSplitViewColumn = .sidebar
-
-    private enum LibraryRoot: Hashable { case library(String), search }
-
-    init(model: AppModel, account: JellyfinAccount) {
-        self.model = model
-        self.account = account
-        _libraries = State(initialValue: model.catalogCache.shelf(.libraries, for: account.profile)?.value)
-    }
 
     var body: some View {
-        NavigationSplitView(preferredCompactColumn: $compactColumn) {
-            sidebar
-                .navigationTitle("媒体库")
-                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 360)
-        } detail: {
-            NavigationStack(path: $detailPath) {
-                selectedDirectory
-                    .id(selection)
-                    .navigationDestination(for: MediaItem.self) { item in
-                        CatalogDestination(model: model, account: account, item: item)
-                    }
-            }
-        }
-        .onChange(of: selection) { _, _ in detailPath.removeAll() }
-        .task { await load() }
-    }
-
-    @ViewBuilder private var sidebar: some View {
         Group {
             if let libraries {
-                List(selection: $selection) {
-                    Section {
-                        ForEach(libraries, id: \.id) { item in
-                            NavigationLink(value: LibraryRoot.library(item.id)) {
-                                Label(item.name, systemImage: "rectangle.stack")
+                if libraries.isEmpty {
+                    ContentUnavailableView("没有媒体库", systemImage: "rectangle.stack")
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 164), spacing: 12)], spacing: 12) {
+                            ForEach(libraries, id: \.id) { library in
+                                NavigationLink(value: library) {
+                                    Label(library.name, systemImage: library.collectionSymbol)
+                                        .font(.headline).foregroundStyle(ArcTheme.textPrimary)
+                                        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+                                        .padding(.horizontal, 14)
+                                        .background(ArcTheme.surfaceCard, in: .rect(cornerRadius: 14))
+                                        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(ArcTheme.strokeHairline) }
+                                }.buttonStyle(.plain)
                             }
-                        }
-                        NavigationLink(value: LibraryRoot.search) {
-                            Label("搜索所有媒体", systemImage: "magnifyingglass")
-                        }
-                    }
-                    if libraries.isEmpty {
-                        Text("此账号暂无可访问的媒体库").foregroundStyle(.secondary)
-                    }
-                    if let issue {
-                        Section {
-                            Button("重试") { Task { await load(force: true) } }
-                        } footer: { Text(issue) }
-                    }
-                }.listStyle(.sidebar).refreshable { await load(force: true) }
+                        }.padding(16)
+                        if let issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
+                    }.refreshable { await load(force: true) }
+                }
             } else if let issue {
                 LoadProblem(message: issue) { Task { await load(force: true) } }
             } else {
                 ProgressView("正在载入媒体库")
             }
         }
-    }
-
-    @ViewBuilder private var selectedDirectory: some View {
-        switch selection {
-        case .library(let id):
-            if let folder = libraries?.first(where: { $0.id == id }) {
-                DirectoryView(model: model, account: account, folder: folder)
-            } else {
-                ContentUnavailableView("媒体库已不可用", systemImage: "folder")
-            }
-        case .search:
-            DirectoryView(model: model, account: account, folder: nil)
-        case nil:
-            ContentUnavailableView("选择媒体库", systemImage: "rectangle.stack")
-        }
+        .background(ArcPalette.background)
+        .navigationTitle("媒体库")
+        .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
+        .task(id: model.libraryRevision) { await load() }
     }
 
     private func load(force: Bool = false) async {
-        guard !loading, model.isCurrent(account), !Task.isCancelled else { return }
         if let cached = model.catalogCache.shelf(.libraries, for: account.profile) {
             libraries = cached.value
-            if cached.isFresh, !force {
-                issue = nil
-                return
-            }
+            if cached.isFresh, !force { return }
         }
-        loading = true
-        defer { loading = false }
         issue = nil
         do {
             let entries = try await model.client.libraries(for: account)
-            try Task.checkCancellation()
-            guard model.isCurrent(account) else { return }
+            guard !Task.isCancelled, model.isCurrent(account) else { return }
             libraries = entries
             model.catalogCache.storeShelf(entries, .libraries, for: account.profile)
-        } catch where !Task.isCancelled {
-            guard model.isCurrent(account) else { return }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, model.isCurrent(account) else { return }
             model.handle(error, account: account)
             issue = arcMessage(error)
-        } catch {}
+        }
+    }
+}
+
+extension MediaItem {
+    var collectionSymbol: String {
+        switch collectionType?.lowercased() {
+        case "movies": "film"
+        case "tvshows": "tv"
+        case "music": "music.note"
+        case "photos": "photo.on.rectangle"
+        case "boxsets": "square.stack"
+        default: "rectangle.stack"
+        }
     }
 }
 
@@ -245,7 +286,11 @@ struct CatalogDestination: View {
     let item: MediaItem
     @ViewBuilder
     var body: some View {
-        if item.isFolder {
+        if item.kind == "Series" {
+            SeriesDetailView(model: model, account: account, item: item)
+        } else if item.kind == "Person" {
+            PersonDetailView(model: model, account: account, personID: item.id, name: item.name, initial: item)
+        } else if item.isFolder || ["Genre", "Studio"].contains(item.kind) {
             DirectoryView(model: model, account: account, folder: item)
         } else {
             MediaDetailsView(model: model, account: account, initial: item)
@@ -261,17 +306,54 @@ struct MediaCard: View {
     var showProgress = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            MediaArtwork(model: model, account: account, item: item, ratio: ratio)
-                .overlay(alignment: .bottom) {
-                    if showProgress, let position = item.positionTicks, let total = item.runtimeTicks, total > 0 {
-                        ProgressView(value: min(1, max(0, Double(position) / Double(total))))
-                            .padding(.horizontal, 10).padding(.bottom, 6)
-                            .accessibilityLabel("观看进度")
-                    }
+        Group {
+            if showProgress, let position = item.positionTicks, let total = item.runtimeTicks, total > 0 {
+                let watched = min(total, max(0, position))
+                ArcContinueCard(title: item.name, remaining: "剩余 \((total - watched) / 600_000_000) 分钟",
+                                progress: Double(watched) / Double(total)) {
+                    MediaArtwork(model: model, account: account, item: item, ratio: ratio, preferred: [.thumb, .backdrop, .primary])
                 }
-            Text(item.name).font(.subheadline.weight(.medium)).lineLimit(2)
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ArcPosterCard(title: item.name) {
+                    MediaArtwork(model: model, account: account, item: item, ratio: ratio,
+                                 preferred: ratio > 1 ? [.thumb, .backdrop, .primary] : [.primary])
+                        .overlay(alignment: .topTrailing) {
+                            if model.userData.value(.watched, item: item, account: account) {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(ArcTheme.watched)
+                                    .padding(6).accessibilityLabel("已观看")
+                            }
+                        }
+                }
+            }
+        }
+        .contextMenu { CatalogItemActions(model: model, account: account, item: item) }
+    }
+}
+
+struct CatalogItemActions: View {
+    let model: AppModel
+    let account: JellyfinAccount
+    let item: MediaItem
+
+    var body: some View {
+        let favorited = model.userData.value(.favorite, item: item, account: account)
+        Button(favorited ? "取消收藏" : "收藏", systemImage: favorited ? "heart.slash" : "heart") {
+            mutate(.favorite, to: !favorited)
+        }
+        if item.isPlayable {
+            let watched = model.userData.value(.watched, item: item, account: account)
+            Button(watched ? "标记未观看" : "标记已观看", systemImage: watched ? "circle" : "checkmark.circle") {
+                mutate(.watched, to: !watched)
+            }
+        }
+    }
+
+    private func mutate(_ field: UserDataStore.Field, to value: Bool) {
+        Task {
+            do { try await model.updateUserData(field, value: value, item: item, account: account) }
+            catch is CancellationError { return }
+            catch { model.accountIssue = arcMessage(error) }
+        }
     }
 }
 

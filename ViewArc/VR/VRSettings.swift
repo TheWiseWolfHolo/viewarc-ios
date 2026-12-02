@@ -1,24 +1,46 @@
 import CryptoKit
 import Foundation
+import ViewArcVRCore
 import simd
 
-enum VRProjection: String, CaseIterable, Codable, Identifiable, Sendable {
-    case flat, vr180, vr360
+typealias VRProjection = ViewArcVRCore.VRProjection
+typealias VRStereoLayout = ViewArcVRCore.VRStereoLayout
+typealias StereoPacking = ViewArcVRCore.StereoPacking
 
-    var id: Self { self }
+extension VRProjection {
     var title: String {
         switch self {
         case .flat: "普通视频"
         case .vr180: "VR180"
         case .vr360: "360° 全景"
+        case .curvedCinema: "曲面影院"
+        case .fisheye180: "鱼眼 180°"
+        case .fisheye190: "鱼眼 190°"
+        case .fisheye200: "鱼眼 200°"
+        case .fisheye220: "鱼眼 220°"
+        case .cubemap3x2: "立方体 3×2"
+        case .eac360: "等角立方体"
+        }
+    }
+
+    var shaderValue: UInt32 {
+        switch self {
+        case .flat: 0
+        case .vr180: 1
+        case .vr360: 2
+        case .curvedCinema: 3
+        case .fisheye180: 4
+        case .fisheye190: 5
+        case .fisheye200: 6
+        case .fisheye220: 7
+        case .cubemap3x2: 8
+        case .eac360: 9
         }
     }
 }
 
-enum VRStereoLayout: String, CaseIterable, Codable, Identifiable, Sendable {
-    case mono, sideBySide, topBottom
-
-    var id: Self { self }
+extension VRStereoLayout {
+    var shaderValue: UInt32 { self == .mono ? 0 : self == .sideBySide ? 1 : 2 }
     var title: String {
         switch self {
         case .mono: "单目"
@@ -33,17 +55,47 @@ enum VREye: String, CaseIterable, Codable, Identifiable, Sendable {
 
     var id: Self { self }
     var title: String { self == .left ? "左眼" : "右眼" }
+    var shaderValue: UInt32 { self == .left ? 0 : 1 }
 }
 
-enum StereoPacking: String, CaseIterable, Codable, Identifiable, Sendable {
-    case automatic, full, half
-
-    var id: Self { self }
+extension StereoPacking {
+    var shaderValue: UInt32 { self == .automatic ? 0 : self == .full ? 1 : 2 }
     var title: String {
         switch self {
         case .automatic: "自动"
         case .full: "Full"
         case .half: "Half"
+        }
+    }
+}
+
+enum VRDisplayMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case handheld, headset
+    var id: Self { self }
+    var title: String { self == .handheld ? "手持" : "双目分屏" }
+}
+
+enum VRFlatFill: String, CaseIterable, Codable, Identifiable, Sendable {
+    case fit, fill, stretch, ratio16x9, ratio4x3, cinemaScope
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .fit: "适合画面"
+        case .fill: "填满画面"
+        case .stretch: "拉伸"
+        case .ratio16x9: "16:9"
+        case .ratio4x3: "4:3"
+        case .cinemaScope: "2.35:1"
+        }
+    }
+    var shaderValue: UInt32 {
+        switch self {
+        case .fit: 0
+        case .fill: 1
+        case .stretch: 2
+        case .ratio16x9: 3
+        case .ratio4x3: 4
+        case .cinemaScope: 5
         }
     }
 }
@@ -58,13 +110,91 @@ struct VRSettings: Codable, Hashable, Sendable {
     var packing: StereoPacking = .automatic
     var yaw: Double = 0
     var pitch: Double = 0
+    var display: VRDisplayMode = .handheld
+    var eyeSwap = false
+    var horizontalFlip = false
+    var verticalFlip = false
+    var flatFill: VRFlatFill = .fit
+    var horizonLock = true
+    var tiltOffset: Double = 0
+    var ipdShift: Double = 0
+    var distortionK1: Double = 0.22
+    var distortionK2: Double = 0.24
 
-    var usesMetal: Bool { projection != .flat || stereo != .mono }
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case projection, stereo, eye, motionEnabled, fieldOfView, sensitivity, packing, yaw, pitch
+        case display, eyeSwap, horizontalFlip, verticalFlip, flatFill, horizonLock, tiltOffset, ipdShift, distortionK1, distortionK2
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        projection = try fields.decodeIfPresent(VRProjection.self, forKey: .projection) ?? projection
+        stereo = try fields.decodeIfPresent(VRStereoLayout.self, forKey: .stereo) ?? stereo
+        eye = try fields.decodeIfPresent(VREye.self, forKey: .eye) ?? eye
+        motionEnabled = try fields.decodeIfPresent(Bool.self, forKey: .motionEnabled) ?? motionEnabled
+        fieldOfView = try fields.decodeIfPresent(Double.self, forKey: .fieldOfView) ?? fieldOfView
+        sensitivity = try fields.decodeIfPresent(Double.self, forKey: .sensitivity) ?? sensitivity
+        packing = try fields.decodeIfPresent(StereoPacking.self, forKey: .packing) ?? packing
+        yaw = try fields.decodeIfPresent(Double.self, forKey: .yaw) ?? yaw
+        pitch = try fields.decodeIfPresent(Double.self, forKey: .pitch) ?? pitch
+        display = try fields.decodeIfPresent(VRDisplayMode.self, forKey: .display) ?? display
+        eyeSwap = try fields.decodeIfPresent(Bool.self, forKey: .eyeSwap) ?? eyeSwap
+        horizontalFlip = try fields.decodeIfPresent(Bool.self, forKey: .horizontalFlip) ?? horizontalFlip
+        verticalFlip = try fields.decodeIfPresent(Bool.self, forKey: .verticalFlip) ?? verticalFlip
+        flatFill = try fields.decodeIfPresent(VRFlatFill.self, forKey: .flatFill) ?? flatFill
+        horizonLock = try fields.decodeIfPresent(Bool.self, forKey: .horizonLock) ?? horizonLock
+        tiltOffset = try fields.decodeIfPresent(Double.self, forKey: .tiltOffset) ?? tiltOffset
+        ipdShift = try fields.decodeIfPresent(Double.self, forKey: .ipdShift) ?? ipdShift
+        distortionK1 = try fields.decodeIfPresent(Double.self, forKey: .distortionK1) ?? distortionK1
+        distortionK2 = try fields.decodeIfPresent(Double.self, forKey: .distortionK2) ?? distortionK2
+    }
+
+    var usesMetal: Bool {
+        projection != .flat || stereo != .mono || display == .headset || horizontalFlip || verticalFlip || flatFill != .fit
+    }
+    var effectiveEye: VREye { eyeSwap ? (eye == .left ? .right : .left) : eye }
+    var renderFlags: UInt32 {
+        (display == .headset ? 1 : 0) | (eyeSwap ? 2 : 0) | (horizontalFlip ? 4 : 0) | (verticalFlip ? 8 : 0)
+    }
+    var constrainedTiltOffset: Double { tiltOffset.isFinite ? min(max(tiltOffset, -45), 45) : 0 }
+    var constrainedIPDShift: Double { ipdShift.isFinite ? min(max(ipdShift, -0.2), 0.2) : 0 }
+    var constrainedDistortionK1: Double { distortionK1.isFinite ? min(max(distortionK1, 0), 1) : 0.22 }
+    var constrainedDistortionK2: Double { distortionK2.isFinite ? min(max(distortionK2, 0), 1) : 0.24 }
+
+    var gpuOptions: [String] {
+        ["viewarc_projection=\(projection.shaderValue)", "viewarc_stereo=\(stereo.shaderValue)",
+         "viewarc_packing=\(packing.shaderValue)", "viewarc_eye=\(eye.shaderValue)",
+         "viewarc_display=\(display == .headset ? 1 : 0)", "viewarc_eye_swap=\(eyeSwap ? 1 : 0)",
+         "viewarc_flip_x=\(horizontalFlip ? 1 : 0)", "viewarc_flip_y=\(verticalFlip ? 1 : 0)",
+         "viewarc_flat_fill=\(flatFill.shaderValue)", "viewarc_ipd=\(constrainedIPDShift)",
+         "viewarc_k1=\(constrainedDistortionK1)", "viewarc_k2=\(constrainedDistortionK2)"]
+    }
 
     var constrainedFieldOfView: Double { fieldOfView.isFinite ? min(max(fieldOfView, 35), 115) : 80 }
     var constrainedSensitivity: Double { sensitivity.isFinite ? min(max(sensitivity, 0.25), 3) : 1 }
     var constrainedPitch: Double { pitch.isFinite ? min(max(pitch, -.pi / 2), .pi / 2) : 0 }
     var constrainedYaw: Double { yaw.isFinite ? yaw.remainder(dividingBy: 2 * .pi) : 0 }
+
+    mutating func pan(horizontal: Double, vertical: Double, viewportHeight: Double, viewportAspect: Double) {
+        guard viewportHeight > 0, horizontal.isFinite, vertical.isFinite else { return }
+        let anglePerPoint = constrainedFieldOfView * .pi / 180 / viewportHeight * constrainedSensitivity
+        let requestedYaw = constrainedYaw - horizontal * anglePerPoint
+        if projection == .vr180 {
+            let nativeAspect = display == .headset ? viewportAspect * 0.5 : viewportAspect
+            let edge = ProjectionMath.yawLimit(verticalFOV: constrainedFieldOfView, viewportAspect: nativeAspect)
+            yaw = min(max(requestedYaw, -edge), edge)
+        } else {
+            yaw = requestedYaw.remainder(dividingBy: 2 * .pi)
+        }
+        pitch = min(max(constrainedPitch + vertical * anglePerPoint, -85 * .pi / 180), 85 * .pi / 180)
+    }
+
+    func suggestsPanorama(width: Int?, height: Int?) -> Bool {
+        guard projection == .flat, stereo == .mono, let width, let height, width >= 4096, height > 0 else { return false }
+        return abs(Double(width) / Double(height) - 2) <= 0.04
+    }
 
     func flatAspect(for packedAspect: Float) -> Float {
         switch stereo {
@@ -82,222 +212,25 @@ extension VRSettings {
     }
 
     static func inferred(name: String, sourceName: String? = nil, width: Int? = nil, height: Int? = nil,
-                         video3DFormat: String? = nil, tags: [String] = []) -> Self {
+                         video3DFormat: String? = nil, tags: [String] = [], sourcePath: String? = nil,
+                         contextNames: [String] = []) -> Self {
         detected(name: name, sourceName: sourceName, width: width, height: height,
-                 video3DFormat: video3DFormat, tags: tags).settings
+                 video3DFormat: video3DFormat, tags: tags, sourcePath: sourcePath, contextNames: contextNames).settings
     }
 
     static func detected(name: String, sourceName: String? = nil, width: Int? = nil, height: Int? = nil,
-                         video3DFormat: String? = nil, tags: [String] = []) -> Detection {
-        let names = VRNameHints(names: [name, sourceName].compactMap { $0 })
-        let labels = VRNameHints(names: tags)
-        let taggedAngles = labels.explicitAngles
-        guard taggedAngles.contains(.vr180) || (!names.unsupportedProjection && !labels.unsupportedProjection) else {
-            return Detection(settings: Self(), unsupportedProjection: true)
-        }
-        let aspect: Double? = if let width, let height, width > 0, height > 0 {
-            Double(width) / Double(height)
-        } else { nil }
-        let angles = taggedAngles.contains(.vr180) ? [.vr180] : (taggedAngles.isEmpty ? names.explicitAngles : taggedAngles)
-        let equirectangular = labels.equirectangular || names.equirectangular
-        let layoutConflict = labels.conflictingLayouts || names.conflictingLayouts
-        let spherical: [VRProjection] = if !angles.isEmpty { angles }
-            else if equirectangular { [.vr180, .vr360] }
-            else { [] }
-        let jellyfinStereo = StereoHint.jellyfin(video3DFormat)
-        var stereo = jellyfinStereo ?? labels.explicitStereo ?? names.explicitStereo
-        let hints = labels.hasWeakStereoEvidence ? labels : names
-        if stereo == nil, !layoutConflict, let aspect, !spherical.isEmpty {
-            let layoutCandidates = hints.weakStereoLayouts
-            let matching = layoutCandidates.filter { layout in
-                spherical.contains { projection in
-                    if hints.hasDirectionalAlias {
-                        return StereoPacking.packedAspects(projection: projection, layout: layout, packing: .automatic)
-                            .contains { StereoPacking.matches(aspect, $0) }
-                    }
-                    return StereoPacking.matches(aspect, StereoPacking.fullAspect(for: projection, layout: layout))
-                }
-            }
-            if matching.count == 1 {
-                stereo = StereoHint(layout: matching[0], packing: hints.hasDirectionalAlias ? .automatic : .full)
-            }
-        }
+                         video3DFormat: String? = nil, tags: [String] = [], sourcePath: String? = nil,
+                         contextNames: [String] = []) -> Detection {
+        let detected = VRFormatDetection.detected(name: name, sourceName: sourceName, width: width, height: height,
+                                                  video3DFormat: video3DFormat, tags: tags, sourcePath: sourcePath,
+                                                  contextNames: contextNames)
         var settings = Self()
-        settings.stereo = stereo?.layout ?? .mono
-        settings.packing = stereo?.packing ?? .automatic
-        if angles.count == 1 {
-            settings.projection = angles[0]
-        } else if angles.isEmpty, labels.hasPanoramaHint || names.hasPanoramaHint,
-                  let jellyfinStereo, let aspect, let projection = jellyfinStereo.fullPanoramaProjection(for: aspect) {
-            settings.projection = projection
-        } else if angles.isEmpty, equirectangular, let aspect,
-                  !layoutConflict || stereo != nil,
-                  !hints.hasWeakStereoEvidence || stereo != nil {
-            let candidates = spherical.filter { projection in
-                StereoPacking.packedAspects(projection: projection, layout: settings.stereo, packing: settings.packing)
-                    .contains { StereoPacking.matches(aspect, $0) }
-            }
-            if candidates.count == 1 { settings.projection = candidates[0] }
-        }
-        if settings.projection != .flat, settings.stereo != .mono, settings.packing == .automatic, let aspect {
-            let full = StereoPacking.fullAspect(for: settings.projection, layout: settings.stereo)
-            let half = StereoPacking.monoAspect(for: settings.projection)
-            if StereoPacking.matches(aspect, full) { settings.packing = .full }
-            if StereoPacking.matches(aspect, half) { settings.packing = .half }
-        }
-        return Detection(settings: settings, unsupportedProjection: false)
+        settings.projection = detected.projection
+        settings.stereo = detected.stereo
+        settings.packing = detected.packing
+        settings.eyeSwap = detected.eyeSwap
+        return Detection(settings: settings, unsupportedProjection: detected.unsupportedProjection)
     }
-}
-
-private struct StereoHint {
-    let layout: VRStereoLayout
-    let packing: StereoPacking
-
-    func fullPanoramaProjection(for aspect: Double) -> VRProjection? {
-        guard packing == .full, layout != .mono else { return nil }
-        let projection: VRProjection = layout == .sideBySide ? .vr180 : .vr360
-        return StereoPacking.matches(aspect, StereoPacking.fullAspect(for: projection, layout: layout)) ? projection : nil
-    }
-
-    static func jellyfin(_ value: String?) -> Self? {
-        let key = value?.lowercased().filter { $0.isLetter || $0.isNumber }
-        switch key {
-        case "fullsidebyside": return Self(layout: .sideBySide, packing: .full)
-        case "halfsidebyside": return Self(layout: .sideBySide, packing: .half)
-        case "fulltopandbottom": return Self(layout: .topBottom, packing: .full)
-        case "halftopandbottom": return Self(layout: .topBottom, packing: .half)
-        default: return nil
-        }
-    }
-}
-
-private struct VRNameHints {
-    private static let equirect = ["equirect", "equirectangular", "equirecticular", "equi"]
-    private static let panorama = ["vr", "pano", "panorama", "spherical"] + equirect
-    private static let angles = ["180", "360"]
-    private static let side = ["sbs", "sidebyside"]
-    private static let vertical = ["tb", "tab", "ou", "topbottom", "topandbottom", "overunder", "overandunder"]
-    private static let shortHalf: Set<String> = ["hsbs", "htb", "htab", "hou"]
-    private static let shortFull: Set<String> = ["fsbs", "ftb", "ftab", "fou"]
-    private static let unsupported = ["fisheye", "dualfisheye", "cubemap", "eac", "equiangularcubemap"]
-    private let terms: Set<String>
-    private let hasChinesePanorama: Bool
-
-    init(names: [String]) {
-        let hints = names.map { String($0.prefix(600)).lowercased() }
-        hasChinesePanorama = hints.contains { $0.contains("全景") }
-        var terms = Set<String>()
-        for hint in hints {
-            for angle in Self.angles where hint.range(of: #"(?<![a-z0-9])"# + angle + #"\s*°(?![cf]\b)"#,
-                                                      options: .regularExpression) != nil {
-                terms.insert(angle + "deg")
-            }
-            var words = hint.split { $0.asciiValue == nil || (!$0.isLetter && !$0.isNumber) }.map(String.init)
-            let units: Set<String> = ["p", "fps", "hz"]
-            for index in words.indices where Self.angles.contains(words[index]) {
-                let precedingIsUnit = index > 0 && units.contains(words[index - 1])
-                let followingIsUnit = index + 1 < words.count && units.contains(words[index + 1])
-                if precedingIsUnit || followingIsUnit { words[index] += "rate" }
-            }
-            for start in words.indices {
-                for end in (start + 1)...min(start + 4, words.count) {
-                    terms.insert(words[start..<end].joined())
-                }
-            }
-        }
-        let stereoMarkers = Set(Self.side + Self.vertical + ["mono", "stereo", "3d", "3dh", "3dv"])
-            .union(Self.shortHalf).union(Self.shortFull)
-            .union((Self.side + Self.vertical).flatMap { ["half" + $0, "full" + $0] })
-        let suffixes = stereoMarkers.union(Self.unsupported)
-        for angle in Self.angles {
-            for marker in Self.panorama.flatMap({ [$0 + angle, angle + $0] }) {
-                for suffix in suffixes where terms.contains(marker + suffix) || terms.contains(suffix + marker) {
-                    terms.formUnion([marker, suffix])
-                }
-            }
-        }
-        if hints.contains(where: { $0.contains("鱼眼") || $0.contains("魚眼") || $0.contains("立方体贴图") }) {
-            terms.insert("fisheye")
-        }
-        self.terms = terms
-    }
-
-    var unsupportedProjection: Bool {
-        !terms.isDisjoint(with: Self.unsupported) ||
-            terms.contains { $0.contains("fisheye") || $0.contains("cubemap") }
-    }
-
-    var equirectangular: Bool { !terms.isDisjoint(with: Self.equirect) }
-
-    var hasPanoramaHint: Bool { hasChinesePanorama || !terms.isDisjoint(with: Self.panorama) }
-
-    var explicitAngles: [VRProjection] {
-        Self.angles.compactMap { angle in
-            let marked = Self.panorama.contains { terms.contains($0 + angle) || terms.contains(angle + $0) }
-            let separate = terms.contains(angle) && hasPanoramaHint
-            let degrees = ["deg", "degree", "degrees"].contains { terms.contains(angle + $0) }
-            guard marked || separate || degrees else { return nil }
-            return angle == "180" ? .vr180 : .vr360
-        }
-    }
-
-    var conflictingLayouts: Bool { hasSideBySide && hasTopBottom }
-
-    var explicitStereo: StereoHint? {
-        guard !conflictingLayouts else { return nil }
-        let layout: VRStereoLayout = hasSideBySide ? .sideBySide : (hasTopBottom ? .topBottom : .mono)
-        guard layout != .mono else { return nil }
-        let markers = layout == .sideBySide ? Self.side : Self.vertical
-        let half = matchesPacking("half", markers) || !terms.isDisjoint(with: Self.shortHalf)
-        let full = matchesPacking("full", markers) || !terms.isDisjoint(with: Self.shortFull)
-        return StereoHint(layout: layout, packing: half == full ? .automatic : (half ? .half : .full))
-    }
-
-    var hasDirectionalAlias: Bool { terms.contains("3dh") || terms.contains("3dv") }
-    var hasWeakStereoEvidence: Bool { hasDirectionalAlias || !terms.isDisjoint(with: ["stereo", "3d"]) }
-
-    var weakStereoLayouts: [VRStereoLayout] {
-        if hasDirectionalAlias {
-            if terms.contains("3dh") == terms.contains("3dv") { return [] }
-            return [terms.contains("3dh") ? .sideBySide : .topBottom]
-        }
-        return hasWeakStereoEvidence ? [.sideBySide, .topBottom] : []
-    }
-
-    private var hasSideBySide: Bool {
-        !terms.isDisjoint(with: Self.side + ["hsbs", "fsbs"]) ||
-            matchesPacking("half", Self.side) || matchesPacking("full", Self.side)
-    }
-
-    private var hasTopBottom: Bool {
-        !terms.isDisjoint(with: Self.vertical + ["htb", "ftb", "htab", "ftab", "hou", "fou"]) ||
-            matchesPacking("half", Self.vertical) || matchesPacking("full", Self.vertical)
-    }
-
-    private func matchesPacking(_ packing: String, _ layouts: [String]) -> Bool {
-        layouts.contains { terms.contains(packing + $0) || terms.contains($0 + packing) }
-    }
-}
-
-private extension StereoPacking {
-    static func monoAspect(for projection: VRProjection) -> Double { projection == .vr180 ? 1 : 2 }
-
-    static func fullAspect(for projection: VRProjection, layout: VRStereoLayout) -> Double {
-        let mono = monoAspect(for: projection)
-        switch layout {
-        case .mono: return mono
-        case .sideBySide: return mono * 2
-        case .topBottom: return mono / 2
-        }
-    }
-
-    static func packedAspects(projection: VRProjection, layout: VRStereoLayout, packing: Self) -> [Double] {
-        if layout == .mono || packing == .half { return [monoAspect(for: projection)] }
-        let full = fullAspect(for: projection, layout: layout)
-        return packing == .full ? [full] : [full, monoAspect(for: projection)]
-    }
-
-    static func matches(_ observed: Double, _ expected: Double) -> Bool { abs(observed / expected - 1) <= 0.08 }
 }
 
 enum VRPreferences {
@@ -308,12 +241,103 @@ enum VRPreferences {
 
     static func load(for mediaKey: String) -> VRSettings? {
         guard let data = UserDefaults.standard.data(forKey: storageKey(for: mediaKey)) else { return nil }
-        return try? JSONDecoder().decode(VRSettings.self, from: data)
+        let decoder = JSONDecoder()
+        let local = (try? decoder.decode(PerMediaVROverride.self, from: data))
+            ?? (try? decoder.decode(VRSettings.self, from: data)).map(PerMediaVROverride.init)
+        return local?.applying(to: GlobalVRPreferences.load().applying(to: VRSettings()))
     }
 
     static func save(_ settings: VRSettings, for mediaKey: String) {
-        guard let data = try? JSONEncoder().encode(settings) else { return }
+        guard let data = try? JSONEncoder().encode(PerMediaVROverride(settings)) else { return }
         UserDefaults.standard.set(data, forKey: storageKey(for: mediaKey))
+    }
+}
+
+struct GlobalVRPreferences: Codable, Hashable, Sendable {
+    var motionEnabled = false
+    var horizonLock = true
+    var fieldOfView: Double = 80
+    var sensitivity: Double = 1
+    var eye: VREye = .left
+    var tiltOffset: Double = 0
+    var display: VRDisplayMode = .handheld
+    var ipdShift: Double = 0
+    var distortionK1: Double = 0.22
+    var distortionK2: Double = 0.24
+    var libraryProjection: [String: VRProjection] = [:]
+
+    private static let key = "vr.global.v1"
+
+    static func load() -> Self {
+        guard let data = UserDefaults.standard.data(forKey: key), let value = try? JSONDecoder().decode(Self.self, from: data) else {
+            return Self()
+        }
+        return value
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
+    }
+
+    func applying(to source: VRSettings, libraryKey: String? = nil) -> VRSettings {
+        var settings = source
+        if source.projection == .flat, let libraryKey, let projection = libraryProjection[libraryKey] {
+            settings.projection = projection
+        }
+        settings.motionEnabled = motionEnabled
+        settings.horizonLock = horizonLock
+        settings.fieldOfView = fieldOfView
+        settings.sensitivity = sensitivity
+        settings.eye = eye
+        settings.tiltOffset = tiltOffset
+        settings.display = display
+        settings.ipdShift = ipdShift
+        settings.distortionK1 = distortionK1
+        settings.distortionK2 = distortionK2
+        settings.yaw = 0
+        settings.pitch = 0
+        return settings
+    }
+}
+
+struct PerMediaVROverride: Codable, Hashable, Sendable {
+    let projection: VRProjection
+    let stereo: VRStereoLayout
+    let packing: StereoPacking
+    let eye: VREye?
+    let eyeSwap: Bool
+    let horizontalFlip: Bool
+    let verticalFlip: Bool
+    let tiltOffset: Double?
+    let flatFill: VRFlatFill
+
+    init(_ settings: VRSettings) {
+        let global = GlobalVRPreferences.load()
+        projection = settings.projection
+        stereo = settings.stereo
+        packing = settings.packing
+        eye = settings.eye == global.eye ? nil : settings.eye
+        eyeSwap = settings.eyeSwap
+        horizontalFlip = settings.horizontalFlip
+        verticalFlip = settings.verticalFlip
+        tiltOffset = settings.tiltOffset == global.tiltOffset ? nil : settings.tiltOffset
+        flatFill = settings.flatFill
+    }
+
+    func applying(to source: VRSettings) -> VRSettings {
+        var settings = source
+        settings.projection = projection
+        settings.stereo = stereo
+        settings.packing = packing
+        if let eye { settings.eye = eye }
+        settings.eyeSwap = eyeSwap
+        settings.horizontalFlip = horizontalFlip
+        settings.verticalFlip = verticalFlip
+        if let tiltOffset { settings.tiltOffset = tiltOffset }
+        settings.flatFill = flatFill
+        settings.yaw = 0
+        settings.pitch = 0
+        return settings
     }
 }
 
@@ -330,17 +354,23 @@ enum ProjectionMath {
                                         iz: relative.imag.z, r: relative.real))
     }
 
+    static func yawPitchRoll(_ rotation: simd_quatf) -> SIMD3<Float> {
+        let forward = rotation.act(SIMD3<Float>(0, 0, 1))
+        let yaw = abs(forward.x) + abs(forward.z) > 0.00001 ? atan2(forward.x, forward.z) : 0
+        let pitch = asin(min(max(forward.y, -1), 1))
+        let leveled = orientation(yaw: Double(yaw), pitch: Double(pitch))
+        let right = (leveled.inverse * rotation).act(SIMD3<Float>(1, 0, 0))
+        return SIMD3(yaw, pitch, atan2(right.y, right.x))
+    }
+
+    static func yawLimit(verticalFOV: Double, viewportAspect: Double) -> Double {
+        EquirectangularProjection.yawLimit(verticalFOV: verticalFOV, viewportAspect: viewportAspect)
+    }
+
     // This maps direction vectors in the same coordinate system as Panorama.metal.
     static func textureCoordinate(direction: SIMD3<Float>, projection: VRProjection) -> SIMD2<Float>? {
-        guard projection != .flat, simd_length_squared(direction) > 0 else { return nil }
-        let ray = simd_normalize(direction)
-        // Hemisphere membership uses the z sign: atan2 at exactly ±90° can round one ulp past π/2.
-        if projection == .vr180 && ray.z < 0 { return nil }
-        let longitude = atan2(ray.x, ray.z)
-        let span: Float = projection == .vr180 ? .pi : 2 * .pi
-        let longitudeUV = 0.5 + longitude / span
-        let u = projection == .vr360 ? longitudeUV - floor(longitudeUV) : longitudeUV
-        return SIMD2(u, 0.5 - asin(min(max(ray.y, -1), 1)) / .pi)
+        guard projection.isEquirectangular else { return nil }
+        return EquirectangularProjection.textureCoordinate(direction: direction, hemispherical: projection == .vr180)
     }
 
     static func eyeTransform(layout: VRStereoLayout, eye: VREye) -> (scale: SIMD2<Float>, offset: SIMD2<Float>) {

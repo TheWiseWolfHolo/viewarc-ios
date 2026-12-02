@@ -4,6 +4,12 @@ import XCTest
 @testable import ViewArc
 
 final class RelayTransferCancellationTests: XCTestCase {
+    func testRateLimitingNeverTriggersAResign() {
+        XCTAssertFalse(RelayTransfer.allowsResign(after: 429))
+        XCTAssertFalse(RelayTransfer.allowsResign(after: 416))
+        for status in [401, 403, 404, 410, 503] { XCTAssertTrue(RelayTransfer.allowsResign(after: status)) }
+    }
+
     func testClientEOFStopsSuspendedUpstreamAndLeavesOtherClientAlone() throws {
         let relay = try startRelay()
         defer { relay.close() }

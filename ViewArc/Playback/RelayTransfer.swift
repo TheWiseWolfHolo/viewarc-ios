@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import ViewArcPlaybackCore
 
 // Mutable state, Network callbacks, and the URLSession delegate share one serial queue.
 final class RelayTransfer: @unchecked Sendable {
@@ -9,6 +10,8 @@ final class RelayTransfer: @unchecked Sendable {
         case rejected
     }
 
+    static func allowsResign(after status: Int) -> Bool { [401, 403, 404, 410, 503].contains(status) }
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let upstream: RelayUpstream
@@ -16,6 +19,10 @@ final class RelayTransfer: @unchecked Sendable {
     private let resolvePath: (String) -> (url: URL, allowsExternalRedirect: Bool)?
     private let authorizeURL: (URL) -> URL?
     private let authorizeExternalURL: (URL, String?) -> ExternalMediaRedirect.Decision
+    private let cachedRedirect: () -> DelegatedRedirectCache.Entry?
+    private let storeRedirect: (URL, String) -> Void
+    private let invalidateRedirect: (URL) -> Void
+    private let canStartRequest: () -> Bool
     private let mapHLSURL: (URL) throws -> URL
     private let allowHLSVariant: (URL) -> Bool
     private let authorizationHeader: String
@@ -41,11 +48,17 @@ final class RelayTransfer: @unchecked Sendable {
     private var unexpectedContent = false
     private var allowsExternalRedirect = false
     private var delegatedMediaHost: String?
+    private var delegatedURL: URL?
     private var usesAnonymousSession: Bool { delegatedMediaHost != nil }
+    private var originURL: URL?
+    private var retryCount = 0
+    private var resume: ProgressiveMediaRange.Resume?
+    private var resumeEndpoint: URL?
     private var remainingProgressiveBytes: Int64?
     private var pendingAnonymousHeader: (status: Int, headers: [String: String])?
     private var anonymousPrefix = Data()
     private let playlistLimit = 8 * 1024 * 1024
+    private let pendingByteLimit = 48 * 1024 * 1024
 
     init(
         connection: NWConnection,
@@ -55,6 +68,10 @@ final class RelayTransfer: @unchecked Sendable {
         resolvePath: @escaping (String) -> (url: URL, allowsExternalRedirect: Bool)?,
         authorizeURL: @escaping (URL) -> URL?,
         authorizeExternalURL: @escaping (URL, String?) -> ExternalMediaRedirect.Decision,
+        cachedRedirect: @escaping () -> DelegatedRedirectCache.Entry? = { nil },
+        storeRedirect: @escaping (URL, String) -> Void = { _, _ in },
+        invalidateRedirect: @escaping (URL) -> Void = { _ in },
+        canStartRequest: @escaping () -> Bool = { true },
         mapHLSURL: @escaping (URL) throws -> URL,
         allowHLSVariant: @escaping (URL) -> Bool,
         authorizationHeader: String,
@@ -69,6 +86,10 @@ final class RelayTransfer: @unchecked Sendable {
         self.resolvePath = resolvePath
         self.authorizeURL = authorizeURL
         self.authorizeExternalURL = authorizeExternalURL
+        self.cachedRedirect = cachedRedirect
+        self.storeRedirect = storeRedirect
+        self.invalidateRedirect = invalidateRedirect
+        self.canStartRequest = canStartRequest
         self.mapHLSURL = mapHLSURL
         self.allowHLSVariant = allowHLSVariant
         self.authorizationHeader = authorizationHeader
@@ -151,6 +172,7 @@ final class RelayTransfer: @unchecked Sendable {
     }
 
     private func handleRequest(_ raw: String) {
+        guard canStartRequest() else { cancel(); return }
         var lines = raw.components(separatedBy: "\r\n")
         let first = lines.removeFirst().split(separator: " ")
         guard first.count == 3, first[2] == "HTTP/1.1" || first[2] == "HTTP/1.0" else { rejectLocal(400); return }
@@ -188,10 +210,25 @@ final class RelayTransfer: @unchecked Sendable {
         method = requestMethod
         stage = .init(resourceURL: remote)
         allowsExternalRedirect = target.allowsExternalRedirect && stage == .source
+        originURL = remote
         didStartRequest = true
         onMilestone(.requested)
-        task = upstream.start(makeRequest(remote), for: self)
+        if allowsExternalRedirect, let entry = cachedRedirect(),
+           case let .allowed(url, host) = authorizeExternalURL(entry.url, entry.host) {
+            delegatedMediaHost = host
+            delegatedURL = url
+            onMilestone(.cachedRedirect)
+            task = upstream.start(makeAnonymousRequest(url), for: self, anonymous: true)
+        } else {
+            task = upstream.start(makeRequest(remote), for: self)
+        }
         watchClientInput()
+    }
+
+    private var requestedRange: String? { sentHeader ? resume?.range : byteRange }
+
+    private func makeAnonymousRequest(_ url: URL) -> URLRequest {
+        ExternalMediaRedirect.request(to: url, method: method, byteRange: requestedRange)
     }
 
     private func makeRequest(_ url: URL) -> URLRequest {
@@ -203,13 +240,13 @@ final class RelayTransfer: @unchecked Sendable {
         request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if !playlistExtension {
-            request.setValue(byteRange, forHTTPHeaderField: "Range")
+            request.setValue(requestedRange, forHTTPHeaderField: "Range")
         }
         return request
     }
 
     func redirect(to request: URLRequest, status: Int) -> Redirect {
-        guard !closed, !closing else { return .rejected }
+        guard !closed, !closing, canStartRequest() else { return .rejected }
         guard redirects < 5 else {
             rejectedRedirect = true
             record(.redirectLimit(status: status))
@@ -232,7 +269,8 @@ final class RelayTransfer: @unchecked Sendable {
         case let .allowed(url, host):
             redirects += 1
             delegatedMediaHost = host
-            return .anonymous(ExternalMediaRedirect.request(to: url, method: method, byteRange: byteRange))
+            delegatedURL = url
+            return .anonymous(makeAnonymousRequest(url))
         }
     }
 
@@ -257,6 +295,8 @@ final class RelayTransfer: @unchecked Sendable {
         }
         onMilestone(.responded)
         guard response.statusCode == 200 || response.statusCode == 206 else {
+            if Self.allowsResign(after: response.statusCode),
+               usesAnonymousSession, retryOrigin() { return .cancel }
             if !rejectedRedirect { record(.upstreamHTTP(response.statusCode)) }
             let forwardedStatuses: Set<Int> = [401, 403, 404, 410, 416, 429, 503]
             fail(forwardedStatuses.contains(response.statusCode) ? response.statusCode : 502)
@@ -272,10 +312,29 @@ final class RelayTransfer: @unchecked Sendable {
             return .cancel
         }
         if isPlaylist, stage != .subtitle { stage = .playlist }
+        if sentHeader, let resume {
+            guard endpoint(for: url) == resumeEndpoint,
+                  !isPlaylist, RelayPlaybackFailure.UnexpectedContent(mime: mime) == nil,
+                  resume.accepts(status: response.statusCode, contentRange: response.value(forHTTPHeaderField: "Content-Range"),
+                                 contentLength: response.value(forHTTPHeaderField: "Content-Length"),
+                                 eTag: response.value(forHTTPHeaderField: "ETag"),
+                                 contentEncoding: response.value(forHTTPHeaderField: "Content-Encoding")) else {
+                record(.progressiveRange(.mismatchedOffset))
+                fail(502)
+                return .cancel
+            }
+            if let delegatedURL, let delegatedMediaHost { storeRedirect(delegatedURL, delegatedMediaHost) }
+            onMilestone(.resumed)
+            return .allow
+        }
         if response.statusCode == 200, stage != .subtitle,
            let content = RelayPlaybackFailure.UnexpectedContent(mime: mime) {
             unexpectedContent = true
             record(.unexpectedContent(content))
+            if !isPlaylist {
+                fail(502)
+                return .cancel
+            }
         } else if response.statusCode == 200, !isPlaylist, method == "GET", byteRange != nil {
             onMilestone(.rangeIgnored)
         }
@@ -322,6 +381,16 @@ final class RelayTransfer: @unchecked Sendable {
                 }
             }
             let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            if allowsExternalRedirect, method == "GET", !unexpectedContent {
+                let responseLength = remainingProgressiveBytes ?? response.expectedContentLength
+                resume = ProgressiveMediaRange.Resume(status: response.statusCode, contentRange: headers["Content-Range"],
+                                                     length: responseLength, eTag: response.value(forHTTPHeaderField: "ETag"),
+                                                     contentEncoding: encoding)
+                if let resume {
+                    remainingProgressiveBytes = resume.remaining
+                    resumeEndpoint = endpoint(for: url)
+                }
+            }
             if let remainingProgressiveBytes {
                 headers["Content-Length"] = String(remainingProgressiveBytes)
             } else if response.expectedContentLength >= 0, encoding == nil || encoding == "identity" {
@@ -344,6 +413,12 @@ final class RelayTransfer: @unchecked Sendable {
         return authorizeURL(url) != nil
     }
 
+    private func endpoint(for url: URL) -> URL? {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.query = nil
+        return components?.url
+    }
+
     func receive(_ data: Data) {
         guard !closed, !closing, method != "HEAD" else { return }
         if let remainingProgressiveBytes {
@@ -355,7 +430,7 @@ final class RelayTransfer: @unchecked Sendable {
             self.remainingProgressiveBytes = remainingProgressiveBytes - Int64(data.count)
         }
         if pendingAnonymousHeader != nil {
-            guard data.count <= 12 * 1024 * 1024 - anonymousPrefix.count else {
+            guard data.count <= pendingByteLimit - anonymousPrefix.count else {
                 record(.bufferLimit)
                 fail(502)
                 return
@@ -372,12 +447,13 @@ final class RelayTransfer: @unchecked Sendable {
             }
             playlist?.append(data)
         } else {
-            guard data.count <= 12 * 1024 * 1024 - pendingBytes else {
+            guard data.count <= pendingByteLimit - pendingBytes else {
                 record(.bufferLimit)
                 cancel()
                 return
             }
             notePayload(data)
+            resume?.bytesSent += Int64(data.count)
             send(data)
         }
     }
@@ -387,6 +463,8 @@ final class RelayTransfer: @unchecked Sendable {
         suspended = false
         guard !closed, !closing else { return }
         if let error {
+            if let code = (error as? URLError)?.code,
+               [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(code), retryOrigin() { return }
             if !rejectedRedirect {
                 let code = (error as NSError).code
                 record(.upstreamNetwork(urlErrorCode: (error as? URLError)?.code.rawValue, code: code))
@@ -395,6 +473,7 @@ final class RelayTransfer: @unchecked Sendable {
             return
         }
         if let remainingProgressiveBytes, remainingProgressiveBytes != 0 {
+            if retryOrigin() { return }
             record(.progressiveRange(.mismatchedLength))
             fail(502)
             return
@@ -420,6 +499,28 @@ final class RelayTransfer: @unchecked Sendable {
         finishResponse()
     }
 
+    private func retryOrigin() -> Bool {
+        guard let originURL, allowsExternalRedirect, !rejectedRedirect, canStartRequest(), retryCount < 2,
+              sentHeader ? (resume?.remaining ?? 0) > 0 : usesAnonymousSession else { return false }
+        if let delegatedURL { invalidateRedirect(delegatedURL) }
+        cancelUpstream()
+        retryCount += 1
+        delegatedMediaHost = nil
+        delegatedURL = nil
+        redirects = 0
+        pendingAnonymousHeader = nil
+        anonymousPrefix.removeAll()
+        if !sentHeader { remainingProgressiveBytes = nil; resume = nil; resumeEndpoint = nil }
+        queue.asyncAfter(deadline: .now() + .milliseconds(retryCount == 1 ? 200 : 600)) { [weak self] in
+            guard let self, !self.closed, !self.closing else { return }
+            guard self.canStartRequest() else { self.cancel(); return }
+            self.onMilestone(.resigned)
+            self.onMilestone(.requested)
+            self.task = self.upstream.start(self.makeRequest(originURL), for: self)
+        }
+        return true
+    }
+
     private func transferAnonymousPrefix(isComplete: Bool) {
         guard let header = pendingAnonymousHeader else { return }
         switch ExternalMediaRedirect.probeBody(anonymousPrefix, isComplete: isComplete) {
@@ -432,9 +533,13 @@ final class RelayTransfer: @unchecked Sendable {
             fail(502)
         case .media:
             pendingAnonymousHeader = nil
+            if let delegatedURL, let delegatedMediaHost, !unexpectedContent {
+                storeRedirect(delegatedURL, delegatedMediaHost)
+            }
             sendHeader(status: header.status, headers: header.headers)
             if !anonymousPrefix.isEmpty {
                 notePayload(anonymousPrefix)
+                resume?.bytesSent += Int64(anonymousPrefix.count)
                 send(anonymousPrefix)
                 anonymousPrefix.removeAll()
             }
@@ -485,7 +590,7 @@ final class RelayTransfer: @unchecked Sendable {
 
     private func send(_ data: Data) {
         pendingBytes += data.count
-        if pendingBytes >= 4 * 1024 * 1024, !suspended, let task, task.task.state == .running {
+        if pendingBytes >= 2 * 1024 * 1024, !suspended, let task, task.task.state == .running {
             task.task.suspend()
             suspended = true
         }
@@ -494,7 +599,7 @@ final class RelayTransfer: @unchecked Sendable {
             guard let self, !self.closed else { return }
             if error != nil { self.cancel(); return }
             self.pendingBytes -= count
-            if self.suspended, !self.closing, self.pendingBytes < 1024 * 1024 {
+            if self.suspended, !self.closing, self.pendingBytes < 512 * 1024 {
                 self.suspended = false
                 self.task?.task.resume()
             }
@@ -514,8 +619,7 @@ final class RelayTransfer: @unchecked Sendable {
                         completion: .contentProcessed { [weak self] error in
             guard let self, !self.closed else { return }
             if error != nil { self.cancel(); return }
-            if !self.didStartRequest { self.watchClientInput() }
-            self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.cancel() }
+            self.cancel()
         })
     }
 }

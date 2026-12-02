@@ -4,8 +4,8 @@ import ViewArcCore
 
 enum ArcPalette {
     static let accent = Color("AccentColor")
-    static let background = Color(uiColor: .systemBackground)
-    static let surface = Color(uiColor: .secondarySystemBackground)
+    static let background = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? .black : .systemBackground })
+    static let surface = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(ArcTheme.surfaceCard) : .secondarySystemBackground })
     static let placeholder = Color(uiColor: .tertiarySystemFill)
 }
 
@@ -42,97 +42,57 @@ func arcMessage(_ error: JellyfinError) -> String {
     }
 }
 
-@MainActor
-final class ThumbnailStore {
-    private let cache = NSCache<NSString, UIImage>()
-    private let disk = ThumbnailDiskCache()
-    private var generation = 0
-    private var pendingClear: Task<Bool, Never>?
-
-    init() {
-        cache.countLimit = 180
-        cache.totalCostLimit = 40 * 1024 * 1024
-    }
-
-    @discardableResult
-    func clear() -> Task<Bool, Never> {
-        generation += 1
-        cache.removeAllObjects()
-        let generation = generation
-        let previous = pendingClear
-        let clear = Task { [disk] in
-            _ = await previous?.value
-            return await disk.clear(through: generation)
-        }
-        pendingClear = clear
-        return clear
-    }
-
-    func image(client: JellyfinClient, account: JellyfinAccount, item: MediaItem, width: Int) async throws -> UIImage {
-        try Task.checkCancellation()
-        let width = min(max(width, 32), 1_024)
-        let key = ThumbnailCacheKey(accountID: account.profile.id, itemID: item.id, width: width, artworkIdentity: item.primaryImageTag)
-        let memoryKey = key.digest as NSString
-        if let image = cache.object(forKey: memoryKey) { return image }
-        let fetchedFor = generation
-        _ = await pendingClear?.value
-        try Task.checkCancellation()
-        guard fetchedFor == generation else { throw CancellationError() }
-        if let image = await disk.image(for: key, width: width, generation: fetchedFor) {
-            try Task.checkCancellation()
-            guard fetchedFor == generation else { throw CancellationError() }
-            return remember(image, for: memoryKey)
-        }
-        try Task.checkCancellation()
-        guard fetchedFor == generation else { throw CancellationError() }
-        let data = try await client.thumbnail(for: account, item: item, width: width)
-        try Task.checkCancellation()
-        guard fetchedFor == generation else { throw CancellationError() }
-        let image = await disk.decodeAndStore(data, for: key, width: width, generation: fetchedFor)
-        try Task.checkCancellation()
-        guard fetchedFor == generation else { throw CancellationError() }
-        guard let image else { throw JellyfinError.invalidResponse }
-        return remember(image, for: memoryKey)
-    }
-
-    private func remember(_ image: CGImage, for key: NSString) -> UIImage {
-        let result = UIImage(cgImage: image)
-        cache.setObject(result, forKey: key, cost: image.bytesPerRow * image.height)
-        return result
-    }
-}
-
 struct MediaArtwork: View {
     let model: AppModel
     let account: JellyfinAccount
     let item: MediaItem
     var width = 480
     var ratio: CGFloat = 1.5
+    var preferred: [ImageKind] = [.primary]
+    var fit = false
+    @Environment(\.displayScale) private var displayScale
     @State private var image: UIImage?
+    @State private var loaded: Identity?
+
+    private struct Identity: Hashable {
+        let account: String
+        let item: String
+        let width: Int
+        let references: [ImageReference]
+    }
 
     var body: some View {
-        GeometryReader { geometry in
+        let requested = Double(width) * max(1, Double(displayScale) / 2)
+        let pixels = [240, 400, 640, 960, 1600].first { Double($0) >= requested } ?? 1600
+        let references = item.images(preferred: preferred)
+        let identity = Identity(account: account.profile.id, item: item.id, width: pixels, references: references)
+        let cached = model.thumbnails.cachedImage(for: account, item: item, width: pixels, preferred: preferred)
+        GeometryReader { proxy in
             ZStack {
-                Rectangle().fill(ArcPalette.surface)
-                if let image {
-                    Image(uiImage: image).resizable().scaledToFill()
-                } else {
-                    Image(systemName: item.isFolder ? "folder" : "film")
-                        .font(.system(size: min(38, max(16, geometry.size.height * 0.26)), weight: .light))
+                if !fit { ArcPalette.surface }
+                if let resolved = cached ?? (loaded == identity ? image : nil) {
+                    Image(uiImage: resolved).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
+                } else if let placeholder = model.thumbnails.placeholder(for: item, preferred: preferred), !fit {
+                    Image(uiImage: placeholder).resizable().scaledToFill()
+                } else if !fit {
+                    Image(systemName: item.isFolder ? item.collectionSymbol : "film")
+                        .font(.system(size: min(32, max(15, proxy.size.height * 0.22)), weight: .light))
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipped()
+            .frame(width: proxy.size.width, height: proxy.size.height).clipped()
         }
         .aspectRatio(ratio, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .clipShape(.rect(cornerRadius: 10))
+        .overlay { if !fit { RoundedRectangle(cornerRadius: 10).strokeBorder(ArcTheme.strokeHairline).allowsHitTesting(false) } }
         .accessibilityHidden(true)
-        .task(id: ThumbnailCacheKey(accountID: account.profile.id, itemID: item.id, width: width, artworkIdentity: item.primaryImageTag)) {
-            image = nil
-            guard item.hasPrimaryImage else { return }
+        .task(id: identity) {
+            guard !references.isEmpty, cached == nil else { return }
             do {
-                image = try await model.thumbnails.image(client: model.client, account: account, item: item, width: width)
+                let result = try await model.thumbnails.image(client: model.client, account: account, item: item,
+                                                              width: pixels, preferred: preferred)
+                guard !Task.isCancelled, model.isCurrent(account) else { return }
+                withAnimation(.easeIn(duration: 0.15)) { loaded = identity; image = result }
             } catch is CancellationError {
                 return
             } catch {

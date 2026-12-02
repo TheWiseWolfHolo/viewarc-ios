@@ -18,6 +18,7 @@ struct PlaybackInput: Sendable {
     var allowsExternalMediaRedirects = true
     var manualVRFormat: VRVideoFormat?
     var nameIndicatesUnsupportedProjection = false
+    var externalSubtitleURL: (@Sendable (MediaStreamInfo) throws -> URL)? = nil
     var report: (@Sendable (PlaybackEvent) async -> Void)? = nil
 }
 
@@ -43,4 +44,6 @@ final class PlaybackReportQueue {
             await report(event)
         }
     }
+
+    func flush() async { await previous?.value }
 }

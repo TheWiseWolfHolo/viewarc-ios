@@ -40,6 +40,7 @@ final class RelayUpstream: NSObject, URLSessionDataDelegate, @unchecked Sendable
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 12 * 3600
+        configuration.httpMaximumConnectionsPerHost = 12
         return URLSession(configuration: configuration, delegate: self, delegateQueue: operations)
     }
 
@@ -71,7 +72,7 @@ final class RelayUpstream: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         let key = TaskKey(session, task)
         guard let transfer = transfers[key] else { completionHandler(nil); return }
         switch transfer.redirect(to: request, status: response.statusCode) {
@@ -89,7 +90,7 @@ final class RelayUpstream: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         completionHandler(transfers[TaskKey(session, dataTask)]?.receive(response) ?? .cancel)
     }
 

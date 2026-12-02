@@ -1,2 +1,7 @@
 * text=auto eol=lf
 *.png binary
+*.sh text eol=lf
+*.pbxproj text eol=lf
+*.xcconfig text eol=lf
+*.metal text eol=lf
+*.glsl text eol=lf

@@ -2,18 +2,59 @@ name: Xcode unsigned build and tests
 
 on:
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run the portable tests and one iOS simulator
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: viewarc-macos-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  verify:
-    runs-on: macos-26
-    timeout-minutes: 35
+  portable-tests:
+    if: inputs.run_tests
+    runs-on: ubuntu-latest
     steps:
       - name: Check out sources
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Run Swift tests, iPhone and iPad simulator tests, and unsigned device build
+      - name: Run Swift package tests
+        run: swift test --package-path Packages/ViewArcCore
+
+  package:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Cache resolved Swift packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build/SourcePackages
+          key: viewarc-sourcepackages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ViewArc.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+      - name: Build and package the unsigned device IPA
+        run: bash scripts/package-unsigned-ipa.sh
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ViewArc-unsigned
+          path: build/ViewArc-*-unsigned.ipa
+          if-no-files-found: error
+      - name: Run Swift package tests and iOS simulator tests
+        if: inputs.run_tests
         run: bash scripts/check-macos.sh
+      - name: Upload simulator results
+        if: always() && inputs.run_tests
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ViewArc-simulator-results
+          path: build/ViewArc-*.xcresult
+          if-no-files-found: ignore

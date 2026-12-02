@@ -198,6 +198,177 @@ final class JellyfinProtocolTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testBrowseFiltersAndServerDefaultOrderAreSentTogether() async throws {
+        let (server, client) = try makeClient { request in
+            guard let url = request.url, url.path == "/proxy/Items",
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return Fixture(404) }
+            let values = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            guard values["parentId"] == "library", values["recursive"] == "true", values["filters"] == "IsResumable",
+                  values["genres"] == "Comedy|Adventure", values["years"] == "2024,2025", values["personIds"] == "actor",
+                  values["sortBy"] == nil, values["sortOrder"] == nil,
+                  values["enableImageTypes"] == "Primary,Backdrop,Thumb,Logo" else { return Fixture(400) }
+            return Fixture(200, #"{"Items":[{"Id":"show","CollectionType":"tvshows","ChildCount":2,"UserData":{"UnplayedItemCount":1}}]}"#)
+        }
+        defer { unregister(server) }
+        let filter = MediaFilter(playState: .resumable, genres: ["Comedy", "Adventure"], years: [2024, 2025],
+                                 personIDs: ["actor"], recursive: true)
+        let page = try await client.items(for: account(server), parentID: "library", sort: .serverDefault, filter: filter)
+        XCTAssertEqual(page.items.first?.collectionType, "tvshows")
+        XCTAssertEqual(page.items.first?.childCount, 2)
+        XCTAssertEqual(page.items.first?.unplayedItemCount, 1)
+    }
+
+    @MainActor
+    func testShelfAndMovieEndpointsUseTheAuthenticatedCatalog() async throws {
+        let (server, client) = try makeClient { request in
+            guard let url = request.url, let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                  query.contains(.init(name: "userId", value: "viewer")),
+                  request.value(forHTTPHeaderField: "Authorization")?.contains("fixture-token") == true else { return Fixture(400) }
+            let collection = #"{"Items":[{"Id":"result"}]}"#
+            switch url.path {
+            case "/proxy/Shows/NextUp", "/proxy/Shows/show/Seasons", "/proxy/Items/movie/Similar",
+                 "/proxy/Videos/movie/AdditionalParts", "/proxy/Genres", "/proxy/Studios":
+                return Fixture(200, collection)
+            case "/proxy/Shows/show/Episodes":
+                return query.contains(.init(name: "seasonId", value: "season")) ? Fixture(200, collection) : Fixture(400)
+            case "/proxy/Items/Latest":
+                return query.contains(.init(name: "parentId", value: "library")) ? Fixture(200, #"[{"Id":"latest"}]"#) : Fixture(400)
+            case "/proxy/Items/movie/SpecialFeatures":
+                return Fixture(200, #"[{"Id":"bonus"}]"#)
+            case "/proxy/Items":
+                let filters = Set(query)
+                if filters.contains(.init(name: "isFavorite", value: "true")) ||
+                    (filters.contains(.init(name: "sortBy", value: "DatePlayed,SortName"))
+                     && filters.contains(.init(name: "filters", value: "IsPlayed"))) {
+                    return Fixture(200, collection)
+                }
+                return Fixture(400)
+            default:
+                return Fixture(404)
+            }
+        }
+        defer { unregister(server) }
+        let signedIn = try account(server)
+        let nextUp = try await client.nextUp(for: signedIn, limit: 12)
+        let favorites = try await client.favorites(for: signedIn)
+        let played = try await client.recentlyPlayed(for: signedIn)
+        let latest = try await client.recent(for: signedIn, parentID: "library")
+        let seasons = try await client.seasons(for: signedIn, seriesID: "show")
+        let episodes = try await client.episodes(for: signedIn, seriesID: "show", seasonID: "season")
+        let similar = try await client.similar(for: signedIn, itemID: "movie")
+        let parts = try await client.additionalParts(for: signedIn, itemID: "movie")
+        let special = try await client.specialFeatures(for: signedIn, itemID: "movie")
+        let genres = try await client.genres(for: signedIn)
+        let studios = try await client.studios(for: signedIn)
+        for shelf in [nextUp, favorites, played, seasons, episodes, similar, parts, genres, studios] {
+            XCTAssertEqual(shelf.map(\.id), ["result"])
+        }
+        XCTAssertEqual(latest.map(\.id), ["latest"])
+        XCTAssertEqual(special.map(\.id), ["bonus"])
+    }
+
+    @MainActor
+    func testCatalogActionsAndOptionalFacetsUseTheCorrectWireContracts() async throws {
+        let (server, client) = try makeClient { request in
+            switch (request.httpMethod, request.url?.path) {
+            case ("POST", "/proxy/UserPlayedItems/movie"):
+                return Fixture(200, #"{"Played":true,"PlaybackPositionTicks":0}"#)
+            case ("DELETE", "/proxy/UserFavoriteItems/movie"):
+                return Fixture(200, #"{"IsFavorite":false}"#)
+            case ("GET", "/proxy/Items/Filters2"):
+                return Fixture(200, #"{"Genres":[{"Id":"genre","Name":"Adventure"}]}"#)
+            case ("GET", "/proxy/Items/Filters"):
+                return Fixture(200, #"{"Genres":["Adventure"],"Tags":["VR180"],"Years":[2026],"OfficialRatings":["PG"]}"#)
+            case ("GET", "/proxy/Search/Hints"):
+                return Fixture(200, #"{"SearchHints":[{"Id":"hint","Name":"Movie","Type":"Movie"}]}"#)
+            case ("GET", "/proxy/Persons"):
+                return Fixture(200, #"{"Items":[{"Id":"actor","Name":"Performer","Type":"Person"}]}"#)
+            case ("GET", "/proxy/MediaSegments/legacy"):
+                return Fixture(404)
+            case ("GET", "/proxy/MediaSegments/movie"):
+                return Fixture(200, #"{"Items":[{"Id":"intro","Type":"Intro","StartTicks":10,"EndTicks":30}]}"#)
+            case ("GET", "/proxy/Videos/movie/Trickplay/320/2.jpg"):
+                return Fixture(200, "image fixture")
+            case ("POST", "/proxy/Sessions/Logout"):
+                return Fixture(204)
+            default:
+                return Fixture(400)
+            }
+        }
+        defer { unregister(server) }
+        let signedIn = try account(server)
+        let played = try await client.setPlayed(for: signedIn, itemID: "movie", isPlayed: true)
+        let favorite = try await client.setFavorite(for: signedIn, itemID: "movie", isFavorite: false)
+        let filters = try await client.filters(for: signedIn, parentID: "library")
+        let hints = try await client.searchHints(for: signedIn, query: "mov")
+        let people = try await client.persons(for: signedIn, query: "perf")
+        let segments = try await client.mediaSegments(for: signedIn, itemID: "movie")
+        let legacy = try await client.mediaSegments(for: signedIn, itemID: "legacy")
+        let tile = try await client.trickplayTile(for: signedIn, itemID: "movie", width: 320, index: 2, mediaSourceID: "source")
+        try await client.logout(account: signedIn)
+        XCTAssertEqual(played.played, true)
+        XCTAssertEqual(favorite.isFavorite, false)
+        XCTAssertEqual(filters.genres.map(\.id), ["genre"])
+        XCTAssertEqual(filters.tags, ["VR180"])
+        XCTAssertEqual(filters.years, [2026])
+        XCTAssertEqual(filters.officialRatings, ["PG"])
+        XCTAssertEqual(hints.map(\.id), ["hint"])
+        XCTAssertEqual(people.map(\.id), ["actor"])
+        XCTAssertEqual(segments.first?.kind, "Intro")
+        XCTAssertEqual(segments.first?.endTicks, 30)
+        XCTAssertTrue(legacy.isEmpty)
+        XCTAssertEqual(tile, Data("image fixture".utf8))
+    }
+
+    func testDetailsDecodeImageAndPlaybackMetadata() throws {
+        let item = try JSONDecoder().decode(MediaItem.self, from: Data("""
+            {"Id":"show","OriginalTitle":"Original","Tags":["VR180"],"SeriesId":"series","SeasonId":"season",
+             "IndexNumber":4,"ParentIndexNumber":2,"PartCount":2,"CommunityRating":6.5,"Genres":["Adventure"],
+             "People":[{"Id":"person","Name":"Actor","Role":"Performer","Type":"Actor"}],
+             "Chapters":[{"Name":"Opening","StartPositionTicks":100,"ImageTag":"chapter"}],
+             "Trickplay":{"source":{"320":{"Width":320,"Height":180,"TileWidth":10,"TileHeight":10,
+                                        "ThumbnailCount":120,"Interval":10000}}},
+             "ImageTags":{"Primary":"primary","Thumb":"thumb","Logo":"logo"},"BackdropImageTags":["backdrop"],
+             "ParentBackdropItemId":"parent","ParentBackdropImageTags":["inherited"],
+             "ImageBlurHashes":{"Backdrop":{"backdrop":"blur"}}}
+            """.utf8))
+        let images = item.images(preferred: [.thumb, .backdrop, .primary])
+        XCTAssertEqual(images.map(\.tag), ["thumb", "backdrop", "inherited", "primary"])
+        XCTAssertEqual(images[1].blurHash, "blur")
+        XCTAssertEqual(item.originalTitle, "Original")
+        XCTAssertEqual(item.people.first?.kind, "Actor")
+        XCTAssertEqual(item.chapters.first?.startPositionTicks, 100)
+        XCTAssertEqual(item.trickplay["source"]?[320]?.thumbnailCount, 120)
+    }
+
+    func testArtworkAndSubtitleURLsUseBoundRoutesWithoutCredentials() throws {
+        let server = try ServerAddress("https://jellyfin.example.net/proxy")
+        let signedIn = try account(server)
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let image = try client.imageRequest(for: signedIn, itemID: "show", kind: .backdrop, tag: "stamp", width: 3_840, index: 0)
+        let imageURL = try XCTUnwrap(image.url)
+        XCTAssertEqual(imageURL.path, "/proxy/Items/show/Images/Backdrop/0")
+        XCTAssertTrue(imageURL.absoluteString.contains("maxWidth=1920"))
+        XCTAssertTrue(imageURL.absoluteString.contains("tag=stamp"))
+        XCTAssertFalse(imageURL.absoluteString.contains("fixture-token"))
+
+        func subtitle(_ deliveryURL: String) throws -> MediaStreamInfo {
+            let payload = """
+                {"Index":4,"Type":"Subtitle","Codec":"ass","IsExternal":true,
+                 "SupportsExternalStream":true,"DeliveryUrl":"\(deliveryURL)"}
+                """
+            return try JSONDecoder().decode(MediaStreamInfo.self, from: Data(payload.utf8))
+        }
+        let offered = try subtitle("/Videos/show/source/Subtitles/4/Stream.ass?ApiKey=fixture-token&Index=9")
+        let local = try client.externalSubtitleURL(for: signedIn, itemID: "show", sourceID: "source", stream: offered)
+        XCTAssertEqual(local.absoluteString, "https://jellyfin.example.net/proxy/Videos/show/source/Subtitles/4/Stream.ass")
+        let foreign = try subtitle("https://foreign.example.net/Videos/show/source/Subtitles/4/Stream.ass")
+        XCTAssertThrowsError(try client.externalSubtitleURL(for: signedIn, itemID: "show", sourceID: "source", stream: foreign)) {
+            XCTAssertEqual($0 as? JellyfinError, .invalidMediaRoute)
+        }
+    }
+
     private func makeClient(_ responder: @escaping @Sendable (URLRequest) -> Fixture) throws
         -> (ServerAddress, JellyfinClient) {
         let host = UUID().uuidString.lowercased() + ".viewarc.test"

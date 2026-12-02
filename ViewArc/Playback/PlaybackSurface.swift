@@ -7,6 +7,7 @@ import UIKit
 
 struct PlaybackSurface: View {
     let controller: PlaybackController
+    var nativeLayer: (@MainActor (AVPlayerLayer?) -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -18,7 +19,8 @@ struct PlaybackSurface: View {
                     .id(controller.transportGeneration)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                NativePlaybackView(player: controller.player, generation: controller.transportGeneration) { [weak controller] ready, generation in
+                NativePlaybackView(player: controller.allowsNativeVideoSurface ? controller.player : nil,
+                                   generation: controller.transportGeneration, onLayer: nativeLayer) { [weak controller] ready, generation in
                     controller?.nativeVideoLayerReady(ready, generation: generation)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -29,31 +31,27 @@ struct PlaybackSurface: View {
                                   settings: controller.vrSettings,
                                   wantsEDR: controller.wantsEDR, resetGeneration: controller.resetGeneration,
                                   outputGeneration: controller.videoOutputGeneration,
-                                  mediaGeneration: controller.transportGeneration)
+                                  mediaGeneration: controller.transportGeneration,
+                                  worldSubtitle: drawsWorldSubtitle
+                                    ? (controller.subtitleText, controller.subtitles.preferences) : nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if controller.panoramaPresentation == .displayed, !controller.subtitleText.isEmpty {
-                Text(controller.subtitleText)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 6))
-                    .padding(.bottom, 68)
-                    .padding(.horizontal, 20)
-                    .allowsHitTesting(false)
-            }
         }
+    }
+
+    private var drawsWorldSubtitle: Bool {
+        controller.vrSettings.projection != .flat && controller.vrSettings.display != .headset
+            && controller.subtitles.preferences.presentation == .world
     }
 }
 
 private struct NativePlaybackView: UIViewRepresentable {
-    let player: AVPlayer
+    let player: AVPlayer?
     let generation: Int
+    let onLayer: (@MainActor (AVPlayerLayer?) -> Void)?
     let onReady: @MainActor (Bool, Int) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onReady: onReady) }
+    func makeCoordinator() -> Coordinator { Coordinator(onReady: onReady, onLayer: onLayer) }
 
     func makeUIView(context: Context) -> NativeVideoView {
         let view = NativeVideoView()
@@ -65,20 +63,26 @@ private struct NativePlaybackView: UIViewRepresentable {
     func updateUIView(_ view: NativeVideoView, context: Context) {
         if view.videoLayer.player !== player { view.videoLayer.player = player }
         context.coordinator.observe(view.videoLayer, generation: generation)
+        context.coordinator.onLayer?(view.videoLayer)
     }
 
     static func dismantleUIView(_ view: NativeVideoView, coordinator: Coordinator) {
         coordinator.stop()
+        coordinator.onLayer?(nil)
         view.videoLayer.player = nil
     }
 
     @MainActor
     final class Coordinator {
         private let onReady: @MainActor (Bool, Int) -> Void
+        let onLayer: (@MainActor (AVPlayerLayer?) -> Void)?
         private var token: NSKeyValueObservation?
         private var generation: Int?
 
-        init(onReady: @escaping @MainActor (Bool, Int) -> Void) { self.onReady = onReady }
+        init(onReady: @escaping @MainActor (Bool, Int) -> Void, onLayer: (@MainActor (AVPlayerLayer?) -> Void)?) {
+            self.onReady = onReady
+            self.onLayer = onLayer
+        }
 
         func observe(_ layer: AVPlayerLayer, generation: Int) {
             guard self.generation != generation else { return }
@@ -113,6 +117,7 @@ private struct MetalPlaybackView: UIViewRepresentable {
     let resetGeneration: Int
     let outputGeneration: Int
     let mediaGeneration: Int
+    let worldSubtitle: (String, SubtitlePreferences)?
 
     func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
 
@@ -140,7 +145,7 @@ private struct MetalPlaybackView: UIViewRepresentable {
         if let renderer = context.coordinator.renderer {
             renderer.configure(view, output: output, settings: settings, extendedRange: wantsEDR,
                                active: active, resetGeneration: resetGeneration, outputGeneration: outputGeneration,
-                               mediaGeneration: mediaGeneration)
+                               mediaGeneration: mediaGeneration, worldSubtitle: worldSubtitle)
             context.coordinator.setActive(active)
         } else {
             context.coordinator.reportUnavailable(generation: outputGeneration)

@@ -154,13 +154,52 @@ final class PlaybackGeometryTests: XCTestCase {
         XCTAssertEqual(mismatch.projection, .flat)
     }
 
-    func testUnsupportedProjectionHintsLeaveRawPicture() {
-        for name in ["VR180 Dual Fisheye HSBS", "VR180FisheyeSBS", "VR360 Cube Map TB", "VR360 EAC", "双鱼眼VR180"] {
-            let detection = VRSettings.detected(name: name, width: 4096, height: 2048,
-                                                video3DFormat: "FullSideBySide")
-            XCTAssertTrue(detection.unsupportedProjection, name)
-            XCTAssertEqual(detection.settings, VRSettings(), name)
+    func testRecognizesAdvancedProjectionHintsAndRejectsUnknownLens() {
+        let fixtures: [(String, VRProjection)] = [
+            ("VR180 Dual Fisheye HSBS", .fisheye180), ("VR180FisheyeSBS", .fisheye180),
+            ("VR360 Cube Map TB", .cubemap3x2), ("VR360 EAC", .eac360), ("双鱼眼VR180", .fisheye180),
+            ("Sample_MKX200", .fisheye200), ("Sample_MKX220", .fisheye220), ("Sample_RF52", .fisheye190),
+        ]
+        for (name, projection) in fixtures {
+            let detection = VRSettings.detected(name: name, width: 4096, height: 2048)
+            XCTAssertFalse(detection.unsupportedProjection, name)
+            XCTAssertEqual(detection.settings.projection, projection, name)
         }
+        XCTAssertTrue(VRSettings.detected(name: "Undocumented dual fisheye").unsupportedProjection)
+    }
+
+    func testInfersCompoundAngleTokensAndPreservesSwap() {
+        let reversed = VRSettings.inferred(name: "Example_180_RL")
+        XCTAssertEqual(reversed.projection, .vr180)
+        XCTAssertEqual(reversed.stereo, .sideBySide)
+        XCTAssertEqual(reversed.effectiveEye, .right)
+        XCTAssertEqual(VRSettings.inferred(name: "Example_180x180_3dv").stereo, .topBottom)
+        let video = VRSettings.inferred(name: "Unnamed", width: 8192, height: 4096)
+        XCTAssertEqual(video.projection, .flat)
+        XCTAssertTrue(video.suggestsPanorama(width: 8192, height: 4096))
+    }
+
+    func testVR180PanClampsManualYawBeforeReversing() {
+        var settings = VRSettings()
+        settings.projection = .vr180
+        settings.pan(horizontal: -5000, vertical: 0, viewportHeight: 450, viewportAspect: 2)
+        let edge = ProjectionMath.yawLimit(verticalFOV: settings.fieldOfView, viewportAspect: 2)
+        let prior = settings.yaw
+        XCTAssertLessThanOrEqual(abs(prior), edge)
+        settings.pan(horizontal: 4, vertical: 0, viewportHeight: 450, viewportAspect: 2)
+        XCTAssertLessThan(settings.yaw, prior)
+    }
+
+    func testPoseSeparatesRollFromYawAndPitch() {
+        let yaw: Double = 0.65
+        let pitch: Double = -0.3
+        let roll: Float = 0.4
+        let rotation = ProjectionMath.orientation(yaw: yaw, pitch: pitch)
+            * simd_quatf(angle: roll, axis: SIMD3<Float>(0, 0, 1))
+        let coordinates = ProjectionMath.yawPitchRoll(rotation)
+        XCTAssertEqual(coordinates.x, Float(yaw), accuracy: 0.0001)
+        XCTAssertEqual(coordinates.y, Float(pitch), accuracy: 0.0001)
+        XCTAssertEqual(coordinates.z, roll, accuracy: 0.0001)
     }
 
     private func assertUV(_ actual: SIMD2<Float>, _ u: Float, _ v: Float,

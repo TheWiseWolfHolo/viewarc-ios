@@ -1,4 +1,5 @@
 import Foundation
+import ViewArcPlaybackCore
 import Network
 
 struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {

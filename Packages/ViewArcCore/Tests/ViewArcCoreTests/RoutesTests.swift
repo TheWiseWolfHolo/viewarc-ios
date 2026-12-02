@@ -3,6 +3,14 @@ import XCTest
 @testable import ViewArcCore
 
 final class RoutesTests: XCTestCase {
+    func testPastedWebPagePreservesReverseProxyPrefixAndRecognizesLAN() throws {
+        let page = try ServerAddress("https://Media.Example/jellyfin/web/index.html#!/login.html?serverId=fixture")
+        XCTAssertEqual(page.url.absoluteString, "https://media.example/jellyfin")
+        XCTAssertEqual(try ServerAddress("192.168.1.7/share").url.absoluteString, "http://192.168.1.7/share")
+        XCTAssertEqual(try ServerAddress("media.example:8096/jellyfin").url.absoluteString, "http://media.example:8096/jellyfin")
+        XCTAssertEqual(try ServerAddress("https://192.168.1.7:8096").url.scheme, "https")
+    }
+
     func testNormalizesAddressAndChecksRedirectScope() throws {
         let root = try ServerAddress("Media.Example:443/jellyfin/")
         XCTAssertEqual(root.url.absoluteString, "https://media.example/jellyfin")

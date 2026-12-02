@@ -16,6 +16,10 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         var colorFlags: UInt32
         var ycbcrLevels: SIMD4<Float>
         var ycbcrWeights: SIMD4<Float>
+        var geometry: SIMD4<Float>
+        var optics: SIMD4<Float>
+        var layout: SIMD4<UInt32>
+        var appearance: SIMD4<UInt32>
     }
 
     private struct Plane {
@@ -29,6 +33,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         let chroma: Plane?
         let conversion: PanoramaYCbCrConversion?
         let linearP3: Bool
+        let transfer: UInt32
+        let primaries: UInt32
         let generation: Int
     }
 
@@ -38,9 +44,10 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private let sdrPlanarPipeline: MTLRenderPipelineState
     private let hdrPlanarPipeline: MTLRenderPipelineState?
     private let textureCache: CVMetalTextureCache
+    private let worldSubtitles: WorldSubtitleMetalOverlay
     private let onEvent: @MainActor (PanoramaSurfaceEvent, Int) -> Void
     private let inFlight = DispatchSemaphore(value: 2)
-    private let motion = MotionOrientation()
+    private var active = false
     private var frame: Frame?
     private var output: AVPlayerItemVideoOutput?
     private var settings = VRSettings()
@@ -60,9 +67,9 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private var playerTime = CMTime.invalid
     private var lastSampledTime = CMTime.invalid
     private var playerAdvances = false
-    private var motionEnabled = false
     private var lastUniforms: Uniforms?
     private var lastSize = CGSize.zero
+    private var worldSubtitle: (text: String, preferences: SubtitlePreferences)?
 
     init?(device: MTLDevice, onEvent: @escaping @MainActor (PanoramaSurfaceEvent, Int) -> Void) {
         guard let commandQueue = device.makeCommandQueue(),
@@ -88,13 +95,14 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         self.sdrPlanarPipeline = sdrPlanarPipeline
         self.hdrPlanarPipeline = makePipeline(planar, .rgba16Float)
         self.textureCache = cache
+        self.worldSubtitles = WorldSubtitleMetalOverlay(device: device)
         self.onEvent = onEvent
         super.init()
     }
 
     func configure(_ view: MTKView, output: AVPlayerItemVideoOutput?, settings: VRSettings,
                    extendedRange: Bool, active: Bool, resetGeneration: Int, outputGeneration: Int,
-                   mediaGeneration: Int) {
+                   mediaGeneration: Int, worldSubtitle: (text: String, preferences: SubtitlePreferences)? = nil) {
         let changedMedia = self.mediaGeneration != mediaGeneration
         if self.output !== output || self.outputGeneration != outputGeneration || changedMedia {
             self.output = output
@@ -116,11 +124,13 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             lastSize = .zero
             reportDiagnosticsIfChanged()
         }
-        if self.resetGeneration != resetGeneration {
-            self.resetGeneration = resetGeneration
-            motion.reset()
-        }
+        self.resetGeneration = resetGeneration
         self.settings = settings
+        if self.worldSubtitle?.text != worldSubtitle?.text || self.worldSubtitle?.preferences != worldSubtitle?.preferences {
+            self.worldSubtitle = worldSubtitle
+            if worldSubtitle == nil { worldSubtitles.clear() }
+            lastUniforms = nil
+        }
         let useEDR = extendedRange && hdrPipeline != nil && hdrPlanarPipeline != nil
         if self.extendedRange != useEDR || !hasConfiguredColor {
             self.extendedRange = useEDR
@@ -133,15 +143,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             }
             lastUniforms = nil
         }
-        let userWantsMotion = settings.motionEnabled && settings.projection != .flat
-        if self.motionEnabled != userWantsMotion {
-            self.motionEnabled = userWantsMotion
-            if !userWantsMotion {
-                motion.setActive(false)
-                motion.reset()
-            }
-        }
-        motion.setActive(active && output != nil && userWantsMotion)
+        self.active = active && output != nil
+        if !self.active { VRStateController.shared.stop(owner: self) }
         reportDisplayIfChanged(for: view)
     }
 
@@ -154,10 +157,12 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     }
 
     func stop() {
-        motion.setActive(false)
+        active = false
+        VRStateController.shared.stop(owner: self)
         outputGeneration += 1
         output = nil
         frame = nil
+        worldSubtitles.clear()
         CVMetalTextureCacheFlush(textureCache, 0)
     }
 
@@ -203,6 +208,12 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setFragmentTexture(frame.color.texture, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            if let worldSubtitle {
+                worldSubtitles.draw(text: worldSubtitle.text, preferences: worldSubtitle.preferences,
+                                    rotation: uniforms.rotation, aspect: uniforms.geometry.x, tangent: uniforms.geometry.y,
+                                    anchorYaw: VRStateController.shared.subtitleAnchorYaw, extended: extendedRange,
+                                    colorFormat: view.colorPixelFormat, encoder: encoder)
+            }
         }
         encoder.endEncoding()
         let generation = outputGeneration
@@ -254,12 +265,15 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             reportDiagnosticsIfChanged()
         }
         let generation = outputGeneration
+        let transfer = colorTransfer(of: pixelBuffer)
+        let primaries = colorPrimaries(of: pixelBuffer)
         switch format {
         case kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf:
             let linear = format == kCVPixelFormatType_64RGBAHalf
             guard let color = makeTexture(from: pixelBuffer, format: linear ? .rgba16Float : .bgra8Unorm,
                                           width: width, height: height, plane: 0) else { return false }
-            frame = Frame(pixelBuffer: pixelBuffer, color: color, chroma: nil, conversion: nil, linearP3: linear, generation: generation)
+            frame = Frame(pixelBuffer: pixelBuffer, color: color, chroma: nil, conversion: nil, linearP3: linear,
+                          transfer: transfer, primaries: primaries, generation: generation)
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
              kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
             let tenBit = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
@@ -270,7 +284,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
                   let chroma = makeTexture(from: pixelBuffer, format: tenBit ? .rg16Unorm : .rg8Unorm,
                                            width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 1), height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 1), plane: 1) else { return false }
             let conversion = PanoramaYCbCrConversion(isTenBit: tenBit, videoRange: !fullRange, matrix: ycbcrMatrix(of: pixelBuffer, height: height))
-            frame = Frame(pixelBuffer: pixelBuffer, color: luma, chroma: chroma, conversion: conversion, linearP3: false, generation: generation)
+            frame = Frame(pixelBuffer: pixelBuffer, color: luma, chroma: chroma, conversion: conversion, linearP3: false,
+                          transfer: transfer, primaries: primaries, generation: generation)
         default:
             reportFrameFailure(.unsupportedFrame)
             return false
@@ -302,6 +317,20 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) { return .bt2020 }
         if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) { return .bt709 }
         return height <= 576 ? .bt601 : .bt709
+    }
+
+    private func colorTransfer(of buffer: CVPixelBuffer) -> UInt32 {
+        let value = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String
+        if value == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String { return 1 }
+        if value == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String { return 2 }
+        return 0
+    }
+
+    private func colorPrimaries(of buffer: CVPixelBuffer) -> UInt32 {
+        let value = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, nil) as? String
+        if value == kCVImageBufferColorPrimaries_P3_D65 as String { return 1 }
+        if value == kCVImageBufferColorPrimaries_ITU_R_2020 as String { return 2 }
+        return 0
     }
 
     private func handlePresentation(displayed: Bool, generation: Int) {
@@ -353,34 +382,39 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     }
 
     private func uniforms(for frame: Frame, view: MTKView) -> Uniforms {
-        let manual = ProjectionMath.orientation(yaw: settings.constrainedYaw, pitch: settings.constrainedPitch)
         let interface: UIInterfaceOrientation
         if #available(iOS 26, *), let scene = view.window?.windowScene {
             interface = scene.effectiveGeometry.interfaceOrientation
         } else {
             interface = view.window?.windowScene?.interfaceOrientation ?? .unknown
         }
-        let rawRotation = manual * motion.orientation(for: interface)
-        let rotation = settings.projection == .vr180 ? PanoramaHemisphere.inFront(rawRotation) : rawRotation
+        let aspect = Float(view.drawableSize.width / view.drawableSize.height)
+        let rotation = active
+            ? VRStateController.shared.rotation(settings: settings, interface: interface, owner: self, resetGeneration: resetGeneration,
+                                                viewportAspect: Double(aspect))
+            : ProjectionMath.orientation(yaw: settings.constrainedYaw, pitch: settings.constrainedPitch)
         let dimensions = SIMD2(Float(frame.color.texture.width), Float(frame.color.texture.height))
-        let eye = ProjectionMath.eyeTransform(layout: settings.stereo, eye: settings.eye)
+        let eye = ProjectionMath.eyeTransform(layout: settings.stereo, eye: settings.effectiveEye)
         let eyeSize = (dimensions * eye.scale).rounded(.down)
         let eyeOrigin = (dimensions * eye.offset).rounded(.up)
-        let aspect = Float(view.drawableSize.width / view.drawableSize.height)
         let scale: SIMD2<Float>
-        let projection: UInt32
+        let tangent = tan(Float(settings.constrainedFieldOfView * .pi / 360))
+        let projection = settings.projection.shaderValue
         if settings.projection == .flat {
             let videoAspect = settings.flatAspect(for: dimensions.x / dimensions.y)
             scale = SIMD2(max(1, aspect / videoAspect), max(1, videoAspect / aspect))
-            projection = 0
         } else {
-            let tangent = tan(Float(settings.constrainedFieldOfView * .pi / 360))
             scale = SIMD2(tangent * aspect, tangent)
-            projection = settings.projection == .vr180 ? 1 : 2
         }
         let colorFlags: UInt32 = (extendedRange ? 1 : 0) | (frame.linearP3 ? 2 : 0)
+        let headroom = extendedRange ? Float(view.window?.windowScene?.screen.currentEDRHeadroom ?? 1) : 1
         return Uniforms(rotation: rotation.vector, viewportScale: scale, eyeSize: simd_max(eyeSize, SIMD2(repeating: 1)),
                         eyeOrigin: eyeOrigin, projection: projection, colorFlags: colorFlags,
-                        ycbcrLevels: frame.conversion?.levels ?? .zero, ycbcrWeights: frame.conversion?.weights ?? .zero)
+                        ycbcrLevels: frame.conversion?.levels ?? .zero, ycbcrWeights: frame.conversion?.weights ?? .zero,
+                        geometry: SIMD4(aspect, tangent, dimensions.x, dimensions.y),
+                        optics: SIMD4(Float(settings.constrainedIPDShift), Float(settings.constrainedDistortionK1),
+                                      Float(settings.constrainedDistortionK2), max(1, headroom)),
+                        layout: SIMD4(settings.stereo.shaderValue, settings.packing.shaderValue, settings.eye.shaderValue, settings.renderFlags),
+                        appearance: SIMD4(settings.flatFill.shaderValue, frame.transfer, frame.primaries, 0))
     }
 }
