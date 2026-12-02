@@ -20,15 +20,12 @@ final class MPVVideoOutput: @unchecked Sendable {
         let height: Int
 
         init?(width: Int, height: Int) {
-            guard (1...16_384).contains(width), (1...16_384).contains(height),
-                  width * height <= 8_192 * 4_320 else { return nil }
-            self.width = width
-            self.height = height
-        }
-
-        var allocationThreshold: Int {
-            // Allow a displayed frame and its replacement. Larger RGB frames need a smaller pool.
-            min(4, max(2, (128 * 1_024 * 1_024) / (width * height * 4)))
+            guard width > 0, height > 0 else { return nil }
+            // Four BGRA surfaces accommodate the render worker, mailbox and Metal's two in-flight draws.
+            let scale = min(1, 4_096 / Double(max(width, height)),
+                            (Double(4_096 * 2_048) / (Double(width) * Double(height))).squareRoot())
+            self.width = scale == 1 ? width : max(2, Int(Double(width) * scale) / 2 * 2)
+            self.height = scale == 1 ? height : max(2, Int(Double(height) * scale) / 2 * 2)
         }
     }
 
@@ -52,12 +49,12 @@ final class MPVVideoOutput: @unchecked Sendable {
     private var context: OpaquePointer?
     private var size: Size?
     private var pool: CVPixelBufferPool?
-    private var poolObserver: NSObjectProtocol?
     private var allocationAttributes: CFDictionary?
     private var framePending = false
     private var seenRealFrame = false
     private var latestFrame: CVPixelBuffer?
     private var lastRenderFailure: RenderFailure?
+    private var poolDrops = 0
 
     init(handle: OpaquePointer) throws {
         let queue = DispatchQueue(label: "app.viewarc.mpv.video-output", qos: .userInitiated)
@@ -90,6 +87,7 @@ final class MPVVideoOutput: @unchecked Sendable {
     }
 
     var renderFailure: RenderFailure? { frameLock.withLock { lastRenderFailure } }
+    var skippedFrames: Int { frameLock.withLock { poolDrops } }
 
     func setSize(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
@@ -141,7 +139,7 @@ final class MPVVideoOutput: @unchecked Sendable {
         guard info.flags & UInt64(MPV_RENDER_FRAME_INFO_PRESENT.rawValue) != 0 else { return false }
         if info.flags & UInt64(MPV_RENDER_FRAME_INFO_REDRAW.rawValue) != 0 {
             // Acknowledge the VO's redraw request without handing a pre-video surface to Metal.
-            discardRedraw(from: context)
+            skipRendering(in: context)
             return false
         }
         // Set this before checking the size. A real paused frame can arrive while dimensions are still unknown.
@@ -149,14 +147,18 @@ final class MPVVideoOutput: @unchecked Sendable {
         return true
     }
 
-    private func discardRedraw(from context: OpaquePointer) {
+    private func skipRendering(in context: OpaquePointer) {
         var skip: Int32 = 1
+        var wait: Int32 = 0
         let status = withUnsafeMutablePointer(to: &skip) { skip in
-            var parameters = [
-                mpv_render_param(type: MPV_RENDER_PARAM_SKIP_RENDERING, data: UnsafeMutableRawPointer(skip)),
-                mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-            ]
-            return parameters.withUnsafeMutableBufferPointer { mpv_render_context_render(context, $0.baseAddress) }
+            withUnsafeMutablePointer(to: &wait) { wait in
+                var parameters = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_SKIP_RENDERING, data: UnsafeMutableRawPointer(skip)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: UnsafeMutableRawPointer(wait)),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+                ]
+                return parameters.withUnsafeMutableBufferPointer { mpv_render_context_render(context, $0.baseAddress) }
+            }
         }
         if status < 0 { recordFailure(.render, status: status) }
     }
@@ -179,24 +181,23 @@ final class MPVVideoOutput: @unchecked Sendable {
             return
         }
         self.pool = pool
-        allocationAttributes = [kCVPixelBufferPoolAllocationThresholdKey as String: newSize.allocationThreshold] as CFDictionary
-        poolObserver = NotificationCenter.default.addObserver(
-            forName: Notification.Name(kCVPixelBufferPoolFreeBufferNotification as String), object: pool, queue: nil
-        ) { [wakeSignal] _ in wakeSignal.signal() }
+        allocationAttributes = [kCVPixelBufferPoolAllocationThresholdKey as String: 4] as CFDictionary
     }
 
     private func renderPendingFrame() {
         guard framePending, let context, let size, let pool, let allocationAttributes else { return }
         var buffer: CVPixelBuffer?
-        var allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, allocationAttributes, &buffer)
-        if allocation == kCVReturnWouldExceedAllocationThreshold, discardPublishedFrame() {
-            // An older, unconsumed frame is the only allocation that can be reclaimed immediately.
-            allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, allocationAttributes, &buffer)
-        }
-        if allocation == kCVReturnWouldExceedAllocationThreshold { return }
+        let allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, allocationAttributes, &buffer)
         framePending = false
+        if allocation == kCVReturnWouldExceedAllocationThreshold {
+            // The VO is waiting for this frame. Keep the last output and acknowledge the missed render slot.
+            frameLock.withLock { poolDrops += 1 }
+            skipRendering(in: context)
+            return
+        }
         guard allocation == kCVReturnSuccess, let buffer else {
             recordFailure(.buffer, status: allocation == kCVReturnSuccess ? kCVReturnAllocationFailed : allocation)
+            skipRendering(in: context)
             return
         }
         guard render(context, into: buffer, size: size) else { return }
@@ -249,19 +250,10 @@ final class MPVVideoOutput: @unchecked Sendable {
         frameLock.withLock { lastRenderFailure = RenderFailure(stage: stage, status: status) }
     }
 
-    @discardableResult
-    private func discardPublishedFrame() -> Bool {
-        // Release outside the lock so free-buffer notifications can run without lock dependencies.
-        let discarded = takeFrame()
-        return discarded != nil
-    }
-
     private func releasePool() {
-        if let poolObserver { NotificationCenter.default.removeObserver(poolObserver) }
-        poolObserver = nil
         pool = nil
         allocationAttributes = nil
-        discardPublishedFrame()
+        _ = takeFrame()
     }
 
     private func releaseResources() {

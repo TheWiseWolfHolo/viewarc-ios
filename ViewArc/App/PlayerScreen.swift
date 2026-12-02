@@ -29,7 +29,9 @@ struct PlayerScreen: View {
                 }
                 .accessibilityHidden(true)
 
-            if controller.status == .loading || controller.status == .buffering {
+            if controller.isSeekingMPV {
+                ProgressView().tint(.white).accessibilityLabel("正在跳转")
+            } else if controller.status == .loading || controller.status == .buffering {
                 ProgressView().tint(.white).accessibilityLabel("正在缓冲")
             } else if controller.isPlaying, controller.awaitingFirstVideoFrame {
                 ProgressView().tint(.white).accessibilityLabel("正在准备视频画面")
@@ -166,18 +168,22 @@ struct PlayerScreen: View {
 
     private var transport: some View {
         VStack(spacing: 1) {
+            if let issue = controller.seekIssue, controller.status != .failed {
+                Text(issue).font(.footnote).foregroundStyle(.secondary)
+            }
             if controller.duration > 0 {
-                Slider(value: $draggedPosition.orValue(controller.position), in: 0...controller.duration) { editing in
+                Slider(value: $draggedPosition.orValue(controller.sliderPosition), in: 0...controller.duration) { editing in
                     if editing {
-                        draggedPosition = draggedPosition ?? controller.position
+                        draggedPosition = draggedPosition ?? controller.sliderPosition
                     } else if let position = draggedPosition {
                         seek(to: position)
                         draggedPosition = nil
                         setControls(true)
                     }
                 }
+                .disabled(!controller.canSeek)
                 .accessibilityLabel("播放进度")
-                .accessibilityValue(formatTime(draggedPosition ?? controller.position))
+                .accessibilityValue(formatTime(draggedPosition ?? controller.sliderPosition))
                 .accessibilityAdjustableAction { direction in
                     switch direction {
                     case .increment: skip(10)
@@ -186,7 +192,7 @@ struct PlayerScreen: View {
                     }
                 }
                 HStack {
-                    Text(formatTime(draggedPosition ?? controller.position))
+                    Text(formatTime(draggedPosition ?? controller.sliderPosition))
                     Spacer()
                     Text(formatTime(controller.duration))
                 }
@@ -333,7 +339,7 @@ struct PlayerScreen: View {
     }
 
     private func skip(_ delta: Double) {
-        seek(to: max(0, controller.position + delta))
+        seek(to: max(0, controller.sliderPosition + delta))
     }
 
     private func seek(to position: Double) {

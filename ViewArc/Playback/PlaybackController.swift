@@ -35,9 +35,23 @@ final class PlaybackController {
     private var mpvErrorCode: Int32?
     private var mpvUsesHardware = false
     private var mpvDroppedFrames: Int64?
+    private var mpvOutputPoolDrops = 0
     private var mpvRenderFailure: MPVVideoOutput.RenderFailure?
+    private var mpvDecodedSize: String?
+    private var mpvPaused = true
+    private var mpvBuffering = false
+    private var mpvCanSeek = false
+    private var mpvSeekError: Int32?
+    private(set) var isSeekingMPV = false
+    var seekIssue: String? { mpvSeekError == nil ? nil : "未能跳到所选进度。" }
+    private var mpvSeekTarget: Double?
     private var panoramaDiagnostics: PanoramaSurfaceDiagnostics?
     private(set) var position: Double = 0
+    var sliderPosition: Double { mpvSeekTarget ?? position }
+    var canSeek: Bool {
+        if status == .ended { return true }
+        return (status == .ready || status == .buffering) && (!isExternalPlayback || mpvCanSeek)
+    }
     private(set) var duration: Double = 0
     private(set) var bufferedPosition: Double = 0
     private(set) var rate: Float = 1
@@ -174,7 +188,13 @@ final class PlaybackController {
         mpvErrorCode = nil
         mpvUsesHardware = false
         mpvDroppedFrames = nil
+        mpvOutputPoolDrops = 0
         mpvRenderFailure = nil
+        mpvDecodedSize = nil
+        mpvPaused = true
+        mpvBuffering = false
+        mpvCanSeek = false
+        mpvSeekError = nil
         panoramaDiagnostics = nil
         itemReachedReady = false
         position = resume.isFinite ? max(0, resume) : 0
@@ -438,8 +458,17 @@ final class PlaybackController {
             return
         }
         if let seconds = snapshot.duration, seconds > 0 { duration = seconds }
-        if let seconds = snapshot.position, !snapshot.seeking { position = max(0, seconds) }
-        bufferedPosition = position + max(0, snapshot.cacheDuration)
+        if let seconds = snapshot.position, !snapshot.seeking || snapshot.seekCompleted { position = max(0, seconds) }
+        mpvPaused = snapshot.paused
+        mpvBuffering = snapshot.buffering
+        mpvCanSeek = snapshot.canSeek
+        isSeekingMPV = snapshot.loaded && snapshot.seeking
+        bufferedPosition = position + (isSeekingMPV ? 0 : max(0, snapshot.cacheDuration))
+        if snapshot.seekCompleted || snapshot.seekError != nil {
+            mpvSeekTarget = nil
+            if let relay { captureRelayEvidence(from: relay) }
+        }
+        if let code = snapshot.seekError { mpvSeekError = code }
         if snapshot.ended {
             if duration > 0 { position = duration }
             status = .ended
@@ -472,7 +501,11 @@ final class PlaybackController {
         videoTrackCount = snapshot.videoTrackCount
         mpvUsesHardware = snapshot.hardwareDecode
         mpvDroppedFrames = snapshot.droppedFrames
+        mpvOutputPoolDrops = snapshot.outputPoolDrops
         mpvRenderFailure = snapshot.renderFailure
+        if let width = snapshot.decodedWidth, let height = snapshot.decodedHeight, width > 0, height > 0 {
+            mpvDecodedSize = "\(width) × \(height)"
+        }
         if let stereo = snapshot.stereo, automaticVRFormat.stereo != stereo {
             automaticVRFormat.stereo = stereo
             automaticVRFormat.packing = .automatic
@@ -488,7 +521,7 @@ final class PlaybackController {
                 finishPanoramaWithFailure(.noFrame)
             }
         }
-        if didReportStart, currentTrackSelection() != lastReportedTracks
+        if didReportStart, mpvSeekTarget == nil, snapshot.seekCompleted || currentTrackSelection() != lastReportedTracks
             || (isPlaying && ProcessInfo.processInfo.systemUptime - lastReport >= 10) { sendProgress() }
     }
 
@@ -497,6 +530,8 @@ final class PlaybackController {
         mpvMonitor = nil
         mpvPlayback?.close()
         mpvPlayback = nil
+        mpvSeekTarget = nil
+        isSeekingMPV = false
     }
 
     private func sendProgress() {
@@ -550,7 +585,7 @@ final class PlaybackController {
     func skip(_ seconds: Double) { seek(to: position + seconds) }
 
     func seek(to seconds: Double) {
-        guard status == .ready || status == .buffering else { return }
+        guard canSeek, status != .ended else { return }
         seekInternal(to: seconds) { [weak self] in
             guard let self else { return }
             if self.didReportStart { self.sendProgress() }
@@ -562,11 +597,15 @@ final class PlaybackController {
         guard seconds.isFinite else { return }
         let target = duration > 0 ? min(duration, max(0, seconds)) : max(0, seconds)
         if let mpvPlayback {
+            let result = mpvPlayback.seek(to: target)
+            mpvSeekError = result < 0 ? result : nil
+            guard result >= 0 else { return }
             frameDeadline.reset()
             subtitleText = ""
-            position = target
-            mpvPlayback.seek(to: target)
-            then()
+            bufferedPosition = position
+            mpvSeekTarget = target
+            isSeekingMPV = true
+            if let relay { captureRelayEvidence(from: relay) }
             return
         }
         seekGeneration += 1
@@ -576,12 +615,12 @@ final class PlaybackController {
         frameDeadline.reset()
         subtitleText = ""
         position = target
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor in
                 guard let self, revision == self.seekGeneration, transport == self.transportGeneration else { return }
                 self.seeking = false
                 self.updateTiming(self.player.currentTime().seconds)
-                then()
+                if finished || !self.didReportStart { then() }
             }
         }
     }
@@ -1049,8 +1088,8 @@ final class PlaybackController {
             "ViewArc 构建 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知")",
             "播放方式 \(currentInput.map { String(describing: $0.route.mode) } ?? "未知")",
             "播放引擎 \(isExternalPlayback ? "mpv" : "AVPlayer")",
-            "画面 \(width) × \(height)",
-            "缓冲 \(String(format: "%.1f", max(0, bufferedPosition - position))) 秒",
+            "渲染画面 \(width) × \(height)",
+            "\(isExternalPlayback ? "mpv 估计包缓冲" : "缓冲") \(String(format: "%.1f", max(0, bufferedPosition - position))) 秒",
             "硬件解码能力 \(hardware)"
         ]
         if let failurePhase { lines.append("失败阶段 \(failurePhase.rawValue)") }
@@ -1065,7 +1104,7 @@ final class PlaybackController {
             let knownCodecs: Set<String> = ["h264", "hevc", "h265", "av1", "vp9", "mpeg4", "mpeg2video"]
             if let codec = stream.codec?.lowercased(), knownCodecs.contains(codec) { lines.append("源视频编码 \(codec)") }
             if let width = stream.width, let height = stream.height, width > 0, height > 0 {
-                lines.append("源分辨率 \(width) × \(height)")
+                lines.append("Jellyfin 标记分辨率 \(width) × \(height)")
             }
             if let depth = stream.bitDepth, (8...16).contains(depth) { lines.append("源视频位深 \(depth) bit") }
         }
@@ -1080,8 +1119,19 @@ final class PlaybackController {
         }
         if let renderingError { lines.append("全景画面 \(renderingError)") }
         if isExternalPlayback {
+            let activity: String
+            if status == .failed { activity = "播放失败" }
+            else if status == .ended { activity = "播放结束" }
+            else if status == .loading { activity = "正在打开" }
+            else if isSeekingMPV { activity = "正在跳转" }
+            else if mpvBuffering { activity = "正在缓冲" }
+            else { activity = mpvPaused ? "已暂停" : "播放中" }
+            lines.append("mpv 状态 \(activity) · 位置 \(String(format: "%.1f", position)) 秒")
+            if let mpvDecodedSize { lines.append("mpv 解码尺寸 \(mpvDecodedSize)") }
             lines.append("mpv 画面 \(panoramaDiagnostics?.displayed == true ? "已呈现" : "未呈现") · \(mpvUsesHardware ? "VideoToolbox" : "未报告硬解")")
-            if let mpvDroppedFrames, mpvDroppedFrames >= 0 { lines.append("mpv 丢帧 \(mpvDroppedFrames)") }
+            if let mpvDroppedFrames, mpvDroppedFrames >= 0 { lines.append("mpv 视频输出累计丢帧 \(mpvDroppedFrames)") }
+            if mpvOutputPoolDrops > 0 { lines.append("画面缓冲区满时跳过 \(mpvOutputPoolDrops) 帧") }
+            if let mpvSeekError { lines.append("mpv 跳转错误 \(mpvSeekError)") }
             if let mpvErrorCode { lines.append("mpv 错误 \(mpvErrorCode)") }
             if let mpvRenderFailure { lines.append("mpv 帧输出 \(mpvRenderFailure.stage.rawValue) \(mpvRenderFailure.status)") }
             if switchedFromNative { lines.append("原片 已从 AVPlayer 切换至 mpv") }

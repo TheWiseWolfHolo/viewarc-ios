@@ -70,6 +70,6 @@ xcodebuild -exportArchive -archivePath "$PWD/build/ViewArc.xcarchive" \
 
 ## 私有仓库的 macOS 工作流
 
-构建 5 的源码、构建记录和签名测试产物在私有仓库和获准的签名环境内交接。交接时附固定依赖清单和实际导出记录。 [第三方组件与许可证](THIRD-PARTY.md)
+源码、构建记录和签名产物在私有仓库和获准的签名环境内交接。交接时附固定依赖清单和实际导出记录。 [第三方组件与许可证](THIRD-PARTY.md)
 
 `.github/workflows/macos.yml` 使用 `macos-26`。需要单独运行自动测试时，可在 Actions 页手动启动 **Xcode unsigned build and tests**。它运行上述脚本，使用 runner 自带的 iPhone 与 iPad 模拟器和只读仓库权限。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
