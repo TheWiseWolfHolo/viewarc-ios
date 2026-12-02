@@ -22,7 +22,7 @@ final class RelayTransfer: @unchecked Sendable {
     private let onFailure: @Sendable (RelayPlaybackFailure) -> Void
     private let onMilestone: (MediaRelay.Milestone) -> Void
     private let finished: () -> Void
-    private var task: RelayUpstream.ActiveRequest?
+    private(set) var task: RelayUpstream.ActiveRequest?
     private var responseURL: URL?
     private var headerBytes = Data()
     private var playlist: Data?
@@ -99,11 +99,17 @@ final class RelayTransfer: @unchecked Sendable {
     func cancel() {
         guard !closed else { return }
         closed = true
-        if let task { upstream.cancel(task) }
-        task = nil
+        cancelUpstream()
         connection.stateUpdateHandler = nil
         connection.cancel()
         finished()
+    }
+
+    private func cancelUpstream() {
+        guard let task else { return }
+        self.task = nil
+        suspended = false
+        upstream.cancel(task)
     }
 
     private func receiveHeader() {
@@ -114,6 +120,7 @@ final class RelayTransfer: @unchecked Sendable {
                 self.cancel()
                 return
             }
+            if complete { self.cancel(); return }
             if let data { self.headerBytes.append(data) }
             if self.headerBytes.count > 16 * 1024 { self.rejectLocal(431); return }
             if let end = self.headerBytes.range(of: Data([13, 10, 13, 10])) {
@@ -124,10 +131,21 @@ final class RelayTransfer: @unchecked Sendable {
                 }
                 self.headerBytes.removeAll()
                 self.handleRequest(text)
-            } else if complete {
-                self.cancel()
             } else {
                 self.receiveHeader()
+            }
+        }
+    }
+
+    private func watchClientInput() {
+        // The loopback protocol accepts one request with no body per connection.
+        // Read EOF independently of upstream progress or back-pressure on local writes.
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] data, _, complete, error in
+            guard let self, !self.closed else { return }
+            if complete || error != nil || data?.isEmpty == false {
+                self.cancel()
+            } else {
+                self.watchClientInput()
             }
         }
     }
@@ -173,6 +191,7 @@ final class RelayTransfer: @unchecked Sendable {
         didStartRequest = true
         onMilestone(.requested)
         task = upstream.start(makeRequest(remote), for: self)
+        watchClientInput()
     }
 
     private func makeRequest(_ url: URL) -> URLRequest {
@@ -365,6 +384,7 @@ final class RelayTransfer: @unchecked Sendable {
 
     func completed(_ error: Error?) {
         task = nil
+        suspended = false
         guard !closed, !closing else { return }
         if let error {
             if !rejectedRedirect {
@@ -485,7 +505,7 @@ final class RelayTransfer: @unchecked Sendable {
         guard !closing, !closed else { return }
         if !sentHeader { sendHeader(status: status, headers: ["Content-Length": "0"]) }
         finishResponse()
-        task?.task.cancel()
+        cancelUpstream()
     }
 
     private func finishResponse() {
@@ -494,9 +514,7 @@ final class RelayTransfer: @unchecked Sendable {
                         completion: .contentProcessed { [weak self] error in
             guard let self, !self.closed else { return }
             if error != nil { self.cancel(); return }
-            self.connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
-                self?.cancel()
-            }
+            if !self.didStartRequest { self.watchClientInput() }
             self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.cancel() }
         })
     }
