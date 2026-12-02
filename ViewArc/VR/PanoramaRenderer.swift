@@ -207,10 +207,15 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         encoder.endEncoding()
         let generation = outputGeneration
         if frame?.generation == generation, consecutiveFrameFailures == 0, !hasDisplayedFrame || reportedIssue != nil {
+#if targetEnvironment(simulator)
+            // Simulator SDK lacks CAMetalDrawable.addPresentedHandler; assume the present lands.
+            handlePresentation(displayed: true, generation: generation)
+#else
             drawable.addPresentedHandler { [weak self] drawable in
                 let displayed = drawable.presentedTime > 0
                 Task { @MainActor in self?.handlePresentation(displayed: displayed, generation: generation) }
             }
+#endif
         }
         command.present(drawable)
         command.addCompletedHandler { [weak self, frame, inFlight] command in
