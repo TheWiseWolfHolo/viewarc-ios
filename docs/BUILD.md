@@ -1,10 +1,29 @@
-# 构建、签名和 IPA 导出
+# 构建与无签名 IPA 打包
 
 构建主机使用支持所选 Xcode 的 macOS。最低工具链为 Xcode 26.0、Swift 6.2、iOS 26.0 SDK，对应 macOS 15.6 起。较新的 Xcode 可能需要更新的 macOS。App 的部署目标为 iOS / iPadOS 18.0。核心包使用 Swift 6 语言模式，App 与宿主测试使用 Swift 5 语言模式并开启 `targeted` 并发检查。 [Apple Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)
 
 仓库包含完整的 `.xcodeproj`、共享方案、资源与本地 SwiftPM 包。应用链接本地 `Packages/ViewArcCore` 和 `MPVKit` 1.0.0。Xcode 首次解析时需要访问 GitHub 仓库及该版本的发布资产。共享 `Package.resolved` 固定源码提交，SwiftPM 按上游清单的校验和验证下载的 XCFramework。首次解析可以更新锁文件格式，须保留原有版本和提交。无需安装 XcodeGen、CocoaPods 或 Homebrew 包。 [依赖与校验和](THIRD-PARTY.md)
 
-交付签名 IPA 时，直接执行下文的签名、归档与导出。测试由用户安排。真实片源的播放验收由用户在自己的设备上进行。
+## 交付无签名 IPA
+
+打包交接只需编译设备版 Release，并把 `ViewArc.app` 放入 IPA 的 `Payload` 目录。用户自行签名、安装和验收。选定 Xcode 后，在仓库根目录执行：
+
+```bash
+xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
+  -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build/DerivedData" \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+构建成功后，将 `.app` 打包成 `build/ViewArc-unsigned.ipa`：
+
+```bash
+stage="$(mktemp -d "${TMPDIR:-/tmp}/viewarc-ipa.XXXXXXXX")" &&
+  mkdir "$stage/Payload" &&
+  ditto "$PWD/build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app" "$stage/Payload/ViewArc.app" &&
+  ditto -c -k --keepParent "$stage/Payload" "$PWD/build/ViewArc-unsigned.ipa"
+```
+
+交付 IPA 时附上实际提交哈希与包内 `CFBundleVersion`。测试由用户另外安排。
 
 ## 按需运行无签名构建与自动测试
 
@@ -46,30 +65,10 @@ xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-脚本写入 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app`，以及分别标记 `iPhone`、`iPad` 或 `explicit` 的 `build/ViewArc-*.xcresult`。无签名 `.app` 可用于检查设备架构、资源和链接结果，真机安装需要下述签名步骤。可读取构建产物的 `Info.plist` 核对设备族 `UIDeviceFamily` 包含 `1` 和 `2`，`MinimumOSVersion` 为 `18.0`。若链接的是静态库，`otool -L` 只列动态依赖，`Libmpv` 的链接结果以 App 的编译与宿主测试为准。
-
-## 签名、归档与导出
-
-在有权使用证书和描述文件的环境执行。签名材料由构建机钥匙串和 Xcode 管理。设备调试、已登记设备分发和 App Store Connect 分别需要对应证书和 Provisioning Profile。先确认团队拥有 `app.viewarc.ios`，如需使用自己的 Bundle ID，在 Xcode 或签名命令中指定，App ID 和 profile 必须匹配。同一通用 IPA 可安装于 iPhone 和 iPad。个人开发或已登记设备分发要确认每台受测 iPhone 和 iPad 的 UDID 均已包含在 profile 中。
-
-- 图形界面打开 `ViewArc.xcodeproj`，选择 ViewArc 的 Signing & Capabilities，确认团队、Bundle ID 和签名方式。目标选 Any iOS Device，执行 **Product > Archive**，再从 Organizer 选择对应分发方式并导出 IPA。
-- 命令行可以通过团队和 Bundle ID 环境变量归档。命令行执行前，本机已导入证书与描述文件，或已在 Xcode 登录并配置自动签名。需要 Xcode 联网更新签名资产时，可在受信机器上的归档命令追加 `-allowProvisioningUpdates`。
-
-```bash
-: "${VIEWARC_TEAM:?Set the Apple Developer Team ID}"
-: "${VIEWARC_BUNDLE_ID:=app.viewarc.ios}"
-xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
-  -destination 'generic/platform=iOS' -archivePath "$PWD/build/ViewArc.xcarchive" \
-  CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM="$VIEWARC_TEAM" \
-  PRODUCT_BUNDLE_IDENTIFIER="$VIEWARC_BUNDLE_ID" archive
-xcodebuild -exportArchive -archivePath "$PWD/build/ViewArc.xcarchive" \
-  -exportPath "$PWD/build/export" -exportOptionsPlist "$PWD/ExportOptions.local.plist"
-```
-
-`ExportOptions.local.plist` 可复用 Organizer 导出时生成的配置。也可根据本机 `xcodebuild -help` 配置 `method`、`teamID` 和 `signingStyle`。例如已登记设备分发使用 `release-testing`，通过开发签名调试使用 `debugging`，手动签名需补上 Bundle ID 对应的 `provisioningProfiles`。正式导出后核对 `build/export` 中的 IPA、归档签名及设备 profile，确认安装后再记录真机结果。
+脚本写入 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app`，以及分别标记 `iPhone`、`iPad` 或 `explicit` 的 `build/ViewArc-*.xcresult`。可读取构建产物的 `Info.plist` 核对设备族 `UIDeviceFamily` 包含 `1` 和 `2`，`MinimumOSVersion` 为 `18.0`。
 
 ## 私有仓库的 macOS 工作流
 
-源码、构建记录和签名产物在私有仓库和获准的签名环境内交接。交接时附固定依赖清单和实际导出记录。 [第三方组件与许可证](THIRD-PARTY.md)
+源码、构建记录和无签名产物在私有仓库和获准的构建环境内交接。 [第三方组件与许可证](THIRD-PARTY.md)
 
 `.github/workflows/macos.yml` 使用 `macos-26`。需要单独运行自动测试时，可在 Actions 页手动启动 **Xcode unsigned build and tests**。它运行上述脚本，使用 runner 自带的 iPhone 与 iPad 模拟器和只读仓库权限。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)

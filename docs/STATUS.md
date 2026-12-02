@@ -9,8 +9,8 @@
 | 源码 | SwiftUI、Jellyfin 本地包、AVFoundation、libmpv、Metal 和回环串流已完成当前修订。 |
 | Windows 源码查阅 | 已核对 MPVKit 1.0.0 的 GPU 上下文和 mpv 0.41.0 的硬解表面导入源码。 |
 | Swift 单测 | 已补跳转事件、着色器资源与参数、Jellyfin 标签与布局、中继暂停任务取消用例。尚未执行。 |
-| Xcode 实际编译 | 构建 7 待 macOS 签名归档。 |
-| 真机安装和功能 | IPA 由用户在自己的 iPhone 或 iPad 上安装和验证。 |
+| Xcode 实际编译 | `92e613f` 的首次编译报硬解格式诊断的可选值错误。已显式解包，待重新无签名编译。 |
+| 真机安装和功能 | 交付无签名 IPA，由用户自行签名、安装和验证。 |
 | 人工体验 | 待按 [人工验收清单](DEVICE-ACCEPTANCE.md) 走查。iPad 单列 18.x、26.x 的窗口表现和真机功能。 |
 
 ## 验证边界
@@ -22,4 +22,4 @@
 - mpv 使用 VideoToolbox 表面导入和 Vulkan／MoltenVK 的 GPU 呈现。实际支持的 HEVC 档次、NV12／P010、HDR、8192 × 4096 持续 60 fps、关键帧恢复耗时和窗口缩放需在目标 iPhone、iPad 上确认。硬件配置不支持指定片源时，mpv 直放报告失败。远程直放的落点受关键帧间隔影响。 [mpv 表面导入](https://github.com/mpv-player/mpv/blob/v0.41.0/video/out/hwdec/hwdec_vt_pl.m)
 - 手机头显的双目同屏、瞳距及镜片畸变、双鱼眼和 Cubemap 当前未实现。WebDAV、Files、SMB、Emby 未接入。目录和详情使用账户隔离的内存快照，图片使用有容量和寿命上限的本机缓存。视频本体按需读取。
 - 需要服务端预先打开的直播流、DVD／Blu-ray／ISO 直放当前未接入。移除账号会删除本机凭据，服务端 Token 由 Jellyfin 账号管理。
-- 签名归档按 [IPA 导出说明](BUILD.md) 执行。Jellyfin／OpenList／115 连接、真实片源和设备表现由用户验收。
+- 按 [无签名 IPA 打包说明](BUILD.md) 交付。Jellyfin／OpenList／115 连接、真实片源和设备表现由用户验收。

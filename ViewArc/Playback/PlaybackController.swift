@@ -1156,9 +1156,10 @@ final class PlaybackController {
             else { activity = mpvPaused ? "已暂停" : "播放中" }
             lines.append("mpv 状态 \(activity) · 位置 \(String(format: "%.1f", position)) 秒")
             if let mpvDecodedSize { lines.append("mpv 解码尺寸 \(mpvDecodedSize)") }
-            let format = ["nv12", "p010", "p010le", "p010be"].first { $0 == mpvHardwareFormat }
             lines.append("mpv GPU 输出 Vulkan / MoltenVK · \(mpvSurfaceSize == nil ? "未确认呈现" : "已呈现") · \(mpvUsesHardware ? "VideoToolbox" : "未报告硬解")")
-            if let format { lines.append("硬解表面格式 \(format.uppercased())") }
+            if let format = mpvHardwareFormat, ["nv12", "p010", "p010le", "p010be"].contains(format) {
+                lines.append("硬解表面格式 \(format.uppercased())")
+            }
             if let mpvDroppedFrames, mpvDroppedFrames >= 0 { lines.append("mpv 视频输出累计丢帧 \(mpvDroppedFrames)") }
             if let mpvSeekError { lines.append("mpv 跳转错误 \(mpvSeekError)") }
             if let mpvErrorCode { lines.append("mpv 错误 \(mpvErrorCode)") }

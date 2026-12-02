@@ -4,7 +4,7 @@ ViewArc 是面向自有 Jellyfin 服务器的原生 iPhone 和 iPad 播放器。
 
 ## 开发入口
 
-- [构建、签名和 IPA 导出](docs/BUILD.md)
+- [无签名 IPA 打包](docs/BUILD.md)
 - [人工验收清单](docs/DEVICE-ACCEPTANCE.md)
 - [当前实现和验证边界](docs/STATUS.md)
 - [技术调研及架构决策](docs/TECHNICAL-RESEARCH.md)
