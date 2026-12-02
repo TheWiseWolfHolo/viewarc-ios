@@ -1,0 +1,180 @@
+import Foundation
+import Observation
+
+@MainActor @Observable
+final class AITranslationProfileSync {
+    enum Action {
+        case reconcile, upload, download
+    }
+
+    enum Status: Equatable {
+        case firstChoice, ready, conflict, error(String)
+
+        var title: String {
+            switch self {
+            case .firstChoice: "请选择首次同步要使用的配置。"
+            case .ready: "上次同步成功。"
+            case .conflict: "两边的配置有不同改动，请选择要保留的版本。"
+            case .error(let reason): reason
+            }
+        }
+    }
+
+    private struct Link: Codable {
+        var destination: AITranslationSyncDestination
+        var sharedRevision: String?
+        var automatic = false
+    }
+
+    static let shared = AITranslationProfileSync()
+    private static let storageKey = "viewarc.ai-profile-sync.v1"
+    private let transport = AITranslationSyncTransport()
+    private var link: Link?
+    private(set) var busy = false
+    private(set) var status: Status = .firstChoice
+    private(set) var appliedVersion: UInt64 = 0
+    private(set) var preferenceVersion: UInt64 = 0
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let stored = try? JSONDecoder().decode(Link.self, from: data) {
+            link = stored
+            status = stored.sharedRevision == nil ? .firstChoice : .ready
+        }
+    }
+
+    var destination: AITranslationSyncDestination? { link?.destination }
+    var hasSharedVersion: Bool { link?.sharedRevision != nil }
+    var isAutomatic: Bool { link?.automatic == true }
+    var shouldWatch: Bool { isAutomatic && hasSharedVersion && status != .conflict }
+
+    func setAutomatic(_ value: Bool) {
+        guard !busy, hasSharedVersion else { return }
+        link?.automatic = value
+        persistLink()
+    }
+
+    func preferencesDidChange() { preferenceVersion &+= 1 }
+
+    func linkFiles(_ folder: URL) async {
+        guard !busy, link == nil else { return }
+        busy = true
+        defer { busy = false }
+        do { replaceLink(.files(bookmark: try await transport.bookmark(for: folder))) }
+        catch { report(error) }
+    }
+
+    func linkWebDAV(address: String, username: String, password: String) async -> Bool {
+        guard !busy, link == nil else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            let url = try await transport.connectWebDAV(address: address, username: username, password: password)
+            replaceLink(.webDAV(url))
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    func unlink() async {
+        guard !busy, let link else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await transport.removeCredentials(for: link.destination)
+            self.link = nil
+            status = .firstChoice
+            persistLink()
+        } catch { report(error) }
+    }
+
+    func synchronize(_ action: Action) async {
+        guard !busy, let link else { return }
+        if case .reconcile = action, link.sharedRevision == nil { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try Task.checkCancellation()
+            let starting = AITranslationPreferences.load()
+            let remote = try await transport.read(link.destination)
+            try Task.checkCancellation()
+            let remotePreferences = try remote.map { try AITranslationProfile.decode($0.data) }
+            let remoteRevision = try remotePreferences.map(Self.revision)
+
+            switch action {
+            case .download:
+                guard let remotePreferences, let remoteRevision else { throw AITranslationSyncFailure.missing }
+                try apply(remotePreferences, replacing: starting, revision: remoteRevision)
+            case .upload:
+                let localData = try AITranslationProfile.encode(starting)
+                let localRevision = AITranslationSyncTransport.fingerprint(localData)
+                if localRevision != remoteRevision {
+                    try await transport.write(localData, to: link.destination, replacing: remote)
+                }
+                didSynchronize(revision: localRevision)
+            case .reconcile:
+                guard let sharedRevision = link.sharedRevision else { return }
+                guard let remotePreferences, let remoteRevision else { throw AITranslationSyncFailure.changed }
+                let localData = try AITranslationProfile.encode(starting)
+                let localRevision = AITranslationSyncTransport.fingerprint(localData)
+                if localRevision == remoteRevision {
+                    didSynchronize(revision: localRevision)
+                } else if localRevision == sharedRevision {
+                    try apply(remotePreferences, replacing: starting, revision: remoteRevision)
+                } else if remoteRevision == sharedRevision {
+                    try await transport.write(localData, to: link.destination, replacing: remote)
+                    didSynchronize(revision: localRevision)
+                } else {
+                    status = .conflict
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled { report(error) }
+        }
+    }
+
+    private func replaceLink(_ destination: AITranslationSyncDestination) {
+        link = Link(destination: destination)
+        status = .firstChoice
+        persistLink()
+    }
+
+    private func apply(_ next: AITranslationPreferences, replacing previous: AITranslationPreferences, revision: String) throws {
+        guard AITranslationPreferences.load() == previous else { throw AITranslationSyncFailure.changed }
+        if next != previous {
+            next.save()
+            appliedVersion &+= 1
+        }
+        didSynchronize(revision: revision)
+    }
+
+    private func didSynchronize(revision: String) {
+        if link?.sharedRevision != revision {
+            link?.sharedRevision = revision
+            persistLink()
+        }
+        status = .ready
+    }
+
+    private static func revision(_ preferences: AITranslationPreferences) throws -> String {
+        AITranslationSyncTransport.fingerprint(try AITranslationProfile.encode(preferences))
+    }
+
+    private func persistLink() {
+        if let link, let data = try? JSONEncoder().encode(link) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.storageKey)
+        }
+    }
+
+    private func report(_ error: any Error) {
+        let failure = (error as? AITranslationSyncFailure) ?? .profile
+        if case .changed = failure { status = .conflict }
+        else { status = .error(failure.localizedDescription) }
+    }
+}

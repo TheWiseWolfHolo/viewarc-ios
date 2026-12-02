@@ -32,6 +32,16 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
             case .liveGemini: "Gemini Live 接口"
             }
         }
+
+        var requestScope: TranslationRequestScope {
+            switch self {
+            case .directGemini: .directGemini
+            case .directOpenAI: .directOpenAI
+            case .speechRecognition: .speechRecognition
+            case .textTranslation: .textTranslation
+            case .liveGemini: .liveGemini
+            }
+        }
     }
 
     struct Endpoint: Codable, Equatable, Sendable {
@@ -71,6 +81,13 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
     var dubbing = false
     var liveVoiceName: String?
     var originalAudioGain = 0.2
+    var requestOptions: [String: TranslationRequestOptions]?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, directProtocol, geminiDirect, openAIDirect, speechRecognition, textTranslation, geminiLive
+        case targetLanguage, bilingual, skipSilence, includeMediaVocabulary, dubbing, liveVoiceName, originalAudioGain
+        case requestOptions
+    }
 
     var slots: [Slot] {
         switch mode {
@@ -121,6 +138,17 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
         if let data = try? JSONEncoder().encode(stored) { UserDefaults.standard.set(data, forKey: Self.persistenceKey) }
     }
 
+    func requestOptions(for slot: Slot) -> TranslationRequestOptions {
+        requestOptions?[slot.rawValue] ?? .defaultOptions
+    }
+
+    mutating func setRequestOptions(_ options: TranslationRequestOptions, for slot: Slot) throws {
+        var overrides = requestOptions ?? [:]
+        let safe = try options.validated(for: slot.requestScope)
+        overrides[slot.rawValue] = safe.isEmpty ? nil : safe
+        requestOptions = overrides.isEmpty ? nil : overrides
+    }
+
     func languageCode() throws -> String {
         let value = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         let segments = value.split(separator: "-", omittingEmptySubsequences: false)
@@ -138,15 +166,21 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
         case .direct:
             let slot: Slot = directProtocol == .gemini ? .directGemini : .directOpenAI
             let endpoint = try await resolved(slot)
-            return .rest(DirectAudioTranslationProvider(endpoint: endpoint, protocolKind: directProtocol == .gemini ? .gemini : .openAI))
+            let provider = DirectAudioTranslationProvider(endpoint: endpoint, protocolKind: directProtocol == .gemini ? .gemini : .openAI,
+                                                          options: requestOptions(for: slot))
+            return .rest(provider)
         case .twoStage:
             let asr = try await resolved(.speechRecognition)
             let translator = try await resolved(.textTranslation)
-            return .rest(TwoStageTranslationProvider(asr: asr, translator: translator))
+            let provider = TwoStageTranslationProvider(asr: asr, translator: translator,
+                                                       asrOptions: requestOptions(for: .speechRecognition),
+                                                       translationOptions: requestOptions(for: .textTranslation))
+            return .rest(provider)
         case .live:
             let endpoint = try await resolved(.liveGemini)
             return .geminiLive(GeminiLiveTranslateProvider(endpoint: endpoint, targetLanguage: try languageCode(),
-                                                           voiceName: liveVoiceName, vocabulary: vocabulary))
+                                                           voiceName: liveVoiceName, vocabulary: vocabulary,
+                                                           options: requestOptions(for: .liveGemini)))
         }
     }
 
@@ -161,12 +195,20 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
     private func resolved(_ slot: Slot) async throws -> LiveTranslationEndpoint {
         let selected = self[slot]
         let address = try selected.validatedAddress(allowWebSocket: slot == .liveGemini)
-        let model = selected.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !model.isEmpty, model.utf8.count <= 128 else { throw AITranslationConfigurationError.invalidModel }
+        let model = try Self.validatedModel(selected.model)
         guard let key = try await AITranslationKeychain.shared.key(for: slot, at: address) else {
             throw AITranslationConfigurationError.missingKey
         }
         return LiveTranslationEndpoint(baseURL: address, model: model, apiKey: key)
+    }
+
+    static func validatedModel(_ value: String) throws -> String {
+        let model = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty, model.utf8.count <= 128,
+              !model.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw AITranslationConfigurationError.invalidModel
+        }
+        return model
     }
 }
 

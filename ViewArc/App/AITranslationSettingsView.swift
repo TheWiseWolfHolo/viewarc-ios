@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import ViewArcPlaybackCore
 
 struct AITranslationSettingsView: View {
@@ -9,6 +10,10 @@ struct AITranslationSettingsView: View {
     @State private var cacheIssue: String?
     @State private var confirmingClear = false
     @State private var clearing = false
+    @State private var importingProfile = false
+    @State private var exportingProfile = false
+    @State private var exportedProfile: AITranslationProfileDocument?
+    @State private var profileStatus: String?
 
     var body: some View {
         Form {
@@ -22,13 +27,7 @@ struct AITranslationSettingsView: View {
                     }
                 }
             }
-            ForEach(preferences.slots) { slot in
-                Section(slot.title) {
-                    AITranslationEndpointEditor(slot: slot, endpoint: Binding(
-                        get: { preferences[slot] }, set: { preferences[slot] = $0 }
-                    ))
-                }
-            }
+            ForEach(preferences.slots) { endpointSection(for: $0) }
             Section("字幕") {
                 TextField("目标语言", text: $preferences.targetLanguage, prompt: Text("zh-CN"))
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -63,11 +62,14 @@ struct AITranslationSettingsView: View {
                 Button("清理已译字幕", role: .destructive) { confirmingClear = true }.disabled(clearing)
                 if let cacheIssue { Text(cacheIssue).font(.footnote).foregroundStyle(ArcTheme.warning) }
             }
+            profileSection
+            AITranslationSyncSettingsView(preferences: $preferences)
         }
         .navigationTitle("AI 实时翻译")
         .task { await refreshCacheSize() }
         .onChange(of: preferences) { _, saved in
             saved.save()
+            AITranslationProfileSync.shared.preferencesDidChange()
             connectionTask?.cancel()
             connectionTask = nil
             connectionStatus = nil
@@ -75,6 +77,67 @@ struct AITranslationSettingsView: View {
         .onDisappear { connectionTask?.cancel(); connectionTask = nil }
         .confirmationDialog("清理已译字幕？", isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("清理", role: .destructive) { Task { await clearCache() } }
+        }
+    }
+
+    private func endpointSection(for slot: AITranslationPreferences.Slot) -> some View {
+        Section(slot.title) {
+            AITranslationEndpointEditor(slot: slot, endpoint: Binding(
+                get: { preferences[slot] }, set: { preferences[slot] = $0 }
+            ))
+            NavigationLink {
+                AITranslationRequestEditor(slot: slot, options: preferences.requestOptions(for: slot)) { options in
+                    try preferences.setRequestOptions(options, for: slot)
+                }
+            } label: {
+                LabeledContent("请求参数", value: preferences.requestOptions(for: slot).isEmpty ? "默认" : "自定义")
+            }
+        }
+    }
+
+    private var profileSection: some View {
+        Section("JSON 配置") {
+            Button("导入翻译配置", systemImage: "square.and.arrow.down") { importingProfile = true }
+                .fileImporter(isPresented: $importingProfile, allowedContentTypes: [.json], onCompletion: importProfile)
+            Button("导出翻译配置", systemImage: "square.and.arrow.up") { prepareExport() }
+                .fileExporter(isPresented: $exportingProfile, document: exportedProfile,
+                              contentType: .json, defaultFilename: "ViewArc-AI", onCompletion: finishExport)
+            if let profileStatus { Text(profileStatus).font(.footnote).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func importProfile(_ result: Result<URL, any Error>) {
+        Task {
+            do {
+                let url = try result.get()
+                let imported = try await Task.detached(priority: .userInitiated) {
+                    try AITranslationProfile.decode(AITranslationProfile.read(at: url))
+                }.value
+                preferences = imported
+                profileStatus = "已导入翻译配置。"
+            } catch {
+                if !AITranslationProfileDocument.wasCancelled(error) {
+                    profileStatus = translationErrorMessage(error)
+                }
+            }
+        }
+    }
+
+    private func prepareExport() {
+        do {
+            exportedProfile = AITranslationProfileDocument(data: try AITranslationProfile.encode(preferences))
+            exportingProfile = true
+        } catch {
+            profileStatus = translationErrorMessage(error)
+        }
+    }
+
+    private func finishExport(_ result: Result<URL, any Error>) {
+        exportedProfile = nil
+        switch result {
+        case .success: profileStatus = "已导出翻译配置。"
+        case .failure(let error):
+            if !AITranslationProfileDocument.wasCancelled(error) { profileStatus = "无法导出翻译配置。" }
         }
     }
 
@@ -188,5 +251,7 @@ private struct AITranslationEndpointEditor: View {
 func translationErrorMessage(_ error: any Error) -> String {
     if let error = error as? AITranslationConfigurationError { return error.errorDescription ?? "翻译配置无效。" }
     if let error = error as? LiveTranslationError { return error.errorDescription ?? "翻译接口请求失败。" }
+    if let error = error as? AITranslationProfile.Failure { return error.localizedDescription }
+    if let error = error as? TranslationRequestOptions.InvalidField { return error.localizedDescription }
     return "翻译暂不可用。"
 }

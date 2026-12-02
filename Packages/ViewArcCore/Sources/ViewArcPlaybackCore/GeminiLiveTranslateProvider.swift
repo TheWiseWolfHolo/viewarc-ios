@@ -8,12 +8,15 @@ public struct GeminiLiveTranslateProvider: Sendable {
     private let targetLanguage: String
     private let voiceName: String?
     private let vocabulary: [String]
+    private let options: TranslationRequestOptions
 
-    public init(endpoint: LiveTranslationEndpoint, targetLanguage: String, voiceName: String? = nil, vocabulary: [String] = []) {
+    public init(endpoint: LiveTranslationEndpoint, targetLanguage: String, voiceName: String? = nil, vocabulary: [String] = [],
+                options: TranslationRequestOptions = .defaultOptions) {
         self.endpoint = endpoint
         self.targetLanguage = targetLanguage
         self.voiceName = voiceName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.vocabulary = vocabulary
+        self.options = options
     }
 
     public func connect() async throws -> GeminiLiveTranslationSession {
@@ -31,8 +34,12 @@ public struct GeminiLiveTranslateProvider: Sendable {
         guard let url = components.url else { throw LiveTranslationError.invalidConfiguration }
         let model = "models/\(try endpoint.geminiModel())"
         let language = try TranslationPrompt.language(targetLanguage)
-        var generation: [String: Any] = ["responseModalities": ["AUDIO"],
-            "translationConfig": ["targetLanguageCode": language, "echoTargetLanguage": false]]
+        let custom = try options.validated(for: .liveGemini).fields["generationConfig"]?.object
+        var translation: [String: Any] = ["targetLanguageCode": language, "echoTargetLanguage": false]
+        if let echo = custom?["translationConfig"]?.object?["echoTargetLanguage"] {
+            translation["echoTargetLanguage"] = echo.wireValue
+        }
+        var generation: [String: Any] = ["responseModalities": ["AUDIO"], "translationConfig": translation]
         if let voiceName, !voiceName.isEmpty {
             guard voiceName.utf8.count <= 128, !voiceName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
                 throw LiveTranslationError.invalidConfiguration

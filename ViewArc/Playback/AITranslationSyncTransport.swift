@@ -1,0 +1,274 @@
+import CryptoKit
+import Foundation
+import Security
+
+enum AITranslationSyncDestination: Codable, Equatable, Sendable {
+    case files(bookmark: Data)
+    case webDAV(URL)
+
+    static let filename = "ViewArc-AI.json"
+}
+
+enum AITranslationSyncFailure: LocalizedError, Sendable {
+    case address, credential, keychain, folder, missing, tooLarge, changed, fileConflict, unsafeWrite, http(Int), network, profile
+
+    var errorDescription: String? {
+        switch self {
+        case .address: "请输入完整的 HTTPS WebDAV JSON 文件地址。"
+        case .credential: "请填写有效的 WebDAV 用户名和密码，或同时留空。"
+        case .keychain: "无法保存或读取 WebDAV 凭据。"
+        case .folder: "无法访问同步文件夹，请在「文件」中重新选择。"
+        case .missing: "同步位置还没有配置文件。"
+        case .tooLarge: "同步位置的 JSON 配置过大。"
+        case .changed: "同步文件已变更，请重新选择要保留的版本。"
+        case .fileConflict: "同步文件夹有多个冲突版本，请在文件提供方保留一个版本后重试。"
+        case .unsafeWrite: "WebDAV 服务未返回强 ETag，无法安全覆盖现有文件。"
+        case .http(let status): "WebDAV 返回 HTTP \(status)。"
+        case .network: "无法访问 WebDAV 文件，请检查地址和连接。"
+        case .profile: "同步配置无效。请检查 JSON 文件和本机配置。"
+        }
+    }
+}
+
+actor AITranslationSyncTransport {
+    struct Remote: Sendable {
+        let data: Data
+        let eTag: String?
+    }
+
+    private struct Login: Codable, Sendable {
+        let username: String
+        let password: String
+    }
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+
+    static func fingerprint(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func bookmark(for directory: URL) throws -> Data {
+        guard directory.startAccessingSecurityScopedResource() else { throw AITranslationSyncFailure.folder }
+        defer { directory.stopAccessingSecurityScopedResource() }
+        do { return try directory.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) }
+        catch { throw AITranslationSyncFailure.folder }
+    }
+
+    func connectWebDAV(address: String, username: String, password: String) throws -> URL {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard address.utf8.count <= 2_048, var components = URLComponents(string: address),
+              components.scheme?.lowercased() == "https", components.host?.isEmpty == false,
+              components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
+              components.path.lowercased().hasSuffix(".json"),
+              components.port.map({ (1...65_535).contains($0) }) ?? true else { throw AITranslationSyncFailure.address }
+        components.scheme = "https"
+        if components.port == 443 { components.port = nil }
+        guard let url = components.url else { throw AITranslationSyncFailure.address }
+        let username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard username.isEmpty == password.isEmpty, !username.contains(":"),
+              username.utf8.count + password.utf8.count <= 4_096,
+              !username.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !password.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw AITranslationSyncFailure.credential
+        }
+        let credentials = username.isEmpty ? nil : Login(username: username, password: password)
+        try save(credentials, for: url)
+        return url
+    }
+
+    func removeCredentials(for destination: AITranslationSyncDestination) throws {
+        if case .webDAV(let url) = destination { try save(nil, for: url) }
+    }
+
+    func read(_ destination: AITranslationSyncDestination) async throws -> Remote? {
+        switch destination {
+        case .files(let bookmark):
+            return try withFile(bookmark) { file in
+                try coordinatedRead(file).map { Remote(data: $0, eTag: nil) }
+            }
+        case .webDAV(let url):
+            let request = try webDAVRequest("GET", url: url)
+            let (bytes, response) = try await response(to: request)
+            if response.statusCode == 404 { return nil }
+            guard response.statusCode == 200 else { throw AITranslationSyncFailure.http(response.statusCode) }
+            guard response.expectedContentLength <= Int64(AITranslationProfile.maximumBytes) else {
+                throw AITranslationSyncFailure.tooLarge
+            }
+            var data = Data()
+            do {
+                for try await byte in bytes {
+                    guard data.count < AITranslationProfile.maximumBytes else { throw AITranslationSyncFailure.tooLarge }
+                    data.append(byte)
+                }
+            } catch let error as AITranslationSyncFailure { throw error }
+            catch { try Task.checkCancellation(); throw AITranslationSyncFailure.network }
+            let eTag = response.value(forHTTPHeaderField: "ETag").flatMap(Self.strongETag)
+            return Remote(data: data, eTag: eTag)
+        }
+    }
+
+    func write(_ data: Data, to destination: AITranslationSyncDestination, replacing previous: Remote?) async throws {
+        try Task.checkCancellation()
+        switch destination {
+        case .files(let bookmark):
+            try withFile(bookmark) { file in
+                var fileError: NSError?
+                var result: Result<Void, Error>?
+                NSFileCoordinator().coordinate(writingItemAt: file, options: .forReplacing, error: &fileError) { coordinated in
+                    result = Result {
+                        if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: coordinated), !conflicts.isEmpty {
+                            throw AITranslationSyncFailure.fileConflict
+                        }
+                        guard try Self.readFile(coordinated) == previous?.data else { throw AITranslationSyncFailure.changed }
+                        try data.write(to: coordinated, options: .atomic)
+                    }
+                }
+                let _: Void = try resultOrThrow(result, fileError: fileError)
+            }
+        case .webDAV(let url):
+            var request = try webDAVRequest("PUT", url: url)
+            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            if let previous {
+                guard let eTag = previous.eTag else { throw AITranslationSyncFailure.unsafeWrite }
+                request.setValue(eTag, forHTTPHeaderField: "If-Match")
+            } else {
+                request.setValue("*", forHTTPHeaderField: "If-None-Match")
+            }
+            request.httpBody = data
+            let (_, response) = try await response(to: request)
+            if response.statusCode == 412 { throw AITranslationSyncFailure.changed }
+            guard [200, 201, 204].contains(response.statusCode) else { throw AITranslationSyncFailure.http(response.statusCode) }
+        }
+    }
+
+    private func coordinatedRead(_ file: URL) throws -> Data? {
+        var fileError: NSError?
+        var result: Result<Data?, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &fileError) { coordinated in
+            result = Result {
+                if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: coordinated), !conflicts.isEmpty {
+                    throw AITranslationSyncFailure.fileConflict
+                }
+                return try Self.readFile(coordinated)
+            }
+        }
+        if result == nil, let fileError, Self.isMissing(fileError) { return nil }
+        return try resultOrThrow(result, fileError: fileError)
+    }
+
+    private func resultOrThrow<T>(_ result: Result<T, Error>?, fileError: NSError?) throws -> T {
+        guard fileError == nil, let result else { throw AITranslationSyncFailure.folder }
+        do { return try result.get() }
+        catch let error as AITranslationSyncFailure { throw error }
+        catch { throw AITranslationSyncFailure.folder }
+    }
+
+    private static func readFile(_ file: URL) throws -> Data? {
+        do {
+            let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else { throw AITranslationSyncFailure.folder }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: AITranslationProfile.maximumBytes + 1) ?? Data()
+            guard data.count <= AITranslationProfile.maximumBytes else { throw AITranslationSyncFailure.tooLarge }
+            return data
+        } catch let error as NSError where isMissing(error) {
+            return nil
+        }
+    }
+
+    private static func isMissing(_ error: NSError) -> Bool {
+        error.domain == NSCocoaErrorDomain &&
+            [CocoaError.Code.fileNoSuchFile.rawValue, CocoaError.Code.fileReadNoSuchFile.rawValue].contains(error.code)
+    }
+
+    private func withFile<T>(_ bookmark: Data, _ operation: (URL) throws -> T) throws -> T {
+        var stale = false
+        guard let directory = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+              !stale, directory.startAccessingSecurityScopedResource() else { throw AITranslationSyncFailure.folder }
+        defer { directory.stopAccessingSecurityScopedResource() }
+        return try operation(directory.appending(path: AITranslationSyncDestination.filename))
+    }
+
+    private func webDAVRequest(_ method: String, url: URL) throws -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let login = try login(for: url) {
+            let token = Data("\(login.username):\(login.password)".utf8).base64EncodedString()
+            request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func response(to request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        do {
+            let (bytes, response) = try await Self.session.bytes(for: request)
+            guard let response = response as? HTTPURLResponse else { throw AITranslationSyncFailure.network }
+            return (bytes, response)
+        } catch {
+            try Task.checkCancellation()
+            throw AITranslationSyncFailure.network
+        }
+    }
+
+    private static func strongETag(_ value: String) -> String? {
+        let value = value.trimmingCharacters(in: .whitespaces)
+        guard (2...512).contains(value.utf8.count), value.first == "\"", value.last == "\"",
+              value.utf8.dropFirst().dropLast().allSatisfy({ $0 == 0x21 || (0x23...0x7E).contains($0) }) else { return nil }
+        return value
+    }
+
+    private func keychainAttributes(_ url: URL) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "app.viewarc.ai-profile-webdav",
+         kSecAttrAccount as String: url.absoluteString,
+         kSecAttrSynchronizable as String: false]
+    }
+
+    private func save(_ login: Login?, for url: URL) throws {
+        let query = keychainAttributes(url)
+        guard let login else {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw AITranslationSyncFailure.keychain }
+            return
+        }
+        let updates: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(login)]
+        var status = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
+        if status == errSecItemNotFound {
+            var attributes = query.merging(updates) { _, new in new }
+            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(attributes as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw AITranslationSyncFailure.keychain }
+    }
+
+    private func login(for url: URL) throws -> Login? {
+        var query = keychainAttributes(url)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = value as? Data,
+              let login = try? JSONDecoder().decode(Login.self, from: data) else { throw AITranslationSyncFailure.keychain }
+        return login
+    }
+}

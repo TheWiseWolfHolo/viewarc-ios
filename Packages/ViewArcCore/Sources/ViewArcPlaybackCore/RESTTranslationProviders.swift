@@ -8,11 +8,13 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
 
     private let endpoint: LiveTranslationEndpoint
     private let protocolKind: ProtocolKind
+    private let options: TranslationRequestOptions
     private let thinking = GeminiThinkingCapability()
 
-    public init(endpoint: LiveTranslationEndpoint, protocolKind: ProtocolKind) {
+    public init(endpoint: LiveTranslationEndpoint, protocolKind: ProtocolKind, options: TranslationRequestOptions = .defaultOptions) {
         self.endpoint = endpoint
         self.protocolKind = protocolKind
+        self.options = options
     }
 
     public func translate(_ request: LiveTranslationRequest) async throws -> LiveTranslationResult? {
@@ -35,7 +37,7 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
         case .openAI:
             let content: [[String: Any]] = [["type": "input_audio", "input_audio": ["format": "wav", "data": audio]]]
             text = try await OpenAITranslationChat.request(endpoint: endpoint, prompt: prompt, content: content,
-                                                           audioInput: true, retries: retries)
+                                                           audioInput: true, options: options, retries: retries)
         }
         let result: LiveTranslationResult = try TranslationOutput.decode(text)
         let source = result.source.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -51,9 +53,16 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
         let stringSchema = ["type": "STRING"]
         let responseSchema: [String: Any] = ["type": "OBJECT", "properties": ["source": stringSchema, "translated": stringSchema],
                                              "required": ["source", "translated"]]
+        let custom = try options.validated(for: .directGemini).fields["generationConfig"]?.object ?? [:]
+        let chosenThinking = custom["thinkingConfig"]
         func send(includeThinking: Bool, retries: Int) async throws -> String {
             var generation: [String: Any] = ["responseMimeType": "application/json", "responseSchema": responseSchema, "maxOutputTokens": 2_048]
-            if includeThinking { generation["thinkingConfig"] = ["thinkingLevel": "LOW"] }
+            for (key, value) in custom where key != "thinkingConfig" { generation[key] = value.wireValue }
+            if case .object(let configuration)? = chosenThinking {
+                generation["thinkingConfig"] = configuration.mapValues(\.wireValue)
+            } else if chosenThinking == nil, includeThinking {
+                generation["thinkingConfig"] = ["thinkingLevel": "LOW"]
+            }
             let payload: [String: Any] = ["contents": [["role": "user", "parts": parts]], "generationConfig": generation]
             let request = try TranslationTransport.jsonRequest(url, header: "x-goog-api-key", key: endpoint.apiKey, body: payload)
             let data = try await TranslationTransport.send(request, retries: retries)
@@ -72,7 +81,7 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
         let includeThinking = await thinking.enabled
         do {
             do { return try await send(includeThinking: includeThinking, retries: retries) }
-            catch let rejection as TranslationHTTPFailure where includeThinking && rejection.rejectsThinking {
+            catch let rejection as TranslationHTTPFailure where chosenThinking == nil && includeThinking && rejection.rejectsThinking {
                 await thinking.disable()
                 return try await send(includeThinking: false, retries: max(0, retries - rejection.completedRetries))
             }
@@ -91,10 +100,15 @@ private actor GeminiThinkingCapability {
 public struct TwoStageTranslationProvider: LiveTranslationProvider {
     private let asr: LiveTranslationEndpoint
     private let translator: LiveTranslationEndpoint
+    private let asrOptions: TranslationRequestOptions
+    private let translationOptions: TranslationRequestOptions
 
-    public init(asr: LiveTranslationEndpoint, translator: LiveTranslationEndpoint) {
+    public init(asr: LiveTranslationEndpoint, translator: LiveTranslationEndpoint,
+                asrOptions: TranslationRequestOptions = .defaultOptions, translationOptions: TranslationRequestOptions = .defaultOptions) {
         self.asr = asr
         self.translator = translator
+        self.asrOptions = asrOptions
+        self.translationOptions = translationOptions
     }
 
     public func translate(_ request: LiveTranslationRequest) async throws -> LiveTranslationResult? {
@@ -116,7 +130,13 @@ public struct TwoStageTranslationProvider: LiveTranslationProvider {
         try TranslationPrompt.validateWAV(wav)
         let url = try asr.restURL(version: "v1", resource: "audio/transcriptions")
         let boundary = "ViewArc-\(UUID().uuidString)"
-        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\(asr.model)\r\n".utf8)
+        let fields = try asrOptions.validated(for: .speechRecognition).fields
+        var body = Data()
+        func append(_ value: String, name: String) {
+            body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)
+        }
+        append(asr.model, name: "model")
+        for (name, value) in fields { append(String(describing: value.wireValue), name: name) }
         body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
         body.append(wav)
         body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
@@ -139,7 +159,7 @@ public struct TwoStageTranslationProvider: LiveTranslationProvider {
         let prompt = try TranslationPrompt.contextualInstruction(targetLanguage: targetLanguage, context: context,
                                                                    vocabulary: vocabulary, hasAudio: false)
         let text = try await OpenAITranslationChat.request(endpoint: translator, prompt: prompt, content: source,
-                                                           audioInput: false, retries: retries)
+                                                           audioInput: false, options: translationOptions, retries: retries)
         let result: TranslatedText = try TranslationOutput.decode(text)
         return result.translated.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -150,7 +170,7 @@ public struct TwoStageTranslationProvider: LiveTranslationProvider {
 
 private enum OpenAITranslationChat {
     static func request(endpoint: LiveTranslationEndpoint, prompt: String, content: Any, audioInput: Bool,
-                        retries: Int) async throws -> String {
+                        options: TranslationRequestOptions, retries: Int) async throws -> String {
         let url = try endpoint.restURL(version: "v1", resource: "chat/completions")
         let messages: [[String: Any]] = [["role": "system", "content": prompt], ["role": "user", "content": content]]
         var payload: [String: Any] = ["model": endpoint.model, "messages": messages, "stream": false, "store": false]
@@ -159,6 +179,8 @@ private enum OpenAITranslationChat {
         } else {
             payload["response_format"] = ["type": "json_object"]
         }
+        let fields = try options.validated(for: audioInput ? .directOpenAI : .textTranslation).fields
+        for (key, value) in fields { payload[key] = value.wireValue }
         let request = try TranslationTransport.jsonRequest(url, header: "Authorization", key: "Bearer \(endpoint.apiKey)", body: payload)
         do {
             let data = try await TranslationTransport.send(request, retries: retries)

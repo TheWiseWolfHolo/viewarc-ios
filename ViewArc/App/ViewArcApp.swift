@@ -14,6 +14,7 @@ struct ViewArcApp: App {
         WindowGroup {
             AppRoot(model: model)
                 .tint(ArcPalette.accent)
+                .modifier(AITranslationSyncLifecycle())
         }
         .commands {
             CommandGroup(after: .newItem) {
