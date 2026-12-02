@@ -109,6 +109,10 @@ final class SubtitleController {
     @ObservationIgnored private var nativeGeneration = 0
     @ObservationIgnored private var stagedFiles: Set<URL> = []
 
+    func displayedText(original: String, translated: String?) -> String {
+        translated ?? original
+    }
+
     func attach(_ url: URL, codec: String? = nil) async throws {
         generation += 1
         let current = generation

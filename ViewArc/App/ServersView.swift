@@ -375,6 +375,11 @@ struct SettingsView: View {
             }
             Section("VR 与字幕默认") {
                 NavigationLink {
+                    AITranslationSettingsView()
+                } label: {
+                    Label("AI 实时翻译", systemImage: "waveform.badge.mic")
+                }
+                NavigationLink {
                     List {
                         Section("观看方式") {
                             Picker("显示方式", selection: $vrDefaults.display) {

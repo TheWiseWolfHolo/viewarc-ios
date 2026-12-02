@@ -26,6 +26,7 @@ final class RelayTransfer: @unchecked Sendable {
     private let mapHLSURL: (URL) throws -> URL
     private let allowHLSVariant: (URL) -> Bool
     private let authorizationHeader: String
+    private let audioLookaheadCache: RelayByteCache?
     private let onFailure: @Sendable (RelayPlaybackFailure) -> Void
     private let onMilestone: (MediaRelay.Milestone) -> Void
     private let finished: () -> Void
@@ -57,6 +58,9 @@ final class RelayTransfer: @unchecked Sendable {
     private var remainingProgressiveBytes: Int64?
     private var pendingAnonymousHeader: (status: Int, headers: [String: String])?
     private var anonymousPrefix = Data()
+    private var enablesAudioByteCapture = false
+    private var pendingCacheResponse: (coverage: ProgressiveMediaRange.ByteCoverage, endpoint: URL, response: HTTPURLResponse)?
+    private var cacheWriteID: UUID?
     private let playlistLimit = 8 * 1024 * 1024
     private let pendingByteLimit = 48 * 1024 * 1024
 
@@ -75,6 +79,7 @@ final class RelayTransfer: @unchecked Sendable {
         mapHLSURL: @escaping (URL) throws -> URL,
         allowHLSVariant: @escaping (URL) -> Bool,
         authorizationHeader: String,
+        audioLookaheadCache: RelayByteCache? = nil,
         onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void,
         onMilestone: @escaping (MediaRelay.Milestone) -> Void,
         finished: @escaping () -> Void
@@ -93,6 +98,7 @@ final class RelayTransfer: @unchecked Sendable {
         self.mapHLSURL = mapHLSURL
         self.allowHLSVariant = allowHLSVariant
         self.authorizationHeader = authorizationHeader
+        self.audioLookaheadCache = audioLookaheadCache
         self.onFailure = onFailure
         self.onMilestone = onMilestone
         self.finished = finished
@@ -120,6 +126,7 @@ final class RelayTransfer: @unchecked Sendable {
     func cancel() {
         guard !closed else { return }
         closed = true
+        if let cacheWriteID { audioLookaheadCache?.endResponse(cacheWriteID) }
         cancelUpstream()
         connection.stateUpdateHandler = nil
         connection.cancel()
@@ -210,6 +217,7 @@ final class RelayTransfer: @unchecked Sendable {
         method = requestMethod
         stage = .init(resourceURL: remote)
         allowsExternalRedirect = target.allowsExternalRedirect && stage == .source
+        enablesAudioByteCapture = audioLookaheadCache != nil && target.allowsExternalRedirect && method == "GET"
         originURL = remote
         didStartRequest = true
         onMilestone(.requested)
@@ -327,6 +335,7 @@ final class RelayTransfer: @unchecked Sendable {
         let mime = response.mimeType?.lowercased() ?? ""
         let isPlaylist = ["m3u8", "m3u"].contains(url.pathExtension.lowercased()) ||
             ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"].contains(mime)
+        if isPlaylist, enablesAudioByteCapture { audioLookaheadCache?.markUnsupportedTransport() }
         if isPlaylist, usesAnonymousSession {
             record(.externalPlaylist)
             fail(502)
@@ -402,6 +411,14 @@ final class RelayTransfer: @unchecked Sendable {
                 }
             }
             let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            if enablesAudioByteCapture, stage == .source, RelayPlaybackFailure.UnexpectedContent(mime: mime) == nil,
+               let coverage = ProgressiveMediaRange.cacheCoverage(status: response.statusCode, requestedRange: byteRange,
+                                                                    contentRange: headers["Content-Range"],
+                                                                    contentLength: response.value(forHTTPHeaderField: "Content-Length"),
+                                                                    expectedLength: response.expectedContentLength, contentEncoding: encoding),
+               let endpoint = endpoint(for: url) {
+                pendingCacheResponse = (coverage, endpoint, response)
+            }
             if allowsExternalRedirect, method == "GET", !unexpectedContent {
                 let responseLength = remainingProgressiveBytes ?? response.expectedContentLength
                 resume = ProgressiveMediaRange.Resume(status: response.statusCode, contentRange: headers["Content-Range"],
@@ -473,9 +490,7 @@ final class RelayTransfer: @unchecked Sendable {
                 cancel()
                 return
             }
-            notePayload(data)
-            resume?.bytesSent += Int64(data.count)
-            send(data)
+            sendMediaBytes(data)
         }
     }
 
@@ -545,6 +560,7 @@ final class RelayTransfer: @unchecked Sendable {
         pendingAnonymousHeader = nil
         anonymousPrefix.removeAll()
         if !sentHeader {
+            pendingCacheResponse = nil
             playlist = nil
             responseURL = nil
             unexpectedContent = false
@@ -568,6 +584,7 @@ final class RelayTransfer: @unchecked Sendable {
             return
         case .playlist:
             pendingAnonymousHeader = nil
+            if enablesAudioByteCapture { audioLookaheadCache?.markUnsupportedTransport() }
             anonymousPrefix.removeAll()
             record(.externalPlaylist)
             fail(502)
@@ -578,12 +595,25 @@ final class RelayTransfer: @unchecked Sendable {
             }
             sendHeader(status: header.status, headers: header.headers)
             if !anonymousPrefix.isEmpty {
-                notePayload(anonymousPrefix)
-                resume?.bytesSent += Int64(anonymousPrefix.count)
-                send(anonymousPrefix)
+                sendMediaBytes(anonymousPrefix)
                 anonymousPrefix.removeAll()
             }
         }
+    }
+
+    private func sendMediaBytes(_ data: Data) {
+        notePayload(data)
+        resume?.bytesSent += Int64(data.count)
+        send(data)
+        if let pending = pendingCacheResponse {
+            pendingCacheResponse = nil
+            if let responseURL = pending.response.url {
+                cacheWriteID = audioLookaheadCache?.beginResponse(pending.coverage, endpoint: pending.endpoint, responseURL: responseURL,
+                    eTag: pending.response.value(forHTTPHeaderField: "ETag"), lastModified: pending.response.value(forHTTPHeaderField: "Last-Modified"),
+                    responseDate: pending.response.value(forHTTPHeaderField: "Date"), authenticated: !usesAnonymousSession)
+            }
+        }
+        if let cacheWriteID { audioLookaheadCache?.append(data, to: cacheWriteID) }
     }
 
     private func notePayload(_ data: Data) {

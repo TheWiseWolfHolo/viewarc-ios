@@ -53,14 +53,18 @@ final class PlaybackController {
     private var mpvSeekError: Int32?
     private var mpvSeekTimedOut = false
     @ObservationIgnored private var mpvSeekDeadline: Task<Void, Never>?
-    private(set) var isSeekingMPV = false
+    private(set) var isSeekingMPV = false {
+        didSet { synchronizeTranslationClock() }
+    }
     var seekIssue: String? {
         if mpvSeekTimedOut { return "跳转超时，已显示播放器最近确认的进度。" }
         return mpvSeekError == nil ? nil : "未能跳到所选进度。"
     }
     private var mpvSeekTarget: Double?
     private var panoramaDiagnostics: PanoramaSurfaceDiagnostics?
-    private(set) var position: Double = 0
+    private(set) var position: Double = 0 {
+        didSet { synchronizeTranslationClock() }
+    }
     var sliderPosition: Double { mpvSeekTarget ?? position }
     var canSeek: Bool {
         if status == .ended { return true }
@@ -68,11 +72,17 @@ final class PlaybackController {
     }
     private(set) var duration: Double = 0
     private(set) var bufferedPosition: Double = 0
-    private(set) var rate: Float = 1
-    private(set) var isPlaying = false
+    private(set) var rate: Float = 1 {
+        didSet { synchronizeTranslationClock() }
+    }
+    private(set) var isPlaying = false {
+        didSet { synchronizeTranslationClock() }
+    }
     private(set) var audioOptions: [PlaybackTrack] = []
     private(set) var subtitleOptions: [PlaybackTrack] = []
-    private(set) var selectedAudioID: String?
+    private(set) var selectedAudioID: String? {
+        didSet { if selectedAudioID != oldValue { synchronizeTranslationSource() } }
+    }
     private(set) var selectedSubtitleID: String?
     private(set) var canDisableSubtitle = false
     private(set) var trackSelectionNotice: String?
@@ -84,6 +94,10 @@ final class PlaybackController {
     private(set) var subtitleText = ""
     private(set) var bitmapSubtitleInHeadset = false
     let subtitles = SubtitleController()
+    let aiTranslation = AITranslationPlayback()
+    var displayedSubtitleText: String { subtitles.displayedText(original: subtitleText, translated: aiTranslation.caption) }
+    var displayedSubtitleIsItalic: Bool { aiTranslation.caption == nil && subtitles.currentCueIsItalic }
+    @ObservationIgnored private var translationGain: Float = 1
     var audioDelay: Double = 0 {
         didSet { if audioDelay.isFinite { mpvPlayback?.setProperty("audio-delay", String(audioDelay)) } }
     }
@@ -107,8 +121,7 @@ final class PlaybackController {
         didSet {
             let level = volume.isFinite ? min(max(volume, 0), 1) : oldValue
             volume = level
-            player.volume = level
-            mpvPlayback?.setProperty("volume", String(level * 100))
+            applyOriginalVolume()
         }
     }
     var supportsAudioAdjustments: Bool { isExternalPlayback }
@@ -202,7 +215,7 @@ final class PlaybackController {
     private var activeEngine: any PlaybackEngine { mpvPlayback.map { $0 as any PlaybackEngine } ?? nativeEngine }
 
     func open(_ input: PlaybackInput, preserveViewport: Bool = false) async {
-        close()
+        close(keepTranslationEnabled: true)
         if !preserveViewport { VRStateController.shared.resetViewport() }
         currentInput = input
         automaticVRFormat = VRVideoFormat(settings: input.settings)
@@ -214,14 +227,14 @@ final class PlaybackController {
         await startTransport(input, from: input.resumeSeconds)
     }
 
-    func close() {
+    func close(keepTranslationEnabled: Bool = false) {
         if didReportStart { reporter?.send(.stopped(seconds: position, tracks: currentTrackSelection())) }
         if let reporter { previousPlaybackReport = reporter.previous }
         reporter = nil
         didReportStart = false
         currentInput = nil
         subtitles.clearSidecar()
-        releaseTransport()
+        releaseTransport(keepTranslationEnabled: keepTranslationEnabled)
         subtitles.clearNativeFiles()
         position = 0
         duration = 0
@@ -392,6 +405,7 @@ final class PlaybackController {
                 DiagnosticsRecorder.shared.record(.memoryWarning)
                 self?.mpvPlayback?.setProperty("demuxer-max-bytes", "64MiB")
                 self?.mpvPlayback?.setProperty("demuxer-max-back-bytes", "16MiB")
+                self?.relay?.audioLookaheadCache?.shrink()
             }
         }
     }
@@ -401,6 +415,7 @@ final class PlaybackController {
         switch item.status {
         case .readyToPlay:
             itemReachedReady = true
+            synchronizeTranslationSource()
             DiagnosticsRecorder.shared.record(.engineOpened)
             installNativeSubtitleOutput(on: item)
             guard let resume = pendingResume else { return }
@@ -596,7 +611,6 @@ final class PlaybackController {
         mpvCanSeek = snapshot.canSeek
         let seeking = snapshot.loaded && snapshot.seeking && !mpvSeekTimedOut
         let seekChanged = isSeekingMPV != seeking || snapshot.seekCompleted || snapshot.seekError != nil
-        if isSeekingMPV != seeking { isSeekingMPV = seeking }
         if seekChanged || now - lastMPVMetricsUpdate >= 0.25 {
             lastMPVMetricsUpdate = now
             let buffered = position + (seeking ? 0 : max(0, snapshot.cacheDuration))
@@ -608,9 +622,13 @@ final class PlaybackController {
             mpvSeekDeadline?.cancel()
             mpvSeekDeadline = nil
             if snapshot.seekCompleted { DiagnosticsRecorder.shared.record(.seekCompleted) }
+            let target = mpvSeekTarget
             mpvSeekTarget = nil
+            if let target, abs(target - position) > 0.25 { aiTranslation.seek(to: position) }
             if let relay { captureRelayEvidence(from: relay) }
         }
+        if isSeekingMPV != seeking { isSeekingMPV = seeking }
+        else if snapshot.seekCompleted || snapshot.seekError != nil { synchronizeTranslationClock() }
         if let code = snapshot.seekError { mpvSeekError = code }
         if snapshot.ended {
             if duration > 0 { position = duration }
@@ -641,7 +659,8 @@ final class PlaybackController {
                 playback.addSubtitle(importedSubtitleOnEngineChange)
             }
         }
-        if mpvTracks != snapshot.tracks {
+        let tracksChanged = mpvTracks != snapshot.tracks
+        if tracksChanged {
             mpvTracks = snapshot.tracks
             audioOptions = mpvTracks.filter { $0.type == "audio" }.map(\.option)
             subtitleOptions = mpvTracks.filter { $0.type == "sub" && ($0.externalPath == nil || $0.streamIndex == nil) }.map(\.option)
@@ -674,6 +693,7 @@ final class PlaybackController {
             if manualVRFormat == nil { applyVRFormat(automaticVRFormat) }
         }
         if becameReady { activatePlayback() }
+        if becameReady || tracksChanged { synchronizeTranslationSource() }
         guard status != .failed else { return }
         status = isPlaying && snapshot.buffering ? .buffering : .ready
 #if targetEnvironment(simulator)
@@ -774,6 +794,7 @@ final class PlaybackController {
             bufferedPosition = position
             mpvSeekTarget = target
             isSeekingMPV = true
+            aiTranslation.seek(to: target)
             monitorSeekDeadline(mpvPlayback, id: result.id)
             if let relay { captureRelayEvidence(from: relay) }
             return
@@ -782,6 +803,7 @@ final class PlaybackController {
         let revision = seekGeneration
         let transport = transportGeneration
         seeking = true
+        aiTranslation.seek(to: target)
         frameDeadline.reset()
         subtitleText = ""
         position = target
@@ -791,8 +813,11 @@ final class PlaybackController {
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             Task { @MainActor in
                 guard let self, revision == self.seekGeneration, transport == self.transportGeneration else { return }
+                let actual = self.player.currentTime().seconds
+                if actual.isFinite, abs(target - actual) > 0.25 { self.aiTranslation.seek(to: actual) }
                 self.seeking = false
-                self.updateTiming(self.player.currentTime().seconds)
+                self.updateTiming(actual)
+                self.synchronizeTranslationClock()
                 if finished || !self.didReportStart { then() }
             }
         }
@@ -808,8 +833,9 @@ final class PlaybackController {
             guard !Task.isCancelled, self.mpvPlayback === playback, playback.expireSeek(id: id) else { return }
             self.mpvSeekDeadline = nil
             self.mpvSeekTimedOut = true
-            self.isSeekingMPV = false
             self.mpvSeekTarget = nil
+            self.aiTranslation.seek(to: self.position)
+            self.isSeekingMPV = false
             // `position` only follows mpv while a seek is settled; during a seek `time-pos` may be its target.
             self.bufferedPosition = self.position
             DiagnosticsRecorder.shared.record(.seekTimedOut)
@@ -880,6 +906,7 @@ final class PlaybackController {
         guard phase != scenePhase else { return }
         let prior = scenePhase
         scenePhase = phase
+        defer { synchronizeTranslationClock() }
         let suspension = PlaybackEngineSuspension(backgroundAudio: backgroundAudioEnabled,
                                                    pictureInPicture: isPictureInPictureActive)
         switch phase {
@@ -1021,6 +1048,7 @@ final class PlaybackController {
         failurePhase = phase
         errorMessage = primaryRelayFailure?.message ?? phase.message
         status = .failed
+        aiTranslation.detach()
         DiagnosticsRecorder.shared.record(.playbackFailed)
         let report = diagnostics
         Task { _ = try? await DiagnosticsRecorder.shared.save(report) }
@@ -1045,7 +1073,8 @@ final class PlaybackController {
         }
     }
 
-    private func releaseTransport() {
+    private func releaseTransport(keepTranslationEnabled: Bool = true) {
+        aiTranslation.detach(keepEnabled: keepTranslationEnabled)
         transportGeneration += 1
         detachNativePlayer()
         stopMPV()
@@ -1474,7 +1503,7 @@ final class PlaybackController {
         guard let playback = mpvPlayback else { return }
         let id = playback.selectedSubtitleTrackID
         let track = mpvTracks.first { $0.type == "sub" && $0.id == id }
-        let showNative = !explicitlyDisabledSubtitles && subtitles.preferences.usesNativePresentation(
+        let showNative = aiTranslation.caption == nil && !explicitlyDisabledSubtitles && subtitles.preferences.usesNativePresentation(
             codec: track?.codec, headset: vrSettings.display == .headset
         )
         let unsupportedBitmap = !explicitlyDisabledSubtitles && vrSettings.display == .headset && SubtitlePreferences.isBitmap(track?.codec)
@@ -1511,6 +1540,46 @@ final class PlaybackController {
     func refreshSubtitleAppearance() {
         if let playback = mpvPlayback { updateMPVSubtitle(playback.currentSubtitleText) }
         else { subtitleText = subtitles.text(at: position, engineText: lastNativeSubtitleText) }
+    }
+
+    func setAITranslationEnabled(_ enabled: Bool) {
+        aiTranslation.setOriginalAudioGain = { [weak self] gain in self?.setTranslationGain(gain) }
+        aiTranslation.setEnabled(enabled)
+        synchronizeTranslationSource()
+        synchronizeTranslationClock()
+        refreshSubtitleAppearance()
+    }
+
+    private func synchronizeTranslationSource() {
+        guard aiTranslation.enabled, itemReachedReady, let input = currentInput,
+              let media = input.translationMedia, let relay else { return }
+        let streams = input.route.source.audioStreams
+        let stream = currentTrackSelection().audioStreamIndex ?? (streams.count == 1 ? streams.first?.index : nil)
+        if streams.count > 1, stream == nil {
+            aiTranslation.sourceUnavailable("暂时无法确定当前播放的音轨。")
+            return
+        }
+        aiTranslation.attach(media: media, cache: relay.audioLookaheadCache,
+                             audioStreamIndex: stream, position: sliderPosition)
+        synchronizeTranslationClock()
+    }
+
+    private func synchronizeTranslationClock() {
+        guard aiTranslation.enabled else { return }
+        let allowed = isPlaying && itemReachedReady && !seeking && !isSeekingMPV && scenePhase == .active
+        aiTranslation.update(position: sliderPosition, playing: allowed, rate: rate)
+    }
+
+    private func setTranslationGain(_ gain: Float) {
+        guard translationGain != gain else { return }
+        translationGain = gain
+        applyOriginalVolume()
+    }
+
+    private func applyOriginalVolume() {
+        let adjusted = volume * translationGain
+        player.volume = adjusted
+        mpvPlayback?.setProperty("volume", String(adjusted * 100))
     }
 
     func reloadSubtitleEncoding() async {

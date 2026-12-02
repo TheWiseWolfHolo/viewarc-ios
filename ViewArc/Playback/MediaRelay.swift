@@ -15,6 +15,7 @@ final class MediaRelay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.viewarc.media-relay")
     private let authorization: PlaybackAuthorization
     private let mode: PlaybackMode
+    let audioLookaheadCache: RelayByteCache?
     private let allowsExternalMediaRedirects: Bool
     private let onFailure: @Sendable (RelayPlaybackFailure) -> Void
     private let capability = UUID().uuidString.lowercased()
@@ -48,6 +49,7 @@ final class MediaRelay: @unchecked Sendable {
          onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void) {
         self.authorization = authorization
         self.mode = mode
+        audioLookaheadCache = mode == .directPlay ? RelayByteCache() : nil
         self.allowsExternalMediaRedirects = allowsExternalMediaRedirects
         self.onFailure = onFailure
     }
@@ -56,7 +58,9 @@ final class MediaRelay: @unchecked Sendable {
         let listener = listener
         let upstream = upstream
         let transfers = Array(transfers.values)
+        let cache = audioLookaheadCache
         queue.async {
+            cache?.close()
             listener?.cancel()
             for transfer in transfers { transfer.cancel() }
             upstream?.close()
@@ -187,6 +191,7 @@ final class MediaRelay: @unchecked Sendable {
     private func teardown() {
         guard !closed else { return }
         closed = true
+        audioLookaheadCache?.close()
         unbind()
         completeBind(.failure(CancellationError()))
         upstream?.close()
@@ -331,6 +336,7 @@ final class MediaRelay: @unchecked Sendable {
             },
             allowHLSVariant: { [mode] in mode != .remux || HLSPlaylist.preservesStreamCopy($0) },
             authorizationHeader: authorization.headerValue,
+            audioLookaheadCache: audioLookaheadCache,
             onFailure: { [weak self, onFailure] failure in
                 if failure.reason == .upstreamHTTP(429), failure.stage != .subtitle { self?.rateLimited = true }
                 onFailure(failure)

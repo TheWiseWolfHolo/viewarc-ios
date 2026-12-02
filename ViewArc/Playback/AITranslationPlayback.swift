@@ -1,0 +1,394 @@
+import Foundation
+import Observation
+import ViewArcPlaybackCore
+
+struct AITranslationMedia: Equatable, Sendable {
+    let serverID: String
+    let itemID: String
+    let sourceID: String
+    let words: [String]
+}
+
+@MainActor @Observable
+final class AITranslationPlayback {
+    enum Status: Equatable {
+        case off, buffering, ready, cacheHit, unconfigured, degraded, unavailable
+
+        var title: String {
+            switch self {
+            case .off: "关闭"
+            case .buffering: "预读中"
+            case .ready: "已就绪"
+            case .cacheHit: "缓存命中"
+            case .unconfigured: "未配置"
+            case .degraded: "已降级"
+            case .unavailable: "不可用"
+            }
+        }
+    }
+
+    private struct Input: Equatable {
+        let media: AITranslationMedia
+        let cache: RelayByteCache
+        let audioStreamIndex: Int?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.media == rhs.media && lhs.cache === rhs.cache && lhs.audioStreamIndex == rhs.audioStreamIndex
+        }
+    }
+
+    private(set) var enabled = false
+    private(set) var mode: AITranslationPreferences.Mode = .direct
+    private(set) var bilingual = false
+    private(set) var dubbing = false
+    private(set) var status: Status = .off
+    private(set) var caption: String?
+    private(set) var issue: String?
+    private(set) var canExport = false
+
+    @ObservationIgnored private var input: Input?
+    @ObservationIgnored private var session: AITranslationSessionCoordinator?
+    @ObservationIgnored private var extractor: AudioLookaheadExtractor?
+    @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private var reader: Task<Void, Never>?
+    @ObservationIgnored private var cleanup: Task<Void, Never>?
+    @ObservationIgnored private var timelineKey: AITranslationTimelineKey?
+    @ObservationIgnored private var timeline: [AITranslationCue] = []
+    @ObservationIgnored private var draft: AITranslationCue?
+    @ObservationIgnored private var preferences = AITranslationPreferences.load()
+    @ObservationIgnored private var position = 0.0
+    @ObservationIgnored private var rate: Float = 1
+    @ObservationIgnored private var playing = false
+    @ObservationIgnored private var audioAvailable = true
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var playbackWaiter: (id: UInt64, continuation: CheckedContinuation<Void, any Error>)?
+    @ObservationIgnored private var gain: Float = 1
+    @ObservationIgnored private var gainTask: Task<Void, Never>?
+    @ObservationIgnored private var output: TranslationDubbingAudio?
+    @ObservationIgnored var setOriginalAudioGain: ((Float) -> Void)?
+
+    func setEnabled(_ value: Bool) {
+        guard enabled != value else { return }
+        enabled = value
+        if value {
+            preferences = .load()
+            mode = preferences.mode
+            bilingual = preferences.bilingual
+            dubbing = preferences.dubbing && mode == .live
+            status = .buffering
+            if let input { start(input, at: position) }
+        } else {
+            stop()
+            input = nil
+            status = .off
+        }
+    }
+
+    func attach(media: AITranslationMedia, cache: RelayByteCache?, audioStreamIndex: Int?, position: Double) {
+        guard enabled else { return }
+        guard let cache else {
+            sourceUnavailable("当前串流无法从播放缓存提取音频。")
+            return
+        }
+        let next = Input(media: media, cache: cache, audioStreamIndex: audioStreamIndex)
+        guard input != next else { return }
+        input = next
+        start(next, at: position)
+    }
+
+    func sourceUnavailable(_ reason: String) {
+        if input != nil { stop() }
+        input = nil
+        status = .unavailable
+        issue = reason
+    }
+
+    func selectMode(_ value: AITranslationPreferences.Mode) {
+        guard enabled, value != mode else { return }
+        mode = value
+        preferences.mode = value
+        if value != .live { dubbing = false }
+        if let input { start(input, at: position) }
+    }
+
+    func setBilingual(_ value: Bool) {
+        bilingual = value
+        updateCaption()
+    }
+
+    func setDubbing(_ value: Bool) {
+        dubbing = value && mode == .live
+        audioAvailable = true
+        if !dubbing { restoreGain() }
+        updateDubbingClock()
+    }
+
+    func update(position: Double, playing: Bool, rate: Float) {
+        guard enabled else { return }
+        if position.isFinite { self.position = max(0, position) }
+        let changed = self.playing != playing
+        self.playing = playing
+        self.rate = rate
+        if changed, let session {
+            let id = generation
+            Task { [weak self] in
+                guard let self, self.isCurrent(id), self.playing == playing else { return }
+                await session.setPaused(!playing)
+            }
+        }
+        extractor?.updatePlaybackTime(self.position)
+        if playing, let waiter = playbackWaiter {
+            playbackWaiter = nil
+            waiter.continuation.resume()
+        }
+        if !canDub { restoreGain() }
+        updateCaption()
+        updateDubbingClock()
+    }
+
+    func seek(to position: Double) {
+        guard enabled, position.isFinite, let input else { return }
+        start(input, at: max(0, position), preserveTimeline: true)
+    }
+
+    func detach(keepEnabled: Bool = true) {
+        stop()
+        input = nil
+        playing = false
+        if !keepEnabled { enabled = false }
+        status = enabled ? .buffering : .off
+    }
+
+    var exportItem: TranslationSRT? {
+        guard canExport, let timelineKey else { return nil }
+        return TranslationSRT(key: timelineKey, bilingual: bilingual)
+    }
+
+    private func start(_ input: Input, at position: Double, preserveTimeline: Bool = false) {
+        let retained = preserveTimeline ? timeline : []
+        let key = preserveTimeline ? timelineKey : nil
+        stop()
+        self.position = max(0, position)
+        timeline = retained
+        timelineKey = key
+        canExport = !retained.isEmpty
+        status = AITranslationCue.active(in: retained, at: self.position) == nil ? .buffering : .cacheHit
+        updateCaption()
+        let generation = generation
+        let settings = preferences
+        let cleanup = cleanup
+        worker = Task { [weak self] in
+            await cleanup?.value
+            guard let self, self.isCurrent(generation) else { return }
+            await self.run(input, at: position, settings: settings, generation: generation)
+        }
+    }
+
+    private func run(_ input: Input, at position: Double, settings: AITranslationPreferences, generation: UInt64) async {
+        do {
+            let language = try settings.languageCode()
+            let words = settings.includeMediaVocabulary ? input.media.words : []
+            let key = AITranslationTimelineKey(serverID: input.media.serverID, itemID: input.media.itemID,
+                                               mediaSourceID: input.media.sourceID, audioStreamIndex: input.audioStreamIndex ?? -1,
+                                               targetLanguage: language)
+            timelineKey = key
+            let engine: AITranslationEngine
+            do { engine = try await settings.makeEngine(vocabulary: words) }
+            catch {
+                if let cached = try? await AITranslationStorage.store.load(for: key), isCurrent(generation) {
+                    timeline = cached.cues
+                    canExport = !cached.cues.isEmpty
+                    updateCaption()
+                }
+                throw error
+            }
+            guard isCurrent(generation) else { return }
+            let job = AITranslationSessionCoordinator(store: AITranslationStorage.store, key: key, engine: engine,
+                                                      options: .init(targetLanguage: language, vocabulary: words,
+                                                                     skipSilence: settings.skipSilence))
+            session = job
+            reader = Task { [weak self] in
+                for await event in job.events {
+                    guard let self, self.isCurrent(generation) else { return }
+                    await self.consume(event, from: job, generation: generation)
+                }
+            }
+            let offset = max(0, position)
+            let requestGeneration = await job.start(at: offset)
+            guard isCurrent(generation) else { return }
+            await job.setPaused(!playing)
+            guard isCurrent(generation) else { return }
+            let audio = AudioLookaheadExtractor(cache: input.cache, audioStreamIndex: input.audioStreamIndex,
+                                                startTime: offset, generation: requestGeneration, lookaheadSeconds: settings.mode.lookahead)
+            extractor = audio
+            defer { audio.close() }
+            audio.updatePlaybackTime(self.position)
+            while isCurrent(generation) {
+                try await waitForPlayback(generation)
+                guard let chunk = try await audio.next() else { break }
+                guard isCurrent(generation), chunk.generation == requestGeneration else { return }
+                try await waitForPlayback(generation)
+                await job.append(pcm: chunk.pcm, startTime: chunk.startPTS, generation: requestGeneration)
+            }
+            if isCurrent(generation) { await job.endInput(generation: requestGeneration) }
+        } catch is CancellationError {
+            return
+        } catch let configuration as AITranslationConfigurationError {
+            if isCurrent(generation) {
+                status = .unconfigured
+                issue = translationErrorMessage(configuration)
+            }
+        } catch {
+            if isCurrent(generation) {
+                status = .unavailable
+                switch error {
+                case let cache as RelayByteCache.Failure: issue = cache.localizedDescription
+                case let extractor as AudioLookaheadExtractor.Failure: issue = extractor.localizedDescription
+                case let provider as LiveTranslationError: issue = translationErrorMessage(provider)
+                default: issue = "播放缓存暂时无法提供这段音频。"
+                }
+                reader?.cancel()
+                audioAvailable = false
+                restoreGain()
+                updateDubbingClock()
+                if let session { await session.stop() }
+            }
+        }
+        if self.generation == generation { extractor = nil }
+    }
+
+    private func consume(_ event: AITranslationSessionEvent, from job: AITranslationSessionCoordinator, generation: UInt64) async {
+        switch event {
+        case .status(let value):
+            switch value {
+            case .buffering: status = .buffering
+            case .ready: status = .ready
+            case .cacheHit: status = .cacheHit
+            case .degraded, .failed:
+                let failure = await job.lastFailure
+                guard isCurrent(generation) else { return }
+                status = value == .degraded ? .degraded : .unavailable
+                issue = failure.map(translationErrorMessage) ?? "翻译未完成，可切换引擎。"
+                worker?.cancel()
+                extractor?.close()
+                audioAvailable = false
+                restoreGain()
+                updateDubbingClock()
+            }
+        case .timeline(let cues):
+            timeline = cues
+            canExport = !cues.isEmpty
+            updateCaption()
+        case .draft(let cue):
+            draft = cue
+            updateCaption()
+        case .audio(let pcm, let startTime):
+            if canDub {
+                updateDubbingClock()
+                output?.enqueue(pcm, at: startTime, session: generation)
+            }
+        }
+    }
+
+    private func updateCaption() {
+        let active = AITranslationCue.active(in: timeline, at: position)
+        let currentDraft = draft.flatMap { cue in cue.startTime <= position && position < cue.endTime ? cue : nil }
+        let value = (currentDraft ?? active)?.displayText(bilingual: bilingual)
+        let next = enabled && value?.isEmpty == false ? value : nil
+        if caption != next { caption = next }
+    }
+
+    private var canDub: Bool { enabled && playing && rate == 1 && dubbing && mode == .live && audioAvailable }
+
+    private func updateDubbingClock() {
+        if canDub, output == nil {
+            output = TranslationDubbingAudio { [weak self] generation, event in
+                Task { @MainActor [weak self] in self?.dubbingEvent(event, generation: generation) }
+            }
+        }
+        output?.update(session: generation, position: position, allowed: canDub)
+    }
+
+    private func dubbingEvent(_ event: TranslationDubbingAudio.Event, generation: UInt64) {
+        guard generation == self.generation, canDub else { return }
+        switch event {
+        case .started: rampGain(to: Float(min(1, max(0, preferences.originalAudioGain))))
+        case .drained: rampGain(to: 1)
+        case .unavailable:
+            audioAvailable = false
+            issue = "配音输出暂不可用，字幕可继续显示。"
+            restoreGain()
+        }
+    }
+
+    private func rampGain(to target: Float) {
+        gainTask?.cancel()
+        let starting = gain
+        guard starting != target else { return }
+        gainTask = Task { [weak self] in
+            for tick in 1...6 {
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                guard let self else { return }
+                self.gain = starting + (target - starting) * Float(tick) / 6
+                self.setOriginalAudioGain?(self.gain)
+            }
+        }
+    }
+
+    private func restoreGain() {
+        gainTask?.cancel()
+        gainTask = nil
+        if gain != 1 {
+            gain = 1
+            setOriginalAudioGain?(1)
+        }
+    }
+
+    private func waitForPlayback(_ generation: UInt64) async throws {
+        guard isCurrent(generation) else { throw CancellationError() }
+        if playing { return }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if !isCurrent(generation) { continuation.resume(throwing: CancellationError()) }
+                else if playing { continuation.resume() }
+                else { playbackWaiter = (generation, continuation) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(generation) }
+        }
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool { enabled && self.generation == generation && !Task.isCancelled }
+
+    private func cancelWaiter(_ generation: UInt64) {
+        guard let waiter = playbackWaiter, waiter.id == generation else { return }
+        playbackWaiter = nil
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func stop() {
+        cancelWaiter(generation)
+        generation &+= 1
+        worker?.cancel()
+        worker = nil
+        reader?.cancel()
+        reader = nil
+        extractor?.close()
+        extractor = nil
+        if let session {
+            let prior = cleanup
+            cleanup = Task { await prior?.value; await session.stop() }
+        }
+        session = nil
+        timelineKey = nil
+        timeline.removeAll()
+        draft = nil
+        caption = nil
+        canExport = false
+        issue = nil
+        audioAvailable = true
+        output?.stop()
+        output = nil
+        restoreGain()
+    }
+}

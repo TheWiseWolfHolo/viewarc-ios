@@ -1,6 +1,30 @@
 import Foundation
 
 public enum ProgressiveMediaRange {
+    public struct ByteCoverage: Sendable {
+        public let start: Int64
+        public let length: Int64
+        public let total: Int64
+    }
+
+    public static func cacheCoverage(status: Int, requestedRange: String?, contentRange: String?,
+                                     contentLength: String?, expectedLength: Int64, contentEncoding: String?) -> ByteCoverage? {
+        guard contentEncoding.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() == "identity" }) ?? true else { return nil }
+        switch status {
+        case 200:
+            guard requestedRange == nil || requestedRange == "bytes=0-", contentRange == nil, expectedLength > 0,
+                  contentLength.map({ number($0.trimmingCharacters(in: .whitespaces)[...]) == expectedLength }) ?? true else { return nil }
+            return ByteCoverage(start: 0, length: expectedLength, total: expectedLength)
+        case 206:
+            guard case let .success(length?) = Self.contentLength(status: status, requestedRange: requestedRange,
+                                                                  contentRange: contentRange, contentLength: contentLength,
+                                                                  contentEncoding: contentEncoding),
+                  let contentRange, let bounds = Bounds(contentRange), let total = bounds.total else { return nil }
+            return ByteCoverage(start: bounds.start, length: length, total: total)
+        default: return nil
+        }
+    }
+
     public enum Failure: String, Error, Equatable, Sendable {
         case ignored = "服务器忽略了媒体分段请求"
         case invalidContentRange = "服务器返回的媒体分段范围无效"

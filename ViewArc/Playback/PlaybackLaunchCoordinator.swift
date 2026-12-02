@@ -60,6 +60,8 @@ struct PlaybackLaunchCoordinator {
         let itemID = item.id
         let parentID = part?.parent.id == itemID ? nil : part?.parent.id
         let model = model
+        let subject = part?.parent ?? item
+        let vocabulary = [subject.name] + subject.genres + subject.people.prefix(8).map(\.name)
         let input = PlaybackInput(
             route: route, authorization: client.playbackAuthorization(for: account),
             resumeSeconds: attempt.position, settings: settings,
@@ -69,7 +71,10 @@ struct PlaybackLaunchCoordinator {
             nameIndicatesUnsupportedProjection: detection.unsupportedProjection,
             externalSubtitleURL: { stream in
                 try client.externalSubtitleURL(for: account, itemID: itemID, sourceID: route.source.id, stream: stream)
-            }
+            },
+            translationMedia: AITranslationMedia(serverID: AppModel.preferenceID(account.profile.id),
+                                                  itemID: AppModel.preferenceID(itemID),
+                                                  sourceID: AppModel.preferenceID(route.source.id), words: vocabulary)
         ) { event in
             await model.sendPlaybackReport(event, account: account, itemID: itemID, parentID: parentID, route: route)
         }

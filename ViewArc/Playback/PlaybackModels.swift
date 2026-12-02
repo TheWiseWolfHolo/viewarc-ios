@@ -20,6 +20,7 @@ struct PlaybackInput: Sendable {
     var manualVRFormat: VRVideoFormat?
     var nameIndicatesUnsupportedProjection = false
     var externalSubtitleURL: (@Sendable (MediaStreamInfo) throws -> URL)? = nil
+    var translationMedia: AITranslationMedia? = nil
     var report: (@Sendable (PlaybackEvent) async -> Void)? = nil
 }
 

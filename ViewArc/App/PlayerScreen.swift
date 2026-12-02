@@ -92,10 +92,10 @@ struct PlayerScreen: View {
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
             if !nativeWorldSubtitle {
-                VRSubtitleOverlay(text: controller.subtitleText, preferences: controller.subtitles.preferences,
+                VRSubtitleOverlay(text: controller.displayedSubtitleText, preferences: controller.subtitles.preferences,
                                   settings: controller.vrSettings, controlsVisible: controls && !screenLocked,
                                   controlsHeight: transportHeight,
-                                  italic: controller.subtitles.currentCueIsItalic)
+                                  italic: controller.displayedSubtitleIsItalic)
                     .allowsHitTesting(false)
             }
             GeometryReader { proxy in
@@ -275,6 +275,7 @@ struct PlayerScreen: View {
             .onChange(of: queueItems) { _, items in upgradeQueue(with: items) }
             .onChange(of: controller.status) { _, _ in scheduleAutoAdvance() }
             .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
+            .onChange(of: controller.aiTranslation.caption != nil) { _, _ in controller.refreshSubtitleAppearance() }
             .onChange(of: subtitleLayout, initial: true) { _, layout in
                 controller.setSubtitleLayout(height: Double(layout.height), bottomInset: Double(layout.obstruction))
             }
@@ -605,6 +606,8 @@ struct PlayerScreen: View {
 
     @ViewBuilder private var trackOptions: some View {
         @Bindable var controller = controller
+        AITranslationOptionsView(playback: controller.aiTranslation, setEnabled: controller.setAITranslationEnabled)
+        Divider()
         if let notice = controller.trackSelectionNotice {
             Text(notice).font(.footnote).foregroundStyle(ArcTheme.textSecondary)
         }

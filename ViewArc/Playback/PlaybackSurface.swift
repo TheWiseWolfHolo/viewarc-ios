@@ -34,7 +34,7 @@ struct PlaybackSurface: View {
                                   outputGeneration: controller.videoOutputGeneration,
                                   mediaGeneration: controller.transportGeneration,
                                   worldSubtitle: drawsWorldSubtitle
-                                    ? (controller.subtitleText, controller.subtitles.preferences) : nil)
+                                    ? (controller.displayedSubtitleText, controller.subtitles.preferences) : nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
