@@ -1,7 +1,60 @@
-import CoreVideo
+import Dispatch
 import Foundation
 import Libmpv
+import QuartzCore
 import ViewArcCore
+
+struct MPVSeekState {
+    enum Outcome: Equatable { case completed, rejected(Int32) }
+
+    private var requestID: UInt64?
+    private var acknowledged = false
+    private var observedSeek = false
+    private var restarted = false
+    private var rejection: Int32?
+
+    var pending: Bool { requestID != nil }
+
+    static func flags(remote: Bool, width: Int64?, height: Int64?) -> String {
+        let highResolution = (width ?? 0) >= 3_840 || (height ?? 0) >= 2_160
+        return remote && highResolution ? "absolute+keyframes" : "absolute+exact"
+    }
+
+    mutating func begin(_ id: UInt64) {
+        self = Self()
+        requestID = id
+    }
+
+    mutating func reply(id: UInt64, code: Int32) {
+        guard requestID == id else { return }
+        if code < 0 { rejection = code }
+        else { acknowledged = true }
+    }
+
+    mutating func seekStarted() {
+        guard pending else { return }
+        observedSeek = true
+        restarted = false
+    }
+
+    mutating func playbackRestarted() {
+        if observedSeek { restarted = true }
+    }
+
+    mutating func seekActivityObserved() {
+        if pending { observedSeek = true }
+    }
+
+    mutating func takeOutcome(engineSeeking: Bool) -> Outcome? {
+        if let rejection {
+            self = Self()
+            return .rejected(rejection)
+        }
+        guard acknowledged, restarted, !engineSeeking else { return nil }
+        self = Self()
+        return .completed
+    }
+}
 
 @MainActor
 final class MPVPlayback {
@@ -41,15 +94,15 @@ final class MPVPlayback {
         var videoTrackCount = 0
         var stereo: VRStereoLayout?
         var hardwareDecode = false
+        var hardwareFormat: String?
+        var videoConfigured = false
         var droppedFrames: Int64?
-        var outputPoolDrops = 0
-        var renderFailure: MPVVideoOutput.RenderFailure?
     }
 
     private enum Property: UInt64, CaseIterable {
         case position, duration, cacheDuration, buffering, seeking, paused, seekable
         case audio, subtitle, subtitleText, hardwareDecode, droppedFrames, stereo
-        case decodedWidth, decodedHeight, displayWidth, displayHeight
+        case decodedWidth, decodedHeight, hardwareFormat, videoConfigured
 
         var observation: (name: String, format: mpv_format) {
             switch self {
@@ -68,45 +121,64 @@ final class MPVPlayback {
             case .stereo: ("video-params/stereo-in", MPV_FORMAT_STRING)
             case .decodedWidth: ("video-dec-params/w", MPV_FORMAT_INT64)
             case .decodedHeight: ("video-dec-params/h", MPV_FORMAT_INT64)
-            case .displayWidth: ("dwidth", MPV_FORMAT_INT64)
-            case .displayHeight: ("dheight", MPV_FORMAT_INT64)
+            case .hardwareFormat: ("video-dec-params/hw-pixelformat", MPV_FORMAT_STRING)
+            case .videoConfigured: ("vo-configured", MPV_FORMAT_FLAG)
             }
         }
     }
 
-    private struct SeekRequest {
-        let id: UInt64
-        var accepted = false
-        var started = false
+    private final class WakeSignal: @unchecked Sendable {
+        let source = DispatchSource.makeUserDataAddSource(queue: .main)
+
+        init() { source.activate() }
     }
 
-    // The render context must be destroyed on its queue before destroying the client.
-    private struct Client: @unchecked Sendable { let handle: OpaquePointer }
+    private static let wakeup: @convention(c) (UnsafeMutableRawPointer?) -> Void = { context in
+        guard let context else { return }
+        Unmanaged<WakeSignal>.fromOpaque(context).takeUnretainedValue().source.add(data: 1)
+    }
+
+    // gpu-next owns the swapchain and can touch the layer until mpv_terminate_destroy returns.
+    private struct Client: @unchecked Sendable {
+        let handle: OpaquePointer
+        let layer: CAMetalLayer
+
+        func destroy() {
+            withExtendedLifetime(layer) { mpv_terminate_destroy(handle) }
+        }
+    }
     private let client: Client
-    private let output: MPVVideoOutput
+    private let wakeSignal = WakeSignal()
+    private let remote: Bool
     private var closed = false
     private var state = Snapshot()
     private var tracksChanged = false
-    private var seekRequest: SeekRequest?
+    private var seekState = MPVSeekState()
     private var commandID: UInt64 = 1
     private var engineSeeking = false
-    private var displayWidth: Int64?
-    private var displayHeight: Int64?
-    private var outputSize: (width: Int, height: Int)?
+    private var lastProjection: String
 
     private var handle: OpaquePointer { client.handle }
 
-    init(localURL: URL, resume: Double, rate: Float) throws {
+    init(localURL: URL, resume: Double, rate: Float, remote: Bool, layer: CAMetalLayer,
+         shader: URL, projection: String) throws {
         guard let handle = mpv_create() else { throw Failure(code: -1) }
-        client = Client(handle: handle)
+        client = Client(handle: handle, layer: layer)
+        self.remote = remote
+        lastProjection = projection
         do {
+            var window = Int64(UInt(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
+            try Self.check(mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &window))
             let options = [
                 ("config", "no"), ("terminal", "no"), ("input-default-bindings", "no"),
                 ("autoload-files", "no"), ("access-references", "no"), ("demuxer", "lavf"),
-                ("vo", "libmpv"), ("hwdec", "videotoolbox-copy"), ("osd-level", "0"),
-                ("sws-fast", "yes"), ("sws-scaler", "bilinear"),
+                ("vo", "gpu-next"), ("gpu-api", "vulkan"), ("gpu-context", "moltenvk"),
+                ("hwdec", "videotoolbox"), ("hwdec-software-fallback", "no"), ("osd-level", "0"),
+                ("glsl-shaders", shader.path), ("glsl-shader-opts", projection),
+                ("keepaspect", "no"), ("video-rotate", "no"),
+                ("target-colorspace-hint", "yes"), ("target-colorspace-hint-mode", "source"),
                 ("pause", "yes"), ("speed", String(rate)), ("start", String(resume)),
-                ("cache", "yes"), ("cache-secs", "20"), ("demuxer-max-bytes", "64MiB"),
+                ("cache", "yes"), ("cache-secs", "20"), ("demuxer-max-bytes", "128MiB"),
                 ("demuxer-max-back-bytes", "16MiB"), ("sub-visibility", "no")
             ]
             for (name, value) in options { try Self.check(mpv_set_option_string(handle, name, value)) }
@@ -115,9 +187,10 @@ final class MPVPlayback {
                 let (name, format) = property.observation
                 try Self.check(mpv_observe_property(handle, property.rawValue, name, format))
             }
-            output = try MPVVideoOutput(handle: handle)
         } catch {
-            mpv_terminate_destroy(handle)
+            closed = true
+            wakeSignal.source.cancel()
+            client.destroy()
             throw error
         }
         let result = command(["loadfile", localURL.absoluteString], reply: 1)
@@ -130,27 +203,47 @@ final class MPVPlayback {
     func close() {
         guard !closed else { return }
         closed = true
-        setPaused(true)
+        mpv_set_wakeup_callback(handle, nil, nil)
+        wakeSignal.source.cancel()
         let client = client
-        output.close { mpv_terminate_destroy(client.handle) }
+        DispatchQueue.global(qos: .userInitiated).async { client.destroy() }
     }
 
     deinit {
         if !closed {
             let client = client
-            output.close { mpv_terminate_destroy(client.handle) }
+            mpv_set_wakeup_callback(client.handle, nil, nil)
+            wakeSignal.source.cancel()
+            DispatchQueue.global(qos: .userInitiated).async { client.destroy() }
         }
     }
 
-    func takeFrame() -> CVPixelBuffer? { output.takeFrame() }
+    func startEvents(_ handler: @escaping @MainActor (MPVPlayback) -> Void) {
+        wakeSignal.source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                if let self, !self.closed { handler(self) }
+            }
+        }
+        mpv_set_wakeup_callback(handle, Self.wakeup, Unmanaged.passUnretained(wakeSignal).toOpaque())
+    }
+
+    func updateProjection(_ parameters: String) {
+        guard parameters != lastProjection else { return }
+        let result = parameters.withCString { value in
+            var value: UnsafePointer<CChar>? = value
+            return mpv_set_property_async(handle, 0, "glsl-shader-opts", MPV_FORMAT_STRING, &value)
+        }
+        if result >= 0 { lastProjection = parameters }
+    }
 
     func setPaused(_ paused: Bool) { mpv_set_property_string(handle, "pause", paused ? "yes" : "no") }
     func setRate(_ rate: Float) { mpv_set_property_string(handle, "speed", String(rate)) }
 
     func seek(to seconds: Double) -> Int32 {
         commandID += 1
-        let result = command(["seek", String(seconds), "absolute+exact"], reply: commandID)
-        if result >= 0 { seekRequest = SeekRequest(id: commandID) }
+        let flags = MPVSeekState.flags(remote: remote, width: state.decodedWidth, height: state.decodedHeight)
+        let result = command(["seek", String(seconds), flags], reply: commandID)
+        if result >= 0 { seekState.begin(commandID) }
         return result
     }
 
@@ -200,21 +293,11 @@ final class MPVPlayback {
                 }
             case MPV_EVENT_COMMAND_REPLY:
                 if event.reply_userdata == 1, event.error < 0 { state.errorCode = event.error }
-                if event.reply_userdata == seekRequest?.id {
-                    if event.error < 0 {
-                        state.seekError = event.error
-                        seekRequest = nil
-                    } else {
-                        seekRequest?.accepted = true
-                    }
-                }
+                seekState.reply(id: event.reply_userdata, code: event.error)
             case MPV_EVENT_SEEK:
-                if seekRequest?.accepted == true { seekRequest?.started = true }
+                seekState.seekStarted()
             case MPV_EVENT_PLAYBACK_RESTART:
-                if seekRequest?.started == true {
-                    state.seekCompleted = true
-                    seekRequest = nil
-                }
+                seekState.playbackRestarted()
             case MPV_EVENT_END_FILE:
                 if let end = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee {
                     state.ended = end.reason == MPV_END_FILE_REASON_EOF
@@ -225,6 +308,11 @@ final class MPVPlayback {
             }
         }
         guard state.loaded, !state.ended, state.errorCode == nil else { return state }
+        switch seekState.takeOutcome(engineSeeking: engineSeeking) {
+        case .completed: state.seekCompleted = true
+        case let .rejected(code): state.seekError = code
+        case nil: break
+        }
         if state.seekCompleted || state.seekError != nil {
             // A restart event can arrive before the observed position has been delivered to this client.
             var seconds: Double = 0
@@ -233,18 +321,8 @@ final class MPVPlayback {
             }
         }
         if tracksChanged { loadTracks() }
-        updateVideoSize()
-        state.seeking = engineSeeking || seekRequest != nil
-        state.renderFailure = output.renderFailure
-        state.outputPoolDrops = output.skippedFrames
+        state.seeking = engineSeeking || seekState.pending
         return state
-    }
-
-    private func updateVideoSize() {
-        guard let width = displayWidth.flatMap(Int.init(exactly:)), let height = displayHeight.flatMap(Int.init(exactly:)),
-              width > 0, height > 0, outputSize?.width != width || outputSize?.height != height else { return }
-        outputSize = (width, height)
-        output.setSize(width: width, height: height)
     }
 
     private func applyProperty(_ property: Property, value: mpv_event_property) {
@@ -261,13 +339,15 @@ final class MPVPlayback {
             if let number, number.isFinite { state.cacheDuration = number }
             else { state.cacheDuration = 0 }
         case .buffering: state.buffering = flag
-        case .seeking: engineSeeking = flag
+        case .seeking:
+            engineSeeking = flag
+            if flag { seekState.seekActivityObserved() }
         case .paused: state.paused = flag
         case .seekable: state.canSeek = flag
         case .audio: state.selectedAudio = integer.map { String($0) }
         case .subtitle: state.selectedSubtitle = integer.map { String($0) }
         case .subtitleText: state.subtitleText = String((string ?? "").prefix(1_600))
-        case .hardwareDecode: state.hardwareDecode = string == "videotoolbox-copy"
+        case .hardwareDecode: state.hardwareDecode = string == "videotoolbox"
         case .droppedFrames: state.droppedFrames = integer
         case .stereo:
             switch string {
@@ -277,8 +357,8 @@ final class MPVPlayback {
             }
         case .decodedWidth: state.decodedWidth = integer
         case .decodedHeight: state.decodedHeight = integer
-        case .displayWidth: displayWidth = integer
-        case .displayHeight: displayHeight = integer
+        case .hardwareFormat: state.hardwareFormat = string
+        case .videoConfigured: state.videoConfigured = flag
         }
     }
 

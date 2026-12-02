@@ -32,11 +32,12 @@
 		};
 		CF0000000000000000000002 = {
 			isa = PBXGroup;
-			children = (CF0000000000000000000003, CF0000000000000000000004, CF0000000000000000000005);
+			children = (CF0000000000000000000003, CF0000000000000000000004, CF0000000000000000000005, CF000000000000000000000F);
 			sourceTree = "<group>";
 		};
 		CF0000000000000000000003 /* ViewArc */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (CF0000000000000000000015);
 			path = ViewArc;
 			sourceTree = "<group>";
 		};
@@ -79,6 +80,16 @@
 			isa = PBXBuildFile;
 			productRef = CF000000000000000000000C;
 		};
+		CF000000000000000000000E /* PanoramaGPU.glsl in Resources */ = {
+			isa = PBXBuildFile;
+			fileRef = CF000000000000000000000F;
+		};
+		CF000000000000000000000F /* PanoramaGPU.glsl */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text;
+			path = ViewArc/VR/PanoramaGPU.glsl;
+			sourceTree = SOURCE_ROOT;
+		};
 		CF0000000000000000000010 /* ViewArc */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = CF0000000000000000000031;
@@ -101,7 +112,12 @@
 		};
 		CF0000000000000000000012 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
 		CF0000000000000000000013 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (CF0000000000000000000006, CF000000000000000000000D); runOnlyForDeploymentPostprocessing = 0;};
-		CF0000000000000000000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
+		CF0000000000000000000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (CF000000000000000000000E); runOnlyForDeploymentPostprocessing = 0;};
+		CF0000000000000000000015 /* PanoramaGPU.glsl explicit resource */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (VR/PanoramaGPU.glsl);
+			target = CF0000000000000000000010;
+		};
 		CF0000000000000000000020 /* ViewArcTests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = CF0000000000000000000032;

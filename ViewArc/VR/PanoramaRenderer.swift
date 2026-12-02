@@ -43,7 +43,6 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private let motion = MotionOrientation()
     private var frame: Frame?
     private var output: AVPlayerItemVideoOutput?
-    private var externalFrameProvider: (@MainActor () -> CVPixelBuffer?)?
     private var settings = VRSettings()
     private var resetGeneration = 0
     private var outputGeneration = 0
@@ -95,17 +94,13 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
 
     func configure(_ view: MTKView, output: AVPlayerItemVideoOutput?, settings: VRSettings,
                    extendedRange: Bool, active: Bool, resetGeneration: Int, outputGeneration: Int,
-                   mediaGeneration: Int, externalFrameProvider: (@MainActor () -> CVPixelBuffer?)? = nil) {
+                   mediaGeneration: Int) {
         let changedMedia = self.mediaGeneration != mediaGeneration
-        let usesExternalFrames = externalFrameProvider != nil
-        let changedSource = usesExternalFrames != (self.externalFrameProvider != nil)
-        let nativeOutput = usesExternalFrames ? nil : output
-        self.externalFrameProvider = externalFrameProvider
-        if self.output !== nativeOutput || self.outputGeneration != outputGeneration || changedMedia || changedSource {
-            self.output = nativeOutput
+        if self.output !== output || self.outputGeneration != outputGeneration || changedMedia {
+            self.output = output
             self.outputGeneration = outputGeneration
             self.mediaGeneration = mediaGeneration
-            if changedMedia || changedSource || (nativeOutput == nil && !usesExternalFrames) {
+            if changedMedia || output == nil {
                 frame = nil
                 CVMetalTextureCacheFlush(textureCache, 0)
             }
@@ -146,7 +141,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
                 motion.reset()
             }
         }
-        motion.setActive(active && (nativeOutput != nil || usesExternalFrames) && userWantsMotion)
+        motion.setActive(active && output != nil && userWantsMotion)
         reportDisplayIfChanged(for: view)
     }
 
@@ -162,7 +157,6 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         motion.setActive(false)
         outputGeneration += 1
         output = nil
-        externalFrameProvider = nil
         frame = nil
         CVMetalTextureCacheFlush(textureCache, 0)
     }
@@ -235,8 +229,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         lastSize = size
     }
 
-    private func nativePixelBuffer() -> CVPixelBuffer? {
-        guard let output else { return nil }
+    private func updateFrame() -> Bool {
+        guard let output else { return false }
         let time = output.itemTime(forHostTime: hostTime)
         let acquiringFirst = frame?.generation != outputGeneration
         let refreshPaused = !playerAdvances && playerTime.isNumeric && CMTimeCompare(playerTime, lastSampledTime) != 0
@@ -248,18 +242,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         if buffer == nil, playerTime.isNumeric, acquiringFirst || refreshPaused {
             buffer = output.copyPixelBuffer(forItemTime: playerTime, itemTimeForDisplay: &sampledTime)
         }
-        if buffer != nil { lastSampledTime = playerTime.isNumeric ? playerTime : sampledTime }
-        return buffer
-    }
-
-    private func updateFrame() -> Bool {
-        let buffer: CVPixelBuffer?
-        if let externalFrameProvider {
-            buffer = externalFrameProvider()
-        } else {
-            buffer = nativePixelBuffer()
-        }
         guard let pixelBuffer = buffer else { return false }
+        lastSampledTime = playerTime.isNumeric ? playerTime : sampledTime
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)

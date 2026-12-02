@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import Observation
+import QuartzCore
 import SwiftUI
 import UIKit
 import VideoToolbox
@@ -35,8 +36,8 @@ final class PlaybackController {
     private var mpvErrorCode: Int32?
     private var mpvUsesHardware = false
     private var mpvDroppedFrames: Int64?
-    private var mpvOutputPoolDrops = 0
-    private var mpvRenderFailure: MPVVideoOutput.RenderFailure?
+    private var mpvHardwareFormat: String?
+    private var mpvSurfaceSize: CGSize?
     private var mpvDecodedSize: String?
     private var mpvPaused = true
     private var mpvBuffering = false
@@ -107,7 +108,7 @@ final class PlaybackController {
     @ObservationIgnored private var relay: MediaRelay?
     @ObservationIgnored private var localMediaURL: URL?
     @ObservationIgnored private var mpvPlayback: MPVPlayback?
-    @ObservationIgnored private var mpvMonitor: Task<Void, Never>?
+    @ObservationIgnored private var lastMPVTimelineUpdate: TimeInterval = 0
     @ObservationIgnored private var mpvTracks: [MPVPlayback.Track] = []
     @ObservationIgnored private var reporter: PlaybackReportQueue?
     @ObservationIgnored private var didReportStart = false
@@ -188,8 +189,9 @@ final class PlaybackController {
         mpvErrorCode = nil
         mpvUsesHardware = false
         mpvDroppedFrames = nil
-        mpvOutputPoolDrops = 0
-        mpvRenderFailure = nil
+        mpvHardwareFormat = nil
+        mpvSurfaceSize = nil
+        lastMPVTimelineUpdate = 0
         mpvDecodedSize = nil
         mpvPaused = true
         mpvBuffering = false
@@ -425,30 +427,51 @@ final class PlaybackController {
     }
 
     private func startMPV(at playhead: Double) {
-        guard let localMediaURL else { return }
         status = .loading
-        pendingResume = nil
+        pendingResume = playhead
         itemReachedReady = false
         resetVideoOutput()
         panoramaPresentation = .waiting
         isExternalPlayback = true
         if let relay { captureRelayEvidence(from: relay) }
+    }
+
+    func attachMPVSurface(_ layer: MPVMetalLayer, generation: Int, projection: String) {
+        guard generation == transportGeneration, isExternalPlayback, status == .loading,
+              mpvPlayback == nil, let localMediaURL, let resume = pendingResume else { return }
+        guard let shader = Bundle.main.url(forResource: "PanoramaGPU", withExtension: "glsl") else {
+            fail(.externalOpening, error: nil)
+            return
+        }
+        pendingResume = nil
+        layer.observeFirstPresentation { [weak self] size in
+            Task { @MainActor in
+                guard let self, self.transportGeneration == generation, self.mpvPlayback != nil,
+                      self.status != .failed else { return }
+                self.mpvSurfaceSize = size
+                self.panoramaPresentation = .displayed
+                if let relay = self.relay { self.captureRelayEvidence(from: relay) }
+            }
+        }
         do {
-            let playback = try MPVPlayback(localURL: localMediaURL, resume: playhead, rate: rate)
+            let playback = try MPVPlayback(localURL: localMediaURL, resume: resume, rate: rate,
+                                           remote: currentInput?.route.source.isRemote == true, layer: layer,
+                                           shader: shader, projection: projection)
             mpvPlayback = playback
-            mpvMonitor = Task { [weak self, weak playback] in
-                while !Task.isCancelled, let playback {
-                    self?.sampleMPV(playback)
-                    try? await Task.sleep(for: .milliseconds(200))
-                }
+            playback.startEvents { [weak self] playback in
+                guard let self, self.transportGeneration == generation, self.mpvPlayback === playback else { return }
+                self.sampleMPV(playback)
             }
         } catch {
-            mpvErrorCode = (error as? MPVPlayback.Failure)?.code ?? (error as? MPVVideoOutput.InitializationError)?.status
+            mpvErrorCode = (error as? MPVPlayback.Failure)?.code
             fail(.externalOpening, error: nil)
         }
     }
 
-    func externalVideoFrame() -> CVPixelBuffer? { mpvPlayback?.takeFrame() }
+    func updateMPVProjection(_ projection: String, generation: Int) {
+        guard generation == transportGeneration else { return }
+        mpvPlayback?.updateProjection(projection)
+    }
 
     private func sampleMPV(_ playback: MPVPlayback) {
         let snapshot = playback.sample()
@@ -458,7 +481,12 @@ final class PlaybackController {
             return
         }
         if let seconds = snapshot.duration, seconds > 0 { duration = seconds }
-        if let seconds = snapshot.position, !snapshot.seeking || snapshot.seekCompleted { position = max(0, seconds) }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let seconds = snapshot.position, !snapshot.seeking || snapshot.seekCompleted,
+           snapshot.seekCompleted || snapshot.seekError != nil || now - lastMPVTimelineUpdate >= 0.1 {
+            position = max(0, seconds)
+            lastMPVTimelineUpdate = now
+        }
         mpvPaused = snapshot.paused
         mpvBuffering = snapshot.buffering
         mpvCanSeek = snapshot.canSeek
@@ -501,12 +529,11 @@ final class PlaybackController {
         videoTrackCount = snapshot.videoTrackCount
         mpvUsesHardware = snapshot.hardwareDecode
         mpvDroppedFrames = snapshot.droppedFrames
-        mpvOutputPoolDrops = snapshot.outputPoolDrops
-        mpvRenderFailure = snapshot.renderFailure
+        mpvHardwareFormat = snapshot.hardwareFormat
         if let width = snapshot.decodedWidth, let height = snapshot.decodedHeight, width > 0, height > 0 {
             mpvDecodedSize = "\(width) × \(height)"
         }
-        if let stereo = snapshot.stereo, automaticVRFormat.stereo != stereo {
+        if let stereo = snapshot.stereo, automaticVRFormat.packing == .automatic, automaticVRFormat.stereo != stereo {
             automaticVRFormat.stereo = stereo
             automaticVRFormat.packing = .automatic
             if manualVRFormat == nil { applyVRFormat(automaticVRFormat) }
@@ -514,6 +541,9 @@ final class PlaybackController {
         if becameReady { activatePlayback() }
         guard status != .failed else { return }
         status = isPlaying && snapshot.buffering ? .buffering : .ready
+#if targetEnvironment(simulator)
+        if snapshot.videoConfigured, snapshot.videoTrackCount > 0 { panoramaPresentation = .displayed }
+#endif
         if panoramaPresentation == .waiting {
             if snapshot.videoTrackCount == 0 {
                 finishPanoramaWithFailure(.noFrame)
@@ -522,12 +552,10 @@ final class PlaybackController {
             }
         }
         if didReportStart, mpvSeekTarget == nil, snapshot.seekCompleted || currentTrackSelection() != lastReportedTracks
-            || (isPlaying && ProcessInfo.processInfo.systemUptime - lastReport >= 10) { sendProgress() }
+            || (isPlaying && now - lastReport >= 10) { sendProgress() }
     }
 
     private func stopMPV() {
-        mpvMonitor?.cancel()
-        mpvMonitor = nil
         mpvPlayback?.close()
         mpvPlayback = nil
         mpvSeekTarget = nil
@@ -857,7 +885,7 @@ final class PlaybackController {
     }
 
     func retryPanorama() {
-        guard needsVideoOutput, case .failed = panoramaPresentation else { return }
+        guard !isExternalPlayback, needsVideoOutput, case .failed = panoramaPresentation else { return }
         panoramaPresentation = .waiting
         frameDeadline.reset()
         synchronizeVideoOutput()
@@ -1078,8 +1106,8 @@ final class PlaybackController {
     var diagnostics: String {
         let current = player.currentItem
         let videoSize = current?.presentationSize ?? .zero
-        let width = panoramaDiagnostics?.width ?? Int(exactly: videoSize.width.rounded()) ?? 0
-        let height = panoramaDiagnostics?.height ?? Int(exactly: videoSize.height.rounded()) ?? 0
+        let width = panoramaDiagnostics?.width ?? Int(exactly: (mpvSurfaceSize?.width ?? videoSize.width).rounded()) ?? 0
+        let height = panoramaDiagnostics?.height ?? Int(exactly: (mpvSurfaceSize?.height ?? videoSize.height).rounded()) ?? 0
         let access = current?.accessLog()?.events.last
         let hardware = [("H.264", kCMVideoCodecType_H264), ("HEVC", kCMVideoCodecType_HEVC),
                         ("VP9", kCMVideoCodecType_VP9), ("AV1", kCMVideoCodecType_AV1)]
@@ -1088,7 +1116,7 @@ final class PlaybackController {
             "ViewArc 构建 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知")",
             "播放方式 \(currentInput.map { String(describing: $0.route.mode) } ?? "未知")",
             "播放引擎 \(isExternalPlayback ? "mpv" : "AVPlayer")",
-            "渲染画面 \(width) × \(height)",
+            "\(isExternalPlayback ? "首帧视口" : "渲染画面") \(width) × \(height)",
             "\(isExternalPlayback ? "mpv 估计包缓冲" : "缓冲") \(String(format: "%.1f", max(0, bufferedPosition - position))) 秒",
             "硬件解码能力 \(hardware)"
         ]
@@ -1128,12 +1156,12 @@ final class PlaybackController {
             else { activity = mpvPaused ? "已暂停" : "播放中" }
             lines.append("mpv 状态 \(activity) · 位置 \(String(format: "%.1f", position)) 秒")
             if let mpvDecodedSize { lines.append("mpv 解码尺寸 \(mpvDecodedSize)") }
-            lines.append("mpv 画面 \(panoramaDiagnostics?.displayed == true ? "已呈现" : "未呈现") · \(mpvUsesHardware ? "VideoToolbox" : "未报告硬解")")
+            let format = ["nv12", "p010", "p010le", "p010be"].first { $0 == mpvHardwareFormat }
+            lines.append("mpv GPU 输出 Vulkan / MoltenVK · \(mpvSurfaceSize == nil ? "未确认呈现" : "已呈现") · \(mpvUsesHardware ? "VideoToolbox" : "未报告硬解")")
+            if let format { lines.append("硬解表面格式 \(format.uppercased())") }
             if let mpvDroppedFrames, mpvDroppedFrames >= 0 { lines.append("mpv 视频输出累计丢帧 \(mpvDroppedFrames)") }
-            if mpvOutputPoolDrops > 0 { lines.append("画面缓冲区满时跳过 \(mpvOutputPoolDrops) 帧") }
             if let mpvSeekError { lines.append("mpv 跳转错误 \(mpvSeekError)") }
             if let mpvErrorCode { lines.append("mpv 错误 \(mpvErrorCode)") }
-            if let mpvRenderFailure { lines.append("mpv 帧输出 \(mpvRenderFailure.stage.rawValue) \(mpvRenderFailure.status)") }
             if switchedFromNative { lines.append("原片 已从 AVPlayer 切换至 mpv") }
         } else {
             lines.append("原生画面 \(nativeVideoReady ? "已就绪" : nativeVideoTimedOut ? "未取得首帧" : "等待")")
