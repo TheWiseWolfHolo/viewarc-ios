@@ -15,6 +15,7 @@ struct PlaybackInput: Sendable {
     var resumeSeconds: Double = 0
     var settings: VRSettings = .init()
     var waitForRequestedNativeTracks = false
+    var approvedMediaRedirectHosts: Set<String> = []
     var report: (@Sendable (PlaybackEvent) async -> Void)? = nil
 }
 

@@ -86,6 +86,10 @@ final class RoutesTests: XCTestCase {
         XCTAssertEqual(compatible["AllowVideoStreamCopy"], "false")
         XCTAssertEqual(compatible["AllowAudioStreamCopy"], "false")
         XCTAssertEqual(compatible["EnableAutoStreamCopy"], "false")
+        XCTAssertEqual(compatible["MaxWidth"], "3840")
+        XCTAssertEqual(compatible["MaxHeight"], "2160")
+        XCTAssertEqual(compatible["MaxFramerate"], "30")
+        XCTAssertEqual(compatible["VideoBitRate"], "19500000")
     }
 
     func testCompatibilityRequestDisablesCopyAndUsesConservativeCodecs() throws {
@@ -101,12 +105,44 @@ final class RoutesTests: XCTestCase {
         XCTAssertEqual(fields["MediaSourceId"] as? String, "hls-source")
         XCTAssertEqual(fields["AudioStreamIndex"] as? Int, 4)
         XCTAssertEqual(fields["SubtitleStreamIndex"] as? Int, 7)
+        XCTAssertEqual(fields["MaxStreamingBitrate"] as? Int, 20_000_000)
         let profile = try XCTUnwrap(fields["DeviceProfile"] as? [String: Any])
+        XCTAssertEqual(profile["MaxStreamingBitrate"] as? Int, 20_000_000)
         let hls = try XCTUnwrap((profile["TranscodingProfiles"] as? [[String: Any]])?.first)
         XCTAssertEqual(hls["Protocol"] as? String, "hls")
         XCTAssertEqual(hls["VideoCodec"] as? String, "h264")
         XCTAssertEqual(hls["AudioCodec"] as? String, "aac")
         XCTAssertEqual(hls["EnableSubtitlesInManifest"] as? Bool, true)
+        let conditions = try XCTUnwrap(hls["Conditions"] as? [[String: String]])
+        XCTAssertEqual(conditions, [
+            ["Condition": "LessThanEqual", "Property": "Width", "Value": "3840"],
+            ["Condition": "LessThanEqual", "Property": "Height", "Value": "2160"],
+            ["Condition": "LessThanEqual", "Property": "VideoFramerate", "Value": "30"],
+        ])
+    }
+
+    func testCompatibilityPreservesLowerLimitsAndLeavesRemuxUntouched() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        let source = try info("""
+            {"Id":"hls","SupportsTranscoding":true,
+             "TranscodingUrl":"/Videos/show/master.m3u8?MaxWidth=1920&maxWidth=7680&maxHeight=4320&MaxFramerate=23.976&VideoBitrate=7200000",
+             "MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}
+            """)
+        let copied = try client.playbackRoute(for: account, itemID: "show", info: source)
+        XCTAssertEqual(copied.mode, .remux)
+        XCTAssertTrue(copied.url.absoluteString.contains("maxHeight=4320"))
+        XCTAssertFalse(copied.url.absoluteString.contains("MaxHeight=2160"))
+
+        let compatible = try client.playbackRoute(for: account, itemID: "show", info: source, allowTranscode: true,
+                                                  excludingModes: [.directPlay, .remux])
+        let values = Dictionary(uniqueKeysWithValues: try XCTUnwrap(
+            URLComponents(url: compatible.url, resolvingAgainstBaseURL: false)?.queryItems
+        ).compactMap { item in item.value.map { (item.name.lowercased(), $0) } })
+        XCTAssertEqual(values["maxwidth"], "1920")
+        XCTAssertEqual(values["maxheight"], "2160")
+        XCTAssertEqual(values["maxframerate"], "23.976")
+        XCTAssertEqual(values["videobitrate"], "7200000")
     }
 
     func testRemuxAcceptsSelectedTextRenditionAndRejectsBurnIn() throws {
@@ -202,6 +238,24 @@ final class RoutesTests: XCTestCase {
         for value in [account as Any, auth, result, result.mediaSources[0]] {
             XCTAssertFalse(String(reflecting: value).contains("fixture-secret"))
             XCTAssertTrue(Mirror(reflecting: value).children.isEmpty)
+        }
+    }
+
+    func testForeignCredentialDetectionAllowsUnrelatedSignedParameters() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let authorization = client.playbackAuthorization(for: try fixtureAccount())
+        for candidate in [
+            "https://cdn.example/media?ApiKey=opaque-cdn-signature&token=new-token",
+            "https://cdn.example/media?payload=fixture%2Dother&redirect=%25ff",
+        ] {
+            XCTAssertFalse(authorization.containsCredential(in: try XCTUnwrap(URL(string: candidate))))
+        }
+        for candidate in [
+            "https://cdn.example/fixture-secret/segment.m4s",
+            "https://cdn.example/media?credential=%66ixture-secre%74",
+            "https://cdn.example/media?signature=%FF&redirect=fixture%252Dsecret",
+        ] {
+            XCTAssertTrue(authorization.containsCredential(in: try XCTUnwrap(URL(string: candidate))))
         }
     }
 

@@ -8,7 +8,8 @@ struct MediaDetailsView: View {
     let initial: MediaItem
 
     @State private var detail: MediaItem?
-    @State private var info: PlaybackInfo?
+    @State private var loadedSourceOptions: [MediaSourceInfo]?
+    @State private var sourceOptionsTask: Task<Void, Never>?
     @State private var issue: String?
     @State private var notice: String?
     @State private var sourceID: String?
@@ -22,8 +23,9 @@ struct MediaDetailsView: View {
     @State private var playing: PlayerPresentation?
 
     private var item: MediaItem { detail ?? initial }
+    private var sourceOptions: [MediaSourceInfo] { loadedSourceOptions ?? item.mediaSources ?? [] }
     private var source: MediaSourceInfo? {
-        info?.mediaSources.first { $0.id == sourceID } ?? info?.mediaSources.first
+        sourceOptions.first { $0.id == sourceID } ?? sourceOptions.first
     }
     private var resumeSeconds: Double { Double(item.positionTicks ?? 0) / 10_000_000 }
     private var preparingPlayback: Bool { playOperation != nil }
@@ -40,13 +42,18 @@ struct MediaDetailsView: View {
                     if !metadata.isEmpty { Text(metadata).font(.subheadline).foregroundStyle(.secondary) }
                 }
 
-                if let info, info.mediaSources.isEmpty {
-                    Label("没有可播放的视频片源", systemImage: "film")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                } else if item.isPlayable || source != nil {
+                if item.isPlayable || source != nil {
                     playButtons
-                    if let source, let info { mediaOptions(source, info: info).disabled(preparingPlayback) }
-                } else if !item.isFolder, info != nil || issue != nil {
+                    if let source {
+                        mediaOptions(source, sources: sourceOptions).disabled(preparingPlayback)
+                    }
+                    if loadedSourceOptions == nil, sourceOptions.isEmpty || sourceOptions.contains(where: { $0.videoStream == nil }) {
+                        Button("读取片源选项", action: loadSourceOptions)
+                            .font(.subheadline)
+                            .disabled(preparingPlayback || sourceOptionsTask != nil)
+                        if sourceOptionsTask != nil { ProgressView("正在读取选项").font(.footnote) }
+                    }
+                } else if detail != nil || issue != nil {
                     Label("没有可播放的视频片源", systemImage: "film")
                         .font(.subheadline).foregroundStyle(.secondary)
                 } else {
@@ -81,7 +88,10 @@ struct MediaDetailsView: View {
             }
         }
         .task(id: model.libraryRevision) { await reload() }
-        .onDisappear { playOperation?.cancel() }
+        .onDisappear {
+            playOperation?.cancel()
+            sourceOptionsTask?.cancel()
+        }
         .onChange(of: audioIndex) { _, _ in compatibilityAttempt = nil }
         .onChange(of: subtitleIndex) { _, _ in compatibilityAttempt = nil }
         .fullScreenCover(item: $playing, onDismiss: retryAfterClosing) { presentation in
@@ -95,7 +105,7 @@ struct MediaDetailsView: View {
             Button("允许本次转码") { beginPlayback(attempt.retry(mode: .transcode)) }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("服务器将重新编码视频和音频。高分辨率全景片源会增加服务器负载，也可能降低画质。")
+            Text("Jellyfin 将重新编码为 H.264／AAC，输出最高 3840 × 2160、30 帧／秒，按 20 Mbps 上限协商。高分辨率片源可能降低画质。")
         }
         .alert("影片", isPresented: .init(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("好", role: .cancel) { notice = nil }
@@ -115,7 +125,7 @@ struct MediaDetailsView: View {
             }.font(.subheadline)
             if preparingPlayback { ProgressView("正在准备播放").font(.subheadline) }
         }
-        .disabled(preparingPlayback || info?.mediaSources.isEmpty != false)
+        .disabled(preparingPlayback || sourceOptionsTask != nil)
     }
 
     @ViewBuilder private var alternateButtons: some View {
@@ -128,9 +138,9 @@ struct MediaDetailsView: View {
         }
     }
 
-    private func mediaOptions(_ source: MediaSourceInfo, info: PlaybackInfo) -> some View {
+    private func mediaOptions(_ source: MediaSourceInfo, sources: [MediaSourceInfo]) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            if info.mediaSources.count > 1 {
+            if sources.count > 1 {
                 Picker("片源", selection: Binding(
                     get: { sourceID },
                     set: { selection in
@@ -141,12 +151,12 @@ struct MediaDetailsView: View {
                     }
                 )) {
                     Text("自动选择").tag(nil as String?)
-                    ForEach(info.mediaSources, id: \.id) { entry in
+                    ForEach(sources, id: \.id) { entry in
                         Text(entry.name ?? entry.container?.uppercased() ?? "影片片源").tag(Optional(entry.id))
                     }
                 }
             }
-            if (sourceID != nil || info.mediaSources.count == 1), source.audioStreams.count > 1 {
+            if (sourceID != nil || sources.count == 1), source.audioStreams.count > 1 {
                 Picker("音轨", selection: $audioIndex) {
                     Text("自动").tag(nil as Int?)
                     ForEach(source.audioStreams, id: \.index) { track in
@@ -154,7 +164,7 @@ struct MediaDetailsView: View {
                     }
                 }
             }
-            if (sourceID != nil || info.mediaSources.count == 1), !source.subtitleStreams.isEmpty {
+            if (sourceID != nil || sources.count == 1), !source.subtitleStreams.isEmpty {
                 Picker("字幕", selection: $subtitleIndex) {
                     Text("自动").tag(nil as Int?)
                     Text("关闭").tag(Optional(-1))
@@ -179,10 +189,7 @@ struct MediaDetailsView: View {
             let loaded = try await model.client.item(for: account, id: initial.id)
             try Task.checkCancellation()
             detail = loaded
-            let sources = try await model.client.playbackInfo(for: account, itemID: loaded.id, sourceID: nil)
-            try Task.checkCancellation()
-            info = sources
-            if let sourceID, !sources.mediaSources.contains(where: { $0.id == sourceID }) {
+            if let sourceID, !sourceOptions.contains(where: { $0.id == sourceID }) {
                 self.sourceID = nil
                 audioIndex = nil
                 subtitleIndex = nil
@@ -191,6 +198,22 @@ struct MediaDetailsView: View {
             model.handle(error, account: account)
             issue = arcMessage(error)
         } catch {}
+    }
+
+    private func loadSourceOptions() {
+        guard sourceOptionsTask == nil, playOperation == nil else { return }
+        sourceOptionsTask = Task {
+            defer { sourceOptionsTask = nil }
+            do {
+                let info = try await model.client.playbackInfo(for: account, itemID: initial.id)
+                try Task.checkCancellation()
+                loadedSourceOptions = info.mediaSources
+                if info.mediaSources.isEmpty { notice = "服务器没有返回可选的媒体片源。" }
+            } catch where !Task.isCancelled {
+                model.handle(error, account: account)
+                notice = arcMessage(error)
+            } catch {}
+        }
     }
 
     private func toggleFavorite() async {
@@ -218,7 +241,7 @@ struct MediaDetailsView: View {
     }
 
     private func beginPlayback(_ attempt: PlaybackAttempt) {
-        guard playOperation == nil, playing == nil, model.isCurrent(account) else { return }
+        guard playOperation == nil, sourceOptionsTask == nil, playing == nil, model.isCurrent(account) else { return }
         playOperation = Task {
             defer { playOperation = nil }
             await play(attempt)
@@ -260,7 +283,8 @@ struct MediaDetailsView: View {
             let input = PlaybackInput(
                 route: route, authorization: model.client.playbackAuthorization(for: account),
                 resumeSeconds: attempt.position, settings: VRPreferences.load(for: key) ?? suggested,
-                waitForRequestedNativeTracks: route.mode == .directPlay && (attempt.audioIndex != nil || attempt.subtitleIndex != nil)
+                waitForRequestedNativeTracks: route.mode == .directPlay && (attempt.audioIndex != nil || attempt.subtitleIndex != nil),
+                approvedMediaRedirectHosts: model.approvedMediaRedirectHosts(for: account.profile.server)
             ) { event in
                 let kind: ViewArcCore.PlaybackEvent
                 let seconds: Double

@@ -29,6 +29,7 @@ func arcMessage(_ error: JellyfinError) -> String {
     case .redirectRejected: "服务器返回了不安全的重定向，请使用最终的服务器地址。"
     case .invalidMediaRoute: "此媒体地址无法安全打开。"
     case .transcodingRequired: "此片源需要服务器转码。"
+    case .transcodingNotAllowed: "Jellyfin 未给当前账号开启所需的转码权限。此服务器仍可播放设备支持的原片。"
     case .unsupportedMedia: "当前播放器无法打开此片源。"
     case .network(let code):
         switch code {

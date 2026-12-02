@@ -14,6 +14,10 @@ final class PlaybackController {
     let player = AVPlayer()
     private(set) var status: PlaybackStatus = .idle
     private(set) var errorMessage: String?
+    private var failurePhase: PlaybackFailurePhase?
+    private var relayFailures: [RelayPlaybackFailure] = []
+    private var relayEvidence: String?
+    private var systemErrors: [PlaybackSystemErrorCode] = []
     private(set) var panoramaPresentation: PanoramaPresentation = .disabled
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
@@ -44,10 +48,17 @@ final class PlaybackController {
         return issue.message
     }
 
+    var mediaRedirectApprovalHost: String? {
+        guard let failure = primaryRelayFailure,
+              case let .redirectApprovalRequired(host) = failure.reason else { return nil }
+        return host
+    }
+
     @ObservationIgnored private var currentInput: PlaybackInput?
     @ObservationIgnored private var relay: MediaRelay?
     @ObservationIgnored private var reporter: PlaybackReportQueue?
     @ObservationIgnored private var didReportStart = false
+    @ObservationIgnored private var itemReachedReady = false
     @ObservationIgnored private var lastReport: TimeInterval = 0
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
@@ -100,13 +111,24 @@ final class PlaybackController {
         let generation = transportGeneration
         status = .loading
         errorMessage = nil
+        failurePhase = nil
+        relayFailures = []
+        relayEvidence = nil
+        systemErrors = []
+        itemReachedReady = false
         position = resume.isFinite ? max(0, resume) : 0
         duration = 0
         lastReport = ProcessInfo.processInfo.systemUptime
         isPlaying = scenePhase == .active
         resumeAfterInactive = scenePhase == .inactive
         pendingResume = position
-        let relay = MediaRelay(authorization: input.authorization, mode: input.route.mode)
+        let relay = MediaRelay(authorization: input.authorization, mode: input.route.mode,
+                               approvedMediaRedirectHosts: input.approvedMediaRedirectHosts) { [weak self] failure in
+            Task { @MainActor in
+                guard let self, generation == self.transportGeneration else { return }
+                self.recordRelayFailure(failure)
+            }
+        }
         self.relay = relay
         do {
             let localURL = try await relay.start(with: input.route.url)
@@ -119,7 +141,7 @@ final class PlaybackController {
             if generation == transportGeneration { close() }
         } catch {
             guard generation == transportGeneration else { return }
-            fail("无法打开媒体流，请检查服务器和网络连接。")
+            fail(.relayStartup, error: error)
         }
     }
 
@@ -162,10 +184,11 @@ final class PlaybackController {
                     self.deactivateAudio()
                 }
             },
-            center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
+            center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] notice in
+                let error = notice.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? any Error
                 Task { @MainActor in
                     guard let self, generation == self.transportGeneration else { return }
-                    self.fail("播放中断。你可以重试当前媒体流。")
+                    self.fail(self.itemReachedReady ? .reading : .opening, error: error)
                 }
             },
             center.addObserver(forName: AVPlayerItem.playbackStalledNotification, object: item, queue: .main) { [weak self] _ in
@@ -195,6 +218,7 @@ final class PlaybackController {
         guard generation == transportGeneration, let item = player.currentItem else { return }
         switch item.status {
         case .readyToPlay:
+            itemReachedReady = true
             guard let resume = pendingResume else { return }
             pendingResume = nil
             let mediaDuration = item.duration.seconds
@@ -208,11 +232,11 @@ final class PlaybackController {
                 loadTrackGroups(from: item, generation: generation)
             }
         case .failed:
-            fail("设备未能播放该媒体流。请重试，或从详情页选择兼容播放。")
+            fail(itemReachedReady ? .reading : .opening, error: item.error)
         case .unknown:
             break
         @unknown default:
-            fail("系统无法识别当前播放状态。")
+            fail(.playerState, error: item.error)
         }
     }
 
@@ -395,11 +419,61 @@ final class PlaybackController {
         }
     }
 
-    private func fail(_ message: String) {
+    private var primaryRelayFailure: RelayPlaybackFailure? {
+        if let throttling = relayFailures.last(where: { $0.stage != .subtitle && $0.reason == .upstreamHTTP(429) }) {
+            return throttling
+        }
+        return relayFailures.last {
+            if case .redirectApprovalRequired = $0.reason { return true }
+            return false
+        } ?? relayFailures.last { $0.stage == .source || $0.stage == .playlist }
+            ?? relayFailures.last { $0.stage == .segment || $0.stage == .loopback }
+    }
+
+    private func recordRelayFailure(_ failure: RelayPlaybackFailure) {
+        relayFailures.removeAll { $0 == failure }
+        relayFailures.append(failure)
+        if relayFailures.count > 8 { relayFailures.removeFirst() }
+        if status == .failed, let primaryRelayFailure {
+            errorMessage = primaryRelayFailure.message
+            return
+        }
+        if failure.stage != .subtitle {
+            switch failure.reason {
+            case .redirectApprovalRequired, .upstreamHTTP(429):
+                fail(itemReachedReady ? .reading : .opening, error: nil)
+            default:
+                break
+            }
+        }
+    }
+
+    private func fail(_ phase: PlaybackFailurePhase, error: (any Error)?) {
+        for code in PlaybackSystemErrorCode.chain(for: error) where !systemErrors.contains(code) {
+            systemErrors.append(code)
+        }
+        if let itemError = player.currentItem?.errorLog()?.events.last {
+            let domain: String? = itemError.errorDomain
+            let code = PlaybackSystemErrorCode(domain: domain ?? "", code: itemError.errorStatusCode)
+            if !systemErrors.contains(code) { systemErrors.append(code) }
+        }
+        guard status != .failed else { return }
+        pendingResume = nil
+        seekGeneration += 1
+        seeking = false
         pause()
+        failurePhase = phase
+        errorMessage = primaryRelayFailure?.message ?? phase.message
         status = .failed
-        errorMessage = message
-        relay?.stop()
+        if let relay {
+            relay.stop()
+            let generation = transportGeneration
+            Task { [weak self] in
+                let evidence = await relay.diagnosticEvidence()
+                guard let self, generation == self.transportGeneration else { return }
+                self.relayEvidence = evidence
+            }
+        }
         relay = nil
     }
 
@@ -617,15 +691,26 @@ final class PlaybackController {
                         ("VP9", kCMVideoCodecType_VP9), ("AV1", kCMVideoCodecType_AV1)]
             .map { "\($0.0) \(VTIsHardwareDecodeSupported($0.1) ? "✓" : "×")" }.joined(separator: " · ")
         var lines = [
+            "ViewArc 构建 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知")",
             "播放方式 \(currentInput.map { String(describing: $0.route.mode) } ?? "未知")",
             "画面 \(width) × \(height)",
             "缓冲 \(String(format: "%.1f", max(0, bufferedPosition - position))) 秒",
             "硬件解码能力 \(hardware)"
         ]
+        if let failurePhase { lines.append("失败阶段 \(failurePhase.rawValue)") }
+        if let relayEvidence { lines.append(relayEvidence) }
+        if !systemErrors.isEmpty { lines.append("系统错误 \(systemErrors.map(\.label).joined(separator: " · "))") }
+        lines.append(contentsOf: relayFailures.map(\.diagnosticLine))
+        if let source = currentInput?.route.source {
+            lines.append(source.isRemote ? "片源（服务器标记） 远程" : "片源（服务器标记） 本地")
+        }
         // Only known codec names and numeric fields from the server enter exported diagnostics.
         if let stream = currentInput?.route.source.videoStream {
             let knownCodecs: Set<String> = ["h264", "hevc", "h265", "av1", "vp9", "mpeg4", "mpeg2video"]
             if let codec = stream.codec?.lowercased(), knownCodecs.contains(codec) { lines.append("源视频编码 \(codec)") }
+            if let width = stream.width, let height = stream.height, width > 0, height > 0 {
+                lines.append("源分辨率 \(width) × \(height)")
+            }
             if let depth = stream.bitDepth, (8...16).contains(depth) { lines.append("源视频位深 \(depth) bit") }
         }
         if let bitrate = currentInput?.route.source.bitrate, bitrate > 0 {
@@ -637,7 +722,6 @@ final class PlaybackController {
             }
             if access.numberOfDroppedVideoFrames >= 0 { lines.append("丢帧 \(access.numberOfDroppedVideoFrames)") }
         }
-        if let code = current?.error.map({ ($0 as NSError).code }) { lines.append("系统播放错误 \(code)") }
         if let renderingError { lines.append("全景画面 \(renderingError)") }
         if let trackSelectionNotice { lines.append(trackSelectionNotice) }
         return lines.joined(separator: "\n")

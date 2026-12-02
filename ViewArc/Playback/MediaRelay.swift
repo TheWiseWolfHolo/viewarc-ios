@@ -5,23 +5,35 @@ import ViewArcCore
 // The player sees only local, per-session URLs. The relay owns every authenticated request.
 final class MediaRelay: @unchecked Sendable {
     enum RelayError: Error { case unauthorizedTarget, listener, targetLimit }
+    enum Milestone { case requested, responded, payload, rangeIgnored }
 
     private let queue = DispatchQueue(label: "app.viewarc.media-relay")
     private let authorization: PlaybackAuthorization
     private let mode: PlaybackMode
+    private let approvedMediaRedirectHosts: Set<String>
+    private let onFailure: @Sendable (RelayPlaybackFailure) -> Void
     private let capability = UUID().uuidString.lowercased()
     private var listener: NWListener?
     private var upstream: RelayUpstream?
     private var port: NWEndpoint.Port?
+    private var entryPath: String?
     private var startContinuation: CheckedContinuation<URL, Error>?
     private var transfers: [UUID: RelayTransfer] = [:]
     private var targets: [String: URL] = [:]
     private var paths: [URL: String] = [:]
     private var closed = false
+    private var connectionCount = 0
+    private var requestCount = 0
+    private var responseCount = 0
+    private var payloadCount = 0
+    private var ignoredRanges = 0
 
-    init(authorization: PlaybackAuthorization, mode: PlaybackMode) {
+    init(authorization: PlaybackAuthorization, mode: PlaybackMode, approvedMediaRedirectHosts: Set<String> = [],
+         onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void) {
         self.authorization = authorization
         self.mode = mode
+        self.approvedMediaRedirectHosts = approvedMediaRedirectHosts
+        self.onFailure = onFailure
     }
 
     func start(with url: URL) async throws -> URL {
@@ -30,7 +42,7 @@ final class MediaRelay: @unchecked Sendable {
                 queue.async {
                     guard !self.closed else { continuation.resume(throwing: CancellationError()); return }
                     do {
-                        guard self.authorization.permits(url) else { throw RelayError.unauthorizedTarget }
+                        guard self.authorizedURL(url) != nil else { throw RelayError.unauthorizedTarget }
                         let parameters = NWParameters.tcp
                         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
                         let listener = try NWListener(using: parameters)
@@ -39,7 +51,11 @@ final class MediaRelay: @unchecked Sendable {
                         listener.stateUpdateHandler = { [weak self] state in self?.handle(state, initialURL: url) }
                         listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
                         listener.start(queue: self.queue)
+                    } catch RelayError.unauthorizedTarget {
+                        self.onFailure(RelayPlaybackFailure(stage: RelayPlaybackFailure.Stage(resourceURL: url), reason: .rejectedInitialSource))
+                        continuation.resume(throwing: RelayError.unauthorizedTarget)
                     } catch {
+                        self.reportListenerFailure(error as? NWError)
                         continuation.resume(throwing: error)
                     }
                 }
@@ -51,6 +67,25 @@ final class MediaRelay: @unchecked Sendable {
 
     func stop() {
         queue.async { self.teardown() }
+    }
+
+    func diagnosticEvidence() async -> String {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let listener = self.port == nil ? "未就绪" : "曾就绪"
+                let details = "本机中继 \(listener) · 接入 \(self.connectionCount) · 已向服务器发起 \(self.requestCount) · 响应 \(self.responseCount) · 正文 \(self.payloadCount)"
+                continuation.resume(returning: self.ignoredRanges == 0 ? details : "\(details) · 未获分段响应 \(self.ignoredRanges)")
+            }
+        }
+    }
+
+    private func count(_ milestone: Milestone) {
+        switch milestone {
+        case .requested: requestCount += 1
+        case .responded: responseCount += 1
+        case .payload: payloadCount += 1
+        case .rangeIgnored: ignoredRanges += 1
+        }
     }
 
     private func teardown() {
@@ -79,18 +114,31 @@ final class MediaRelay: @unchecked Sendable {
                 guard let listeningPort = listener?.port else { throw RelayError.listener }
                 port = listeningPort
                 upstream = RelayUpstream(queue: queue)
-                continuation.resume(returning: try localURL(for: initialURL))
+                let local = try localURL(for: initialURL)
+                entryPath = local.path
+                continuation.resume(returning: local)
             } catch {
+                reportListenerFailure(error as? NWError)
                 continuation.resume(throwing: error)
                 teardown()
             }
-        case .waiting, .failed, .cancelled:
+        case let .waiting(error), let .failed(error):
+            reportListenerFailure(error)
+            startContinuation?.resume(throwing: RelayError.listener)
+            startContinuation = nil
+            teardown()
+        case .cancelled:
+            reportListenerFailure(nil)
             startContinuation?.resume(throwing: RelayError.listener)
             startContinuation = nil
             teardown()
         default:
             break
         }
+    }
+
+    private func reportListenerFailure(_ error: NWError?) {
+        onFailure(RelayPlaybackFailure(stage: .loopback, reason: .listener(error.map(RelayPlaybackFailure.NetworkCode.init))))
     }
 
     private func localURL(for target: URL) throws -> URL {
@@ -123,8 +171,18 @@ final class MediaRelay: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
-        guard !closed, let port, let upstream, transfers.count < 24,
-              case let .hostPort(host, _) = connection.endpoint, host == NWEndpoint.Host("127.0.0.1") else {
+        guard !closed, let port, let upstream else {
+            connection.cancel()
+            return
+        }
+        connectionCount += 1
+        guard case let .hostPort(host, _) = connection.endpoint, host == NWEndpoint.Host("127.0.0.1") else {
+            onFailure(RelayPlaybackFailure(stage: .loopback, reason: .localEndpointRejected))
+            connection.cancel()
+            return
+        }
+        guard transfers.count < 24 else {
+            onFailure(RelayPlaybackFailure(stage: .loopback, reason: .localConnectionLimit))
             connection.cancel()
             return
         }
@@ -134,14 +192,26 @@ final class MediaRelay: @unchecked Sendable {
             queue: queue,
             upstream: upstream,
             host: "127.0.0.1:\(port.rawValue)",
-            resolvePath: { [weak self] in self?.targets[$0] },
+            resolvePath: { [weak self] path in
+                guard let self, let url = self.targets[path] else { return nil }
+                return (url, self.mode == .directPlay && path == self.entryPath)
+            },
             authorizeURL: { [weak self] in self?.authorizedURL($0) },
+            authorizeExternalURL: { [authorization, approvedMediaRedirectHosts] url in
+                guard let host = URLComponents(url: authorization.server.url, resolvingAgainstBaseURL: false)?.percentEncodedHost else {
+                    return .rejected
+                }
+                return ExternalMediaRedirect.evaluate(url, jellyfinHost: host, approvedHosts: approvedMediaRedirectHosts,
+                                                      containsJellyfinCredential: authorization.containsCredential(in:))
+            },
             mapHLSURL: { [weak self] url in
                 guard let self else { throw RelayError.listener }
                 return try self.localURL(for: url)
             },
             allowHLSVariant: { [mode] in mode != .remux || HLSPlaylist.preservesStreamCopy($0) },
             authorizationHeader: authorization.headerValue,
+            onFailure: onFailure,
+            onMilestone: { [weak self] in self?.count($0) },
             finished: { [weak self] in self?.transfers.removeValue(forKey: id) }
         )
         transfers[id] = transfer

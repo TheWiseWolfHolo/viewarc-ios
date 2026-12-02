@@ -17,13 +17,14 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
     public let isPlayed: Bool
     public let positionTicks: Int64?
     public let hasPrimaryImage: Bool
+    public let mediaSources: [MediaSourceInfo]?
 
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", parentID = "ParentId", overview = "Overview"
         case productionYear = "ProductionYear", runtimeTicks = "RunTimeTicks", video3DFormat = "Video3DFormat"
         case primaryImageAspectRatio = "PrimaryImageAspectRatio", seriesName = "SeriesName"
         case type = "Type", mediaType = "MediaType", locationType = "LocationType", isFolder = "IsFolder"
-        case imageTags = "ImageTags", userData = "UserData"
+        case imageTags = "ImageTags", userData = "UserData", mediaSources = "MediaSources"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -61,6 +62,8 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
         isPlayed = userData?.played ?? false
         positionTicks = userData?.positionTicks
         hasPrimaryImage = images?["Primary"]?.isEmpty == false
+        // Older or partial detail responses can omit source metadata. It is queried on demand.
+        mediaSources = try? fields.decodeIfPresent([MediaSourceInfo].self, forKey: .mediaSources)
     }
 
     struct UserItemData: Decodable {

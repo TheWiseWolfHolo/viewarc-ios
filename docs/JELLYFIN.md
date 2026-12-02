@@ -16,11 +16,14 @@ Token 使用 X-Emby-Authorization 请求头，放入设备专用 Keychain 项。
 
 ## 播放路径
 
+- 详情优先使用条目附带的片源和轨道。服务端省略这些选项时，用户可以点「读取片源选项」。打开详情本身不调用 PlaybackInfo，点击播放和重试时才协商播放会话。
 - 向 PlaybackInfo 提交 AVFoundation 的设备配置、媒体源及所选音轨和字幕。当前配置优先协商 H.264 或 HEVC 的 MP4、M4V 和 MOV。在其他容器和编码组合上优先评估可无损转封装的路线。
 - Direct Play 走 Jellyfin 的文件流端点，附带真实媒体源和 PlaySessionId。重新协商时允许关闭 Direct Play，取得服务器生成的 HLS 路由。部分 Jellyfin 版本在选择 Direct Play 后会省略 HLS URL。
+- 直放主视频可以按用户授权跳转到精确的外部 HTTPS 主机，端口为默认 443。授权按 Jellyfin 服务器保存，可在设置撤销。中继另建无凭据请求，保留 Range 和媒体地址的签名参数。登录、API 和 HLS 继续执行同源限制。
 - 转封装走服务器提供的 HLS 路由，显式要求复制音视频。选中的文字字幕须由服务器协商为独立的 HLS 字幕，可切换和关闭。需要烧录图形字幕或无法验证字幕传输方式时，由用户明确决定是否使用兼容播放。
-- 兼容播放在获得许可后查验当前账号权限，向服务器重新协商 H.264／AAC，并在请求和实际流地址禁止自动音视频复制。仍需用服务器 Dashboard 和 FFmpeg 日志核对最终编码、参数和负载。
+- 兼容播放在获得许可后查验当前账号权限，向服务器重新协商 H.264／AAC，并在请求和实际流地址禁止自动音视频复制。按总码率 20 Mbps、最高 3840 × 2160 和 30 帧／秒协商。请求保留服务端给出的更低上限，视频目标上限为 19.5 Mbps，并给音轨留出余量。宽高用上限表达，由服务器按比例缩放。仍需用服务器 Dashboard 和 FFmpeg 日志核对最终编码、位深、参数和负载。 [Jellyfin HLS 参数](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/DynamicHlsController.cs)、[Jellyfin 协商限制](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/MediaBrowser.Model/Dlna/StreamBuilder.cs)
 - 应用从 URL 清理认证参数，由本地播放器转发层为同一原点及路径添加请求头。播放开始、进度和结束走 Sessions/Playing 系列端点，可带实际选中的轨道索引。无法可靠匹配系统轨道时可省略相应字段。
+- 主视频或 HLS 收到 HTTP 429 时结束本次播放尝试。播放诊断可从错误页面分享，包含构建号、失败阶段、HTTP 状态及系统错误码。诊断只记录固定分类和数字，保留的签名地址与凭据仅用于请求。
 
 服务端当前实现和参考客户端用于核对行为。 [文件流](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/VideosController.cs)、[播放信息](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Helpers/MediaInfoHelper.cs)、[会话报告](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/PlaystateController.cs)、[Swiftfin 播放配置](https://github.com/jellyfin/Swiftfin/blob/e1f78c656c0284f11a7d35a14bd8bbf3072cd718/Shared/Objects/MediaPlayerManager/MediaPlayerItem/MediaPlayerItemResolver.swift)
 
