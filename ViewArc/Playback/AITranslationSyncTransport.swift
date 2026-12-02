@@ -5,6 +5,7 @@ import Security
 enum AITranslationSyncDestination: Codable, Equatable, Sendable {
     case files(bookmark: Data)
     case webDAV(URL)
+    case s3(AITranslationS3Location)
 
     static let filename = "ViewArc-AI.json"
 }
@@ -22,15 +23,17 @@ enum AITranslationSyncFailure: LocalizedError, Sendable {
         case .tooLarge: "同步位置的 JSON 配置过大。"
         case .changed: "同步文件已变更，请重新选择要保留的版本。"
         case .fileConflict: "同步文件夹有多个冲突版本，请在文件提供方保留一个版本后重试。"
-        case .unsafeWrite: "WebDAV 服务未返回强 ETag，无法安全覆盖现有文件。"
-        case .http(let status): "WebDAV 返回 HTTP \(status)。"
-        case .network: "无法访问 WebDAV 文件，请检查地址和连接。"
+        case .unsafeWrite: "同步服务未返回强 ETag，无法安全覆盖现有文件。"
+        case .http(let status): "同步服务返回 HTTP \(status)。"
+        case .network: "无法访问同步位置，请检查地址和连接。"
         case .profile: "同步配置无效。请检查 JSON 文件和本机配置。"
         }
     }
 }
 
 actor AITranslationSyncTransport {
+    private let s3 = AITranslationS3Transport()
+
     struct Remote: Sendable {
         let data: Data
         let eTag: String?
@@ -49,7 +52,7 @@ actor AITranslationSyncTransport {
         }
     }
 
-    private static let session: URLSession = {
+    static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -93,8 +96,16 @@ actor AITranslationSyncTransport {
         return url
     }
 
-    func removeCredentials(for destination: AITranslationSyncDestination) throws {
-        if case .webDAV(let url) = destination { try save(nil, for: url) }
+    func removeCredentials(for destination: AITranslationSyncDestination) async throws {
+        switch destination {
+        case .files: break
+        case .webDAV(let url): try save(nil, for: url)
+        case .s3(let location): try await s3.removeCredentials(for: location)
+        }
+    }
+
+    func connectS3(_ location: AITranslationS3Location, accessKeyID: String, secretAccessKey: String, sessionToken: String?) async throws {
+        try await s3.saveCredentials(accessKeyID: accessKeyID, secretAccessKey: secretAccessKey, sessionToken: sessionToken, for: location)
     }
 
     func read(_ destination: AITranslationSyncDestination) async throws -> Remote? {
@@ -106,6 +117,7 @@ actor AITranslationSyncTransport {
         case .webDAV(let url):
             let request = try webDAVRequest("GET", url: url)
             let (bytes, response) = try await response(to: request)
+            defer { bytes.task.cancel() }
             if response.statusCode == 404 { return nil }
             guard response.statusCode == 200 else { throw AITranslationSyncFailure.http(response.statusCode) }
             guard response.expectedContentLength <= Int64(AITranslationProfile.maximumBytes) else {
@@ -121,6 +133,8 @@ actor AITranslationSyncTransport {
             catch { try Task.checkCancellation(); throw AITranslationSyncFailure.network }
             let eTag = response.value(forHTTPHeaderField: "ETag").flatMap(Self.strongETag)
             return Remote(data: data, eTag: eTag)
+        case .s3(let location):
+            return try await s3.read(location)
         }
     }
 
@@ -152,9 +166,12 @@ actor AITranslationSyncTransport {
                 request.setValue("*", forHTTPHeaderField: "If-None-Match")
             }
             request.httpBody = data
-            let (_, response) = try await response(to: request)
+            let (bytes, response) = try await response(to: request)
+            defer { bytes.task.cancel() }
             if response.statusCode == 412 { throw AITranslationSyncFailure.changed }
             guard [200, 201, 204].contains(response.statusCode) else { throw AITranslationSyncFailure.http(response.statusCode) }
+        case .s3(let location):
+            try await s3.write(data, to: location, replacing: previous)
         }
     }
 
@@ -221,7 +238,10 @@ actor AITranslationSyncTransport {
     private func response(to request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         do {
             let (bytes, response) = try await Self.session.bytes(for: request)
-            guard let response = response as? HTTPURLResponse else { throw AITranslationSyncFailure.network }
+            guard let response = response as? HTTPURLResponse else {
+                bytes.task.cancel()
+                throw AITranslationSyncFailure.network
+            }
             return (bytes, response)
         } catch {
             try Task.checkCancellation()
@@ -229,7 +249,7 @@ actor AITranslationSyncTransport {
         }
     }
 
-    private static func strongETag(_ value: String) -> String? {
+    static func strongETag(_ value: String) -> String? {
         let value = value.trimmingCharacters(in: .whitespaces)
         guard (2...512).contains(value.utf8.count), value.first == "\"", value.last == "\"",
               value.utf8.dropFirst().dropLast().allSatisfy({ $0 == 0x21 || (0x23...0x7E).contains($0) }) else { return nil }

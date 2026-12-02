@@ -78,6 +78,22 @@ final class AITranslationProfileSync {
         }
     }
 
+    func linkS3(endpoint: String, bucket: String, region: String, objectKey: String,
+                accessKeyID: String, secretAccessKey: String, sessionToken: String?) async -> Bool {
+        guard !busy, link == nil else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            let location = try AITranslationS3Location(endpoint: endpoint, bucket: bucket, region: region, objectKey: objectKey)
+            try await transport.connectS3(location, accessKeyID: accessKeyID, secretAccessKey: secretAccessKey, sessionToken: sessionToken)
+            replaceLink(.s3(location))
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
     func unlink() async {
         guard !busy, let link else { return }
         busy = true
@@ -173,6 +189,10 @@ final class AITranslationProfileSync {
     }
 
     private func report(_ error: any Error) {
+        if let failure = error as? AITranslationS3Failure {
+            status = .error(failure.localizedDescription)
+            return
+        }
         let failure = (error as? AITranslationSyncFailure) ?? .profile
         if case .changed = failure { status = .conflict }
         else { status = .error(failure.localizedDescription) }

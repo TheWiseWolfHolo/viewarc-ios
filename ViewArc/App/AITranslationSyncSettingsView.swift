@@ -5,10 +5,15 @@ struct AITranslationSyncSettingsView: View {
     @Binding var preferences: AITranslationPreferences
     @State private var sync = AITranslationProfileSync.shared
     @State private var choosingFolder = false
-    @State private var showingWebDAV = false
+    @State private var setup: Setup?
     @State private var confirming = false
     @State private var choice: Choice?
     @State private var folderIssue: String?
+
+    private enum Setup: CaseIterable, Identifiable {
+        case webDAV, s3
+        var id: Self { self }
+    }
 
     private enum Choice {
         case upload, download, unlink
@@ -53,7 +58,11 @@ struct AITranslationSyncSettingsView: View {
                 }
                 Button("关联 WebDAV", systemImage: "server.rack") {
                     folderIssue = nil
-                    showingWebDAV = true
+                    setup = .webDAV
+                }
+                Button("关联 S3 兼容存储", systemImage: "externaldrive.connected.to.line.below") {
+                    folderIssue = nil
+                    setup = .s3
                 }
                 if case .error = sync.status {
                     Text(sync.status.title).font(.footnote).foregroundStyle(ArcTheme.warning)
@@ -73,7 +82,14 @@ struct AITranslationSyncSettingsView: View {
                 folderIssue = "无法打开所选文件夹。"
             }
         }
-        .sheet(isPresented: $showingWebDAV) { NavigationStack { AITranslationWebDAVSetup() } }
+        .sheet(item: $setup) { destination in
+            NavigationStack {
+                switch destination {
+                case .webDAV: AITranslationWebDAVSetup()
+                case .s3: AITranslationS3Setup()
+                }
+            }
+        }
         .confirmationDialog("配置同步", isPresented: $confirming, titleVisibility: .visible, presenting: choice) { action in
             Button(action.title, role: .destructive) {
                 Task {
@@ -99,6 +115,84 @@ struct AITranslationSyncSettingsView: View {
         switch destination {
         case .files: AITranslationSyncDestination.filename
         case .webDAV(let address): address.host() ?? "WebDAV"
+        case .s3(let location): location.bucket
+        }
+    }
+}
+
+private struct AITranslationS3Setup: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var sync = AITranslationProfileSync.shared
+    @State private var provider: Provider = .s3
+    @State private var endpoint = ""
+    @State private var bucket = ""
+    @State private var region = "us-east-1"
+    @State private var objectKey = AITranslationSyncDestination.filename
+    @State private var accessKeyID = ""
+    @State private var secretAccessKey = ""
+    @State private var sessionToken = ""
+
+    private enum Provider: CaseIterable, Identifiable {
+        case s3, r2
+        var id: Self { self }
+        var title: String { self == .s3 ? "S3 兼容" : "Cloudflare R2" }
+    }
+
+    var body: some View {
+        Form {
+            destinationSection
+            credentialSection
+            if case .error = sync.status {
+                Text(sync.status.title).font(.footnote).foregroundStyle(ArcTheme.warning)
+            }
+        }
+        .navigationTitle("关联 S3 兼容存储")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("关联", action: connect)
+                    .disabled(sync.busy || endpoint.isEmpty || bucket.isEmpty || accessKeyID.isEmpty || secretAccessKey.isEmpty)
+            }
+        }
+    }
+
+    private var destinationSection: some View {
+        Section {
+            Picker("服务", selection: $provider) {
+                ForEach(Provider.allCases) { Text($0.title).tag($0) }
+            }
+            let example = provider == .r2 ? "https://<账户 ID>.r2.cloudflarestorage.com" : "https://s3.us-east-1.amazonaws.com"
+            TextField("HTTPS 端点", text: $endpoint, prompt: Text(example))
+                .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
+            TextField("桶名", text: $bucket)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+            if provider == .s3 {
+                TextField("区域", text: $region)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+            }
+            TextField("对象键", text: $objectKey)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+        }
+    }
+
+    private var credentialSection: some View {
+        Section("存储凭据") {
+            TextField("Access Key ID", text: $accessKeyID)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+            SecureField("Secret Access Key", text: $secretAccessKey)
+            SecureField("Session Token（可选）", text: $sessionToken)
+        }
+    }
+
+    private func connect() {
+        Task {
+            if await sync.linkS3(endpoint: endpoint, bucket: bucket, region: provider == .r2 ? "auto" : region,
+                                 objectKey: objectKey, accessKeyID: accessKeyID, secretAccessKey: secretAccessKey,
+                                 sessionToken: sessionToken.isEmpty ? nil : sessionToken) {
+                secretAccessKey = ""
+                sessionToken = ""
+                dismiss()
+            }
         }
     }
 }
