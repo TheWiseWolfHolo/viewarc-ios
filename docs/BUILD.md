@@ -1,6 +1,6 @@
 # 构建、签名和 IPA 导出
 
-构建主机使用能运行 Xcode 26 的 macOS。最低工具链为 Xcode 26.0、Swift 6.2、iOS 26.0 SDK。App 的部署目标为 iOS / iPadOS 18.0。核心包使用 Swift 6 语言模式，App 与宿主测试使用 Swift 5 语言模式并开启 `targeted` 并发检查。
+构建主机使用支持所选 Xcode 的 macOS。最低工具链为 Xcode 26.0、Swift 6.2、iOS 26.0 SDK，对应 macOS 15.6 起。较新的 Xcode 可能需要更新的 macOS。App 的部署目标为 iOS / iPadOS 18.0。核心包使用 Swift 6 语言模式，App 与宿主测试使用 Swift 5 语言模式并开启 `targeted` 并发检查。 [Apple Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)
 
 仓库包含完整的 `.xcodeproj`、共享方案、资源与本地 SwiftPM 包。Xcode 直接以仓库内的 `Packages/ViewArcCore` 作为依赖，无远程 SwiftPM 依赖需要锁定。无需安装 XcodeGen、CocoaPods 或 Homebrew 包。
 
@@ -15,7 +15,21 @@ xcodebuild -showsdks
 bash scripts/check-macos.sh
 ```
 
-脚本解析本地包、跑 Swift 包测试、选择已安装的最新 iPhone 模拟器运行 App 测试，再编译无签名 Release 真机产物。可切换到 iPad 或指定系统，例如 `VIEWARC_TEST_DESTINATION='platform=iOS Simulator,id=<UDID>' bash scripts/check-macos.sh`。使用 `xcrun simctl list devices available` 查看本机 UDID。
+脚本解析本地包并运行 Swift 包测试，在同时具备 iPhone 和 iPad 的最新已安装 iOS 18+ runtime 中各运行一次 App 宿主测试，最后编译无签名 Release 真机产物。若其中一台模拟器测试失败，脚本仍会尝试另一台和真机构建。宿主测试覆盖的是代码用例，窗口缩放和播放体验另按验收清单记录。
+
+```bash
+xcrun simctl list runtimes
+xcrun simctl list devices available
+xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -showdestinations
+
+# 在已安装的最新 18.x runtime 中覆盖 iPhone 和 iPad。
+VIEWARC_SIMULATOR_RUNTIME=18 bash scripts/check-macos.sh
+
+# 仅测试一台选定的模拟器，方便复现错误或指定 iPad 机型。
+VIEWARC_TEST_DESTINATION='platform=iOS Simulator,id=<UDID>' bash scripts/check-macos.sh
+```
+
+`VIEWARC_SIMULATOR_RUNTIME` 可填系统主版本或更具体的版本，例如 `18.0` 或 `26.5`。`VIEWARC_TEST_DESTINATION` 优先。构建脚本使用已安装的 runtime。需要补齐 18.x 时，可从 Xcode Settings 的 Components 下载，或按 Apple 说明通过 `xcodebuild -downloadPlatform iOS -exportPath "$PWD/build" -buildVersion 18.0` 下载并使用 `-importPlatform` 安装。运行前确认 Xcode 已列出对应的 iPhone 与 iPad。 [Apple 模拟器组件安装](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
 
 可以单独执行以下步骤，从第一条报错开始排查：
 
@@ -30,11 +44,11 @@ xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-脚本写入 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app` 和 `build/ViewArc-*.xcresult`。无签名 `.app` 可用于检查设备架构、资源和链接结果，真机安装需要下述签名步骤。
+脚本写入 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app`，以及分别标记 `iPhone`、`iPad` 或 `explicit` 的 `build/ViewArc-*.xcresult`。无签名 `.app` 可用于检查设备架构、资源和链接结果，真机安装需要下述签名步骤。可读取构建产物的 `Info.plist` 核对设备族 `UIDeviceFamily` 包含 `1` 和 `2`，`MinimumOSVersion` 为 `18.0`。
 
 ## 签名、归档与导出
 
-在有权使用证书和描述文件的环境执行。签名材料由构建机钥匙串和 Xcode 管理。设备调试、已登记设备分发和 App Store Connect 分别需要对应证书和 Provisioning Profile。先确认团队拥有 `app.viewarc.ios`，如需使用自己的 Bundle ID，在 Xcode 或签名命令中指定，App ID 和 profile 必须匹配。个人开发或已登记设备分发还要确认测试设备的 UDID 已包含在 profile 中。
+在有权使用证书和描述文件的环境执行。签名材料由构建机钥匙串和 Xcode 管理。设备调试、已登记设备分发和 App Store Connect 分别需要对应证书和 Provisioning Profile。先确认团队拥有 `app.viewarc.ios`，如需使用自己的 Bundle ID，在 Xcode 或签名命令中指定，App ID 和 profile 必须匹配。同一通用 IPA 可安装于 iPhone 和 iPad。个人开发或已登记设备分发要确认每台受测 iPhone 和 iPad 的 UDID 均已包含在 profile 中。
 
 - 图形界面打开 `ViewArc.xcodeproj`，选择 ViewArc 的 Signing & Capabilities，确认团队、Bundle ID 和签名方式。目标选 Any iOS Device，执行 **Product > Archive**，再从 Organizer 选择对应分发方式并导出 IPA。
 - 命令行可以通过团队和 Bundle ID 环境变量归档。命令行执行前，本机已导入证书与描述文件，或已在 Xcode 登录并配置自动签名。需要 Xcode 联网更新签名资产时，可在受信机器上的归档命令追加 `-allowProvisioningUpdates`。
@@ -54,4 +68,4 @@ xcodebuild -exportArchive -archivePath "$PWD/build/ViewArc.xcarchive" \
 
 ## 私有仓库的 macOS 工作流
 
-`.github/workflows/macos.yml` 使用 `macos-26`，在 Actions 页手动启动 **Xcode unsigned build and tests**。工作流仅需读取源码权限，不传入 Jellyfin 账号或 Apple 凭据。开发者可在自己的 Mac 上执行同一脚本。交接时记录提交哈希、Xcode/SDK 版本、模拟器类型、测试结果和无签名编译结果；签名、安装与人工验收分别填写。
+`.github/workflows/macos.yml` 使用 `macos-26`，在 Actions 页手动启动 **Xcode unsigned build and tests**。它执行同一脚本，在 runner 自带的 runtime 中跑 iPhone 和 iPad，使用只读仓库权限。工作流无需 Jellyfin 账号和 Apple 凭据。runner 镜像清单截至 2026-12-02 列有 26.x iPhone 与 iPad 模拟器，18.x 的最低版本覆盖另用具备该 runtime 的 Mac 或签名真机验证。交接时记录提交哈希、实际 Xcode／Swift／SDK 版本、两台模拟器的机型与 runtime、各自测试结果和无签名编译结果。签名、安装与人工验收分别记录。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
