@@ -7,6 +7,8 @@ GENERATE_INFOPLIST_FILE = NO
 INFOPLIST_FILE = Config/Info.plist
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
 MARKETING_VERSION = 0.1.0
+// 本地 SwiftPM 包只为目标模拟器架构编译；Debug 双架构会因缺少 x86_64 包模块而无法解析 ViewArcCore。
+ONLY_ACTIVE_ARCH[config=Debug] = YES
 PRODUCT_BUNDLE_IDENTIFIER = app.viewarc.ios
 PRODUCT_NAME = $(TARGET_NAME)
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
