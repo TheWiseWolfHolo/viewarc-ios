@@ -32,6 +32,11 @@ final class OrientationLockController {
         update(scene, orientations: .landscape)
     }
 
+    func finishPlayback(in scene: UIWindowScene?, restorePortrait: Bool) {
+        lockedOrientations = nil
+        update(scene, orientations: restorePortrait && UIDevice.current.userInterfaceIdiom == .phone ? .portrait : ordinaryOrientations)
+    }
+
     private func update(_ scene: UIWindowScene?, orientations: UIInterfaceOrientationMask) {
         guard let scene else { return }
         for window in scene.windows where window.isKeyWindow {

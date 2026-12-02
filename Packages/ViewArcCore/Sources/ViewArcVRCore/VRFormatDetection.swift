@@ -93,9 +93,13 @@ public struct VRFormatDetection: Equatable, Sendable {
             settings.projection = special
         } else if angles.count == 1 {
             settings.projection = angles[0]
-        } else if angles.isEmpty, labels.hasPanoramaHint || names.hasPanoramaHint || context.hasPanoramaHint,
+        } else if angles.isEmpty, labels.hasPanoramaHint || names.hasPanoramaHint || context.hasPanoramaHint || !context.explicitAngles.isEmpty,
                   let jellyfinStereo, let aspect, let projection = jellyfinStereo.fullPanoramaProjection(for: aspect) {
             settings.projection = projection
+        } else if angles.isEmpty, let width, width >= 5_120, let aspect,
+                  jellyfinStereo?.layout == .sideBySide, jellyfinStereo?.packing == .full,
+                  abs(aspect / 2 - 1) <= 0.04 {
+            settings.projection = .vr180
         } else if angles.isEmpty, equirectangular, let aspect,
                   !layoutConflict || stereo != nil,
                   !hints.hasWeakStereoEvidence || stereo != nil {

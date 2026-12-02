@@ -6,12 +6,28 @@ enum PlayerGestureAdjustment {
     case brightness(Float), volume(Float)
 }
 
+enum PlayerPanIntent: Equatable {
+    case rotate, scrub, brightness, volume
+
+    static func resolve(isVR: Bool, origin: CGFloat, translation: CGPoint, velocity: CGPoint) -> Self? {
+        let vertical = isVR ? abs(velocity.y) > abs(velocity.x) * 1.4 && abs(translation.y) >= 4
+                            : abs(velocity.y) > abs(velocity.x)
+        let edge = isVR ? 0.12 : 0.4
+        if vertical, origin < edge { return .brightness }
+        if vertical, origin > 1 - edge { return .volume }
+        if isVR { return .rotate }
+        return vertical ? nil : .scrub
+    }
+}
+
 struct PlayerGestureOverlay: UIViewRepresentable {
     struct Actions {
         var tap: () -> Void = {}
         var centerDoubleTap: () -> Void = {}
         var skip: (Double) -> Void = { _ in }
         var pan: (CGSize) -> Void = { _ in }
+        var panEnded: (CGSize) -> Void = { _ in }
+        var stopInertia: () -> Void = {}
         var pinch: (CGFloat) -> Void = { _ in }
         var temporaryRate: (Float?) -> Void = { _ in }
         var scrub: (Double) -> Void = { _ in }
@@ -23,12 +39,15 @@ struct PlayerGestureOverlay: UIViewRepresentable {
     let locked: Bool
     var seekStep: Double = 10
     var volume: Float = 1
+    var doubleTapEnabled = true
     let actions: Actions
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+        let view = Surface()
+        view.isMultipleTouchEnabled = true
+        view.onTouchDown = { [weak coordinator = context.coordinator] in coordinator?.stopInertia() }
         context.coordinator.install(on: view)
         return view
     }
@@ -39,18 +58,26 @@ struct PlayerGestureOverlay: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) { coordinator.stop() }
 
+    private final class Surface: UIView {
+        var onTouchDown: (() -> Void)?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            onTouchDown?()
+            super.touchesBegan(touches, with: event)
+        }
+    }
+
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        enum PanAction: Equatable { case rotate, scrub, brightness, volume }
-
         private var config: PlayerGestureOverlay
-        private var panAction: PanAction?
+        private var panAction: PlayerPanIntent?
         private var panValue: Float = 0
         private var pressOrigin: CGPoint?
         private var pressRate: Float = 2
-        private var link: CADisplayLink?
-        private var velocity: CGPoint = .zero
-        private var previousFrame: CFTimeInterval?
+        private weak var singleTap: UITapGestureRecognizer?
+        private weak var doubleTap: UITapGestureRecognizer?
+        private var panVelocity = CGPoint.zero
+        private var velocityTimestamp: CFTimeInterval?
 
         init(_ config: PlayerGestureOverlay) { self.config = config }
 
@@ -58,9 +85,12 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             let single = UITapGestureRecognizer(target: self, action: #selector(didTap(_:)))
             let double = UITapGestureRecognizer(target: self, action: #selector(didDoubleTap(_:)))
             double.numberOfTapsRequired = 2
-            single.require(toFail: double)
+            double.isEnabled = config.doubleTapEnabled && !config.locked
+            singleTap = single
+            doubleTap = double
             let pan = UIPanGestureRecognizer(target: self, action: #selector(didPan(_:)))
             pan.maximumNumberOfTouches = 1
+            pan.allowedScrollTypesMask = .continuous
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(didPinch(_:)))
             let hold = UILongPressGestureRecognizer(target: self, action: #selector(didHold(_:)))
             hold.minimumPressDuration = 0.35
@@ -75,6 +105,8 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         func update(from next: PlayerGestureOverlay) {
             if (next.locked && !config.locked) || next.isVR != config.isVR { stop() }
             config = next
+            let allowDoubleTap = config.doubleTapEnabled && !config.locked
+            if doubleTap?.isEnabled != allowDoubleTap { doubleTap?.isEnabled = allowDoubleTap }
         }
 
         func stop() {
@@ -83,6 +115,10 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             panAction = nil
             if pressOrigin != nil { config.actions.temporaryRate(nil) }
             pressOrigin = nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+            config.doubleTapEnabled && !config.locked && gestureRecognizer === singleTap && other === doubleTap
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -98,7 +134,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         @objc private func didTap(_: UITapGestureRecognizer) { config.actions.tap() }
 
         @objc private func didDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let view = gesture.view, !config.locked else { return }
+            guard let view = gesture.view, config.doubleTapEnabled, !config.locked else { return }
             let fraction = gesture.location(in: view).x / max(view.bounds.width, 1)
             if fraction < 0.32 { config.actions.skip(-config.seekStep) }
             else if fraction > 0.68 { config.actions.skip(config.seekStep) }
@@ -139,41 +175,29 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 stopInertia()
-                let fraction = gesture.location(in: view).x / max(view.bounds.width, 1)
-                let drag = gesture.velocity(in: view)
-                let vertical = abs(drag.y) > abs(drag.x)
-                let edge = config.isVR ? 0.15 : 0.4
-                if vertical, fraction < edge, let screen = view.window?.windowScene?.screen {
-                    panAction = .brightness
-                    panValue = Float(screen.brightness)
-                } else if vertical, fraction > 1 - edge {
-                    panAction = .volume
-                    panValue = config.volume
-                } else if config.isVR, (edge...(1 - edge)).contains(fraction) {
-                    panAction = .rotate
-                } else if !config.isVR, !vertical {
-                    panAction = .scrub
-                } else {
-                    panAction = nil
-                }
-            case .changed:
                 let translation = gesture.translation(in: view)
-                gesture.setTranslation(.zero, in: view)
+                let origin = (gesture.location(in: view).x - translation.x) / max(view.bounds.width, 1)
+                panAction = PlayerPanIntent.resolve(isVR: config.isVR, origin: origin, translation: translation,
+                                                    velocity: gesture.velocity(in: view))
                 switch panAction {
-                case .rotate: config.actions.pan(CGSize(width: translation.x, height: translation.y))
-                case .scrub: config.actions.scrub(Double(translation.x / max(view.bounds.width, 1)))
                 case .brightness:
-                    panValue = min(max(panValue - Float(translation.y / max(view.bounds.height, 1)), 0), 1)
-                    view.window?.windowScene?.screen.brightness = CGFloat(panValue)
-                    config.actions.adjustment(.brightness(panValue))
+                    if let screen = view.window?.windowScene?.screen { panValue = Float(screen.brightness) }
+                    else { panAction = config.isVR ? .rotate : nil }
                 case .volume:
-                    panValue = min(max(panValue - Float(translation.y / max(view.bounds.height, 1)), 0), 1)
-                    config.actions.adjustment(.volume(panValue))
-                case nil: break
+                    panValue = config.volume
+                default:
+                    break
                 }
+                velocityTimestamp = nil
+                consumePan(gesture, in: view)
+            case .changed:
+                consumePan(gesture, in: view)
             case .ended:
+                consumePan(gesture, in: view)
                 if panAction == .scrub { config.actions.scrubCommit(true) }
-                if panAction == .rotate { startInertia(gesture.velocity(in: view)) }
+                if panAction == .rotate {
+                    config.actions.panEnded(CGSize(width: panVelocity.x, height: panVelocity.y))
+                }
                 panAction = nil
             case .failed, .cancelled:
                 if panAction == .scrub { config.actions.scrubCommit(false) }
@@ -182,28 +206,44 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             }
         }
 
-        private func startInertia(_ initial: CGPoint) {
-            if abs(initial.x) + abs(initial.y) < 50 { return }
-            velocity = CGPoint(x: min(max(initial.x, -2200), 2200), y: min(max(initial.y, -2200), 2200))
-            let link = CADisplayLink(target: self, selector: #selector(inertia(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-            link.add(to: .main, forMode: .common)
-            self.link = link
+        private func consumePan(_ gesture: UIPanGestureRecognizer, in view: UIView) {
+            let translation = gesture.translation(in: view)
+            let isRotation = panAction == .rotate
+            if isRotation { samplePanVelocity(gesture.velocity(in: view), finishing: gesture.state == .ended) }
+            gesture.setTranslation(.zero, in: view)
+            if isRotation {
+                config.actions.pan(CGSize(width: translation.x, height: translation.y))
+                return
+            }
+            guard translation != .zero else { return }
+            switch panAction {
+            case .scrub: config.actions.scrub(Double(translation.x / max(view.bounds.width, 1)))
+            case .brightness:
+                panValue = min(max(panValue - Float(translation.y / max(view.bounds.height, 1)), 0), 1)
+                view.window?.windowScene?.screen.brightness = CGFloat(panValue)
+                config.actions.adjustment(.brightness(panValue))
+            case .volume:
+                panValue = min(max(panValue - Float(translation.y / max(view.bounds.height, 1)), 0), 1)
+                config.actions.adjustment(.volume(panValue))
+            case .rotate, nil: break
+            }
         }
 
-        private func stopInertia() {
-            link?.invalidate()
-            link = nil
-            previousFrame = nil
+        private func samplePanVelocity(_ velocity: CGPoint, finishing: Bool) {
+            guard velocity.x.isFinite, velocity.y.isFinite else { return }
+            let now = CACurrentMediaTime()
+            defer { velocityTimestamp = now }
+            guard let previous = velocityTimestamp else { panVelocity = velocity; return }
+            let elapsed = now - previous
+            if finishing, velocity == .zero {
+                if elapsed > 0.12 { panVelocity = .zero }
+                return
+            }
+            let weight = CGFloat(-expm1(-24 * max(elapsed, 1.0 / 240)))
+            panVelocity.x += (velocity.x - panVelocity.x) * weight
+            panVelocity.y += (velocity.y - panVelocity.y) * weight
         }
 
-        @objc private func inertia(_ link: CADisplayLink) {
-            let dt = min(0.05, link.timestamp - (previousFrame ?? link.timestamp))
-            previousFrame = link.timestamp
-            let decay = exp(-dt * 7.5)
-            config.actions.pan(CGSize(width: velocity.x * CGFloat(dt), height: velocity.y * CGFloat(dt)))
-            velocity = CGPoint(x: velocity.x * CGFloat(decay), y: velocity.y * CGFloat(decay))
-            if abs(velocity.x) + abs(velocity.y) < 10 { stopInertia() }
-        }
+        func stopInertia() { config.actions.stopInertia() }
     }
 }

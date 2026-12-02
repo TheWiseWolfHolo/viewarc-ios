@@ -314,8 +314,10 @@ final class RelayTransfer: @unchecked Sendable {
         }
         onMilestone(.responded)
         guard response.statusCode == 200 || response.statusCode == 206 else {
-            if Self.allowsResign(after: response.statusCode),
+            let serverRequestedDelay = response.value(forHTTPHeaderField: "Retry-After") != nil
+            if !serverRequestedDelay, Self.allowsResign(after: response.statusCode),
                usesAnonymousSession, retryOrigin() { return .cancel }
+            if !serverRequestedDelay, [502, 503, 504].contains(response.statusCode), retryBeforeHeaders() { return .cancel }
             if !rejectedRedirect { record(.upstreamHTTP(response.statusCode)) }
             let forwardedStatuses: Set<Int> = [401, 403, 404, 410, 416, 429, 503]
             fail(forwardedStatuses.contains(response.statusCode) ? response.statusCode : 502)
@@ -483,7 +485,8 @@ final class RelayTransfer: @unchecked Sendable {
         guard !closed, !closing else { return }
         if let error {
             if let code = (error as? URLError)?.code,
-               [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(code), retryOrigin() { return }
+               [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(code),
+               retryOrigin() || retryBeforeHeaders() { return }
             if !rejectedRedirect {
                 let code = (error as NSError).code
                 record(.upstreamNetwork(urlErrorCode: (error as? URLError)?.code.rawValue, code: code))
@@ -522,6 +525,18 @@ final class RelayTransfer: @unchecked Sendable {
         guard let originURL, allowsExternalRedirect, !rejectedRedirect, canStartRequest(), retryCount < 2,
               sentHeader ? (resume?.remaining ?? 0) > 0 : usesAnonymousSession else { return false }
         if let delegatedURL { invalidateRedirect(delegatedURL) }
+        scheduleRetry(originURL, refreshingSignedURL: true)
+        return true
+    }
+
+    private func retryBeforeHeaders() -> Bool {
+        guard let originURL, !sentHeader, !usesAnonymousSession, !rejectedRedirect, canStartRequest(), retryCount < 2,
+              stage == .source || stage == .playlist || stage == .segment else { return false }
+        scheduleRetry(originURL, refreshingSignedURL: false)
+        return true
+    }
+
+    private func scheduleRetry(_ originURL: URL, refreshingSignedURL: Bool) {
         cancelUpstream()
         retryCount += 1
         delegatedMediaHost = nil
@@ -529,15 +544,21 @@ final class RelayTransfer: @unchecked Sendable {
         redirects = 0
         pendingAnonymousHeader = nil
         anonymousPrefix.removeAll()
-        if !sentHeader { remainingProgressiveBytes = nil; resume = nil; resumeEndpoint = nil }
-        queue.asyncAfter(deadline: .now() + .milliseconds(retryCount == 1 ? 200 : 600)) { [weak self] in
+        if !sentHeader {
+            playlist = nil
+            responseURL = nil
+            unexpectedContent = false
+            remainingProgressiveBytes = nil
+            resume = nil
+            resumeEndpoint = nil
+        }
+        queue.asyncAfter(deadline: .now() + .milliseconds(retryCount == 1 ? 300 : 800)) { [weak self] in
             guard let self, !self.closed, !self.closing else { return }
             guard self.canStartRequest() else { self.cancel(); return }
-            self.onMilestone(.resigned)
+            if refreshingSignedURL { self.onMilestone(.resigned) }
             self.onMilestone(.requested)
             self.task = self.upstream.start(self.makeRequest(originURL), for: self)
         }
-        return true
     }
 
     private func transferAnonymousPrefix(isComplete: Bool) {

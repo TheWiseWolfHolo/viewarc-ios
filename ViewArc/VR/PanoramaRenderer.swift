@@ -67,6 +67,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private var playerTime = CMTime.invalid
     private var lastSampledTime = CMTime.invalid
     private var playerAdvances = false
+    private var viewportFrame: VRStateController.Frame?
     private var lastUniforms: Uniforms?
     private var lastSize = CGSize.zero
     private var worldSubtitle: (text: String, preferences: SubtitlePreferences)?
@@ -148,11 +149,19 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         reportDisplayIfChanged(for: view)
     }
 
-    func displayTick(in view: MTKView, hostTime: CFTimeInterval, playerTime: CMTime, playerAdvances: Bool) {
-        guard view.window != nil, view.bounds.width > 0, view.bounds.height > 0 else { return }
+    func displayTick(in view: MTKView, hostTime: CFTimeInterval, frameInterval: CFTimeInterval,
+                     playerTime: CMTime, playerAdvances: Bool) {
+        let size = view.drawableSize
+        guard active, let scene = view.window?.windowScene, size.width > 0, size.height > 0 else { return }
         self.hostTime = hostTime
         self.playerTime = playerTime
         self.playerAdvances = playerAdvances
+        let orientation: UIInterfaceOrientation
+        if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
+        else { orientation = scene.interfaceOrientation }
+        viewportFrame = VRStateController.shared.frame(settings: settings, interface: orientation, owner: self,
+                                                       resetGeneration: resetGeneration, viewportAspect: Double(size.width / size.height),
+                                                       targetTimestamp: hostTime, frameInterval: frameInterval)
         view.draw()
     }
 
@@ -162,6 +171,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         outputGeneration += 1
         output = nil
         frame = nil
+        viewportFrame = nil
         worldSubtitles.clear()
         CVMetalTextureCacheFlush(textureCache, 0)
     }
@@ -211,7 +221,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             if let worldSubtitle {
                 worldSubtitles.draw(text: worldSubtitle.text, preferences: worldSubtitle.preferences,
                                     rotation: uniforms.rotation, aspect: uniforms.geometry.x, tangent: uniforms.geometry.y,
-                                    anchorYaw: VRStateController.shared.subtitleAnchorYaw, extended: extendedRange,
+                                    anchorYaw: viewportFrame?.subtitleAnchorYaw ?? 0, extended: extendedRange,
                                     colorFormat: view.colorPixelFormat, encoder: encoder)
             }
         }
@@ -382,23 +392,14 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     }
 
     private func uniforms(for frame: Frame, view: MTKView) -> Uniforms {
-        let interface: UIInterfaceOrientation
-        if #available(iOS 26, *), let scene = view.window?.windowScene {
-            interface = scene.effectiveGeometry.interfaceOrientation
-        } else {
-            interface = view.window?.windowScene?.interfaceOrientation ?? .unknown
-        }
         let aspect = Float(view.drawableSize.width / view.drawableSize.height)
-        let rotation = active
-            ? VRStateController.shared.rotation(settings: settings, interface: interface, owner: self, resetGeneration: resetGeneration,
-                                                viewportAspect: Double(aspect))
-            : ProjectionMath.orientation(yaw: settings.constrainedYaw, pitch: settings.constrainedPitch)
+        let rotation = viewportFrame?.rotation ?? ProjectionMath.orientation(yaw: 0, pitch: 0)
         let dimensions = SIMD2(Float(frame.color.texture.width), Float(frame.color.texture.height))
         let eye = ProjectionMath.eyeTransform(layout: settings.stereo, eye: settings.effectiveEye)
         let eyeSize = (dimensions * eye.scale).rounded(.down)
         let eyeOrigin = (dimensions * eye.offset).rounded(.up)
         let scale: SIMD2<Float>
-        let tangent = tan(Float(settings.constrainedFieldOfView * .pi / 360))
+        let tangent = tan(Float((viewportFrame?.fieldOfView ?? settings.constrainedFieldOfView) * .pi / 360))
         let projection = settings.projection.shaderValue
         if settings.projection == .flat {
             let videoAspect = settings.flatAspect(for: dimensions.x / dimensions.y)

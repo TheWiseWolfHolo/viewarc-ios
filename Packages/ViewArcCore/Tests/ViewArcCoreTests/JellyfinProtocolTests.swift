@@ -147,8 +147,40 @@ final class JellyfinProtocolTests: XCTestCase {
         }
         defer { unregister(server) }
         let page = try await client.items(for: account(server), parentID: "nested-folder",
-                                          query: "road trip", sort: .nameDescending)
+                                          query: "road trip", sort: .serverDefault)
         XCTAssertEqual(page.items.map(\.id), ["first", "second"])
+    }
+
+    @MainActor
+    func testSearchWithExplicitOrderAndPagedPersons() async throws {
+        let (server, client) = try makeClient { request in
+            guard let url = request.url,
+                  let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return Fixture(400) }
+            let values = Dictionary(uniqueKeysWithValues: items.compactMap { item in item.value.map { (item.name, $0) } })
+            switch url.path {
+            case "/proxy/Items":
+                guard values["searchTerm"] == "road trip", values["sortBy"] == "PremiereDate,SortName",
+                      values["sortOrder"] == "Descending" else { return Fixture(400) }
+                return Fixture(200, #"{"Items":[{"Id":"movie","Type":"Movie"}],"TotalRecordCount":1}"#)
+            case "/proxy/Persons":
+                guard values["startIndex"] == "5", values["parentId"] == "nested-folder",
+                      values["personTypes"] == "Actor", values["isFavorite"] == "true",
+                      values["nameStartsWithOrGreater"] == "A", values["enableTotalRecordCount"] == "true" else {
+                    return Fixture(400)
+                }
+                return Fixture(200, #"{"Items":[{"Id":"person","Type":"Person"}],"TotalRecordCount":32}"#)
+            default: return Fixture(400)
+            }
+        }
+        defer { unregister(server) }
+        let account = try account(server)
+        let movies = try await client.items(for: account, query: "road trip", sort: .releaseDateDescending)
+        XCTAssertEqual(movies.items.map(\.id), ["movie"])
+        let page = try await client.personPage(for: account, parentID: "nested-folder", favoritesOnly: true,
+                                               fromLetter: "A", offset: 5, limit: 10, supportsScopedPaging: true)
+        XCTAssertEqual(page.items.map(\.id), ["person"])
+        XCTAssertEqual(page.totalCount, 32)
+        XCTAssertEqual(page.nextOffset, 6)
     }
 
     @MainActor
@@ -228,8 +260,12 @@ final class JellyfinProtocolTests: XCTestCase {
             let collection = #"{"Items":[{"Id":"result"}]}"#
             switch url.path {
             case "/proxy/Shows/NextUp", "/proxy/Shows/show/Seasons", "/proxy/Items/movie/Similar",
-                 "/proxy/Videos/movie/AdditionalParts", "/proxy/Genres", "/proxy/Studios":
+                 "/proxy/Genres", "/proxy/Studios":
                 return Fixture(200, collection)
+            case "/proxy/Videos/movie/AdditionalParts":
+                let fields = Set((query.first { $0.name == "fields" }?.value ?? "").split(separator: ",").map(String.init))
+                return fields.isSuperset(of: ["ParentId", "Tags", "Genres", "Path", "Overview", "PrimaryImageAspectRatio"])
+                    && query.contains(.init(name: "enableUserData", value: "true")) ? Fixture(200, collection) : Fixture(400)
             case "/proxy/Shows/show/Episodes":
                 return query.contains(.init(name: "seasonId", value: "season")) ? Fixture(200, collection) : Fixture(400)
             case "/proxy/Items/Latest":
@@ -369,6 +405,38 @@ final class JellyfinProtocolTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRepeatableRequestsRecoverFromTemporaryGatewayResponse() async throws {
+        let count = RequestCount()
+        let (server, _) = try makeClient { request in
+            guard request.httpMethod == "GET" else { return Fixture(400) }
+            return count.next() == 1 ? Fixture(502) : Fixture(200, "{}")
+        }
+        defer { unregister(server) }
+        let request = URLRequest(url: try server.apiURL(["Items"]))
+        let response = try await transport().send(request, within: server, byteLimit: 1_024)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(count.value, 2)
+    }
+
+    @MainActor
+    func testAuthenticationPostAndAdvisedDelayAreNotRepeated() async throws {
+        let count = RequestCount()
+        let (server, _) = try makeClient { request in
+            _ = count.next()
+            return request.httpMethod == "POST" ? Fixture(502) : Fixture(503, headers: ["Retry-After": "30"])
+        }
+        defer { unregister(server) }
+        let transport = transport()
+        var post = URLRequest(url: try server.apiURL(["Users", "AuthenticateByName"]))
+        post.httpMethod = "POST"
+        let failure = try await transport.send(post, within: server, byteLimit: 1_024)
+        let retryAfter = try await transport.send(URLRequest(url: try server.apiURL(["Items"])), within: server, byteLimit: 1_024)
+        XCTAssertEqual(failure.status, 502)
+        XCTAssertEqual(retryAfter.status, 503)
+        XCTAssertEqual(count.value, 2)
+    }
+
     private func makeClient(_ responder: @escaping @Sendable (URLRequest) -> Fixture) throws
         -> (ServerAddress, JellyfinClient) {
         let host = UUID().uuidString.lowercased() + ".viewarc.test"
@@ -396,10 +464,24 @@ final class JellyfinProtocolTests: XCTestCase {
 private struct Fixture: Sendable {
     let code: Int
     let body: Data
+    let headers: [String: String]
 
-    init(_ code: Int, _ body: String = "") {
+    init(_ code: Int, _ body: String = "", headers: [String: String] = [:]) {
         self.code = code
         self.body = Data(body.utf8)
+        self.headers = headers
+    }
+}
+
+private final class RequestCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func next() -> Int {
+        lock.withLock {
+            count += 1
+            return count
+        }
     }
 }
 
@@ -433,7 +515,7 @@ private final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
         }
         let fixture = handler(request)
         guard let response = HTTPURLResponse(url: url, statusCode: fixture.code, httpVersion: "HTTP/1.1",
-                                             headerFields: ["Content-Type": "application/json"]) else {
+                                              headerFields: ["Content-Type": "application/json"].merging(fixture.headers) { _, provided in provided }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }

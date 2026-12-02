@@ -15,7 +15,8 @@ struct PlaybackSurface: View {
             Color.black
             if controller.isExternalPlayback {
                 MPVPlaybackSurface(controller: controller, active: scenePhase == .active,
-                                   generation: controller.transportGeneration)
+                                   generation: controller.transportGeneration, settings: controller.vrSettings,
+                                   resetGeneration: controller.resetGeneration)
                     .id(controller.transportGeneration)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -136,7 +137,6 @@ private struct MetalPlaybackView: UIViewRepresentable {
             context.coordinator.renderer = renderer
             context.coordinator.view = view
             view.delegate = renderer
-            context.coordinator.interaction.installGestures(in: view)
         }
         return view
     }
@@ -162,37 +162,41 @@ private struct MetalPlaybackView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject {
-        let interaction: PanoramaInteraction
         private let controller: PlaybackController
         var renderer: PanoramaRenderer?
         weak var view: MTKView?
         private var displayLink: CADisplayLink?
+        private var previousTimestamp: CFTimeInterval?
         private var unavailableGeneration: Int?
 
         init(controller: PlaybackController) {
             self.controller = controller
-            interaction = PanoramaInteraction(controller: controller)
         }
 
         func setActive(_ active: Bool) {
             if active, displayLink == nil {
                 let link = CADisplayLink(target: self, selector: #selector(draw(_:)))
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
                 link.add(to: .main, forMode: .common)
                 displayLink = link
             }
             displayLink?.isPaused = !active
+            if !active { previousTimestamp = nil }
         }
 
         func stopDisplayLink() {
             displayLink?.invalidate()
             displayLink = nil
+            previousTimestamp = nil
         }
 
         @objc private func draw(_ link: CADisplayLink) {
             guard let view, let renderer else { return }
             let player = controller.player
-            renderer.displayTick(in: view, hostTime: link.targetTimestamp, playerTime: player.currentTime(),
+            let frameInterval = previousTimestamp.map { link.timestamp - $0 } ?? (link.targetTimestamp - link.timestamp)
+            previousTimestamp = link.timestamp
+            renderer.displayTick(in: view, hostTime: link.targetTimestamp, frameInterval: frameInterval,
+                                 playerTime: player.currentTime(),
                                  playerAdvances: player.timeControlStatus == .playing)
         }
 
@@ -201,44 +205,5 @@ private struct MetalPlaybackView: UIViewRepresentable {
             unavailableGeneration = generation
             Task { @MainActor [weak controller] in controller?.panoramaEvent(.issue(.metalUnavailable), generation: generation) }
         }
-    }
-}
-
-@MainActor
-final class PanoramaInteraction: NSObject {
-    private let controller: PlaybackController
-
-    init(controller: PlaybackController) { self.controller = controller }
-
-    func installGestures(in view: UIView) {
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.allowedScrollTypesMask = .continuous
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:)))
-        view.addGestureRecognizer(pan)
-        view.addGestureRecognizer(pinch)
-    }
-
-    @objc private func pan(_ gesture: UIPanGestureRecognizer) {
-        guard gesture.state == .changed, let view = gesture.view, view.bounds.height > 0,
-              controller.vrSettings.projection != .flat else { return }
-        let delta = gesture.translation(in: view)
-        gesture.setTranslation(.zero, in: view)
-        var settings = controller.vrSettings
-        let factor = settings.constrainedFieldOfView * .pi / 180 * settings.constrainedSensitivity / Double(view.bounds.height)
-        settings.yaw = (settings.constrainedYaw - Double(delta.x) * factor).remainder(dividingBy: 2 * .pi)
-        settings.pitch = min(max(settings.constrainedPitch + Double(delta.y) * factor, -.pi / 2), .pi / 2)
-        controller.vrSettings = settings
-    }
-
-    @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
-        guard gesture.state == .changed, gesture.scale.isFinite, gesture.scale > 0,
-              controller.vrSettings.projection != .flat else { return }
-        var settings = controller.vrSettings
-        let tangent = tan(settings.constrainedFieldOfView * .pi / 360)
-        let degrees = 360 / .pi * atan(tangent / Double(gesture.scale))
-        gesture.scale = 1
-        settings.fieldOfView = min(max(35, degrees), 115)
-        controller.vrSettings = settings
     }
 }

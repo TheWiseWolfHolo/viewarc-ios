@@ -307,6 +307,7 @@ struct SettingsView: View {
     @AppStorage("playback.partDelay") private var partDelay = 1
     @AppStorage("playback.skipSegments") private var autoSkipSegments = false
     @AppStorage("playback.autoLandscape") private var autoLandscape = false
+    @AppStorage("playback.doubleTapEnabled") private var doubleTapEnabled = true
     @AppStorage("playback.doubleTapAction") private var doubleTapReset = true
     @AppStorage("playback.doubleTapSeconds") private var doubleTapSeconds = 10
     @AppStorage("playback.backgroundAudio") private var backgroundAudio = false
@@ -356,10 +357,13 @@ struct SettingsView: View {
                 }
                 Toggle("自动跳过片头和片尾", isOn: $autoSkipSegments)
                 Toggle("进入播放时自动横屏", isOn: $autoLandscape)
-                Toggle("VR 双击中心归中", isOn: $doubleTapReset)
-                Picker("双击跳转间隔", selection: $doubleTapSeconds) {
-                    Text("10 秒").tag(10)
-                    Text("15 秒").tag(15)
+                Toggle("双击手势", isOn: $doubleTapEnabled)
+                if doubleTapEnabled {
+                    Toggle("VR 双击中心归中", isOn: $doubleTapReset)
+                    Picker("双击跳转间隔", selection: $doubleTapSeconds) {
+                        Text("10 秒").tag(10)
+                        Text("15 秒").tag(15)
+                    }
                 }
                 Toggle("后台播放音频", isOn: $backgroundAudio)
                 if let server = model.active?.profile.server {
@@ -378,16 +382,16 @@ struct SettingsView: View {
                             }
                             Toggle("陀螺仪", isOn: $vrDefaults.motionEnabled)
                             Toggle("地平线锁定", isOn: $vrDefaults.horizonLock)
-                            Slider(value: $vrDefaults.fieldOfView, in: 35...115) { Text("默认视野") }
-                            Slider(value: $vrDefaults.sensitivity, in: 0.25...3) { Text("拖动灵敏度") }
-                            Slider(value: $vrDefaults.tiltOffset, in: -45...45) { Text("躺看仰角") }
+                            ArcLabeledSlider("默认视野", value: $vrDefaults.fieldOfView, in: 35...115, step: 1) { "\(Int($0))°" }
+                            ArcLabeledSlider("拖动灵敏度", value: $vrDefaults.sensitivity, in: 0.25...3)
+                            ArcLabeledSlider("躺看仰角", value: $vrDefaults.tiltOffset, in: -45...45, step: 1) { "\(Int($0))°" }
                             Picker("默认眼位", selection: $vrDefaults.eye) {
                                 ForEach(VREye.allCases) { Text($0.title).tag($0) }
                             }
                             if vrDefaults.display == .headset {
-                                Slider(value: $vrDefaults.ipdShift, in: -0.15...0.15) { Text("瞳距偏移") }
-                                Slider(value: $vrDefaults.distortionK1, in: 0...0.5) { Text("镜片畸变") }
-                                Slider(value: $vrDefaults.distortionK2, in: 0...0.5) { Text("边缘校正") }
+                                ArcLabeledSlider("瞳距偏移", value: $vrDefaults.ipdShift, in: -0.15...0.15)
+                                ArcLabeledSlider("镜片畸变", value: $vrDefaults.distortionK1, in: 0...0.5)
+                                ArcLabeledSlider("边缘校正", value: $vrDefaults.distortionK2, in: 0...0.5)
                             }
                         }
                         if let profile = model.active?.profile,
@@ -408,8 +412,8 @@ struct SettingsView: View {
                 NavigationLink {
                     List {
                         Section("优先语言") {
-                            TextField("音轨语言代码", text: $subtitleDefaults.preferredAudioLanguage).autocorrectionDisabled().textInputAutocapitalization(.never)
-                            TextField("字幕语言代码", text: $subtitleDefaults.preferredSubtitleLanguage).autocorrectionDisabled().textInputAutocapitalization(.never)
+                            PreferredLanguagePicker(title: "音轨", language: $subtitleDefaults.preferredAudioLanguage)
+                            PreferredLanguagePicker(title: "字幕", language: $subtitleDefaults.preferredSubtitleLanguage)
                         }
                         Section("字幕样式") { SubtitleOptionsView(preferences: $subtitleDefaults) }
                     }.navigationTitle("字幕默认设置")
@@ -500,10 +504,32 @@ struct SettingsView: View {
         guard let account = model.active, !signingOut else { return }
         signingOut = true
         defer { signingOut = false }
-        do {
-            try await model.client.logout(account: account)
-            model.forget(account.profile)
-        } catch { issue = arcMessage(error) }
+        try? await model.client.logout(account: account)
+        if model.active?.profile.id != account.profile.id || model.isCurrent(account) { model.forget(account.profile) }
+    }
+}
+
+private struct PreferredLanguagePicker: View {
+    let title: String
+    @Binding var language: String
+    @State private var editingCode = false
+    private let codes = ["", "zh", "en", "ja", "ko", "fr", "de", "es", "ru"]
+
+    var body: some View {
+        let selected: String? = editingCode || !codes.contains(language) ? nil : language
+        Picker(title, selection: Binding(get: { selected }, set: { value in
+            editingCode = value == nil
+            if let value { language = value }
+        })) {
+            ForEach(codes, id: \.self) { code in
+                Text(code.isEmpty ? "自动" : (Locale.current.localizedString(forLanguageCode: code) ?? code)).tag(Optional(code))
+            }
+            Text("自定义语言代码").tag(nil as String?)
+        }
+        if selected == nil {
+            TextField("\(title)语言代码", text: $language)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+        }
     }
 }
 

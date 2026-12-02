@@ -11,8 +11,9 @@ struct MediaDetailsView: View {
     var autoplay = false
 
     @State private var detail: MediaItem?
+    @State private var detailRequest: UUID?
     @State private var loadedSourceOptions: [MediaSourceInfo]?
-    @State private var sourceOptionsTask: Task<Void, Never>?
+    @State private var sourceOptionsRequest: UUID?
     @State private var issue: String?
     @State private var notice: String?
     @State private var sourceID: String?
@@ -22,9 +23,10 @@ struct MediaDetailsView: View {
     @State private var compatibilityAttempt: PlaybackAttempt?
     @State private var pendingRetry: PlaybackAttempt?
     @State private var pendingRetryItem: MediaItem?
+    @State private var pendingRetryPart: PlaybackQueueItem.PartContext?
     @State private var compatibilityItem: MediaItem?
+    @State private var compatibilityPart: PlaybackQueueItem.PartContext?
     @State private var playOperation: Task<Void, Never>?
-    @State private var changingFavorite = false
     @State private var playing: PlayerPresentation?
     @State private var loadedParts: (itemID: String, items: [MediaItem])?
     @State private var discoveredEpisodes: [MediaItem] = []
@@ -32,25 +34,25 @@ struct MediaDetailsView: View {
     @State private var specials: [MediaItem] = []
     @State private var overviewExpanded = false
     @State private var didAutoplay = false
+    @State private var hasHeroLogo = false
+    @State private var wideViewport = false
 
     private var item: MediaItem { detail ?? initial }
     private var sourceOptions: [MediaSourceInfo] { loadedSourceOptions ?? item.mediaSources ?? [] }
     private var source: MediaSourceInfo? {
         sourceOptions.first { $0.id == sourceID } ?? sourceOptions.first
     }
-    private var resumeSeconds: Double { Double(item.positionTicks ?? 0) / 10_000_000 }
+    private var resumeSeconds: Double { position(for: item) }
     private var preparingPlayback: Bool { playOperation != nil }
     private var favorite: Bool { model.userData.value(.favorite, item: item, account: account) }
     private var watched: Bool { model.userData.value(.watched, item: item, account: account) }
     private var partsItemID: String? {
-        guard detail != nil else { return nil }
-        if let sourceID, sourceID != item.id { return sourceID }
-        return (item.partCount ?? 1) > 1 ? item.id : nil
+        PlaybackQueueItem.partsOwnerID(for: item, sourceID: source?.id)
     }
 
     private var partEntries: [PlaybackQueueItem] {
         guard let loadedParts, loadedParts.itemID == partsItemID, !loadedParts.items.isEmpty else { return [] }
-        return PlaybackQueueItem.parts(main: item, sourceID: sourceID, additional: loadedParts.items)
+        return PlaybackQueueItem.parts(main: item, sourceID: source?.id, partsItemID: loadedParts.itemID, additional: loadedParts.items)
     }
 
     private var queueItems: [PlaybackQueueItem] {
@@ -63,7 +65,7 @@ struct MediaDetailsView: View {
         return queue
     }
 
-    var body: some View {
+    private var detailPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 hero
@@ -75,7 +77,7 @@ struct MediaDetailsView: View {
                         actionBar
                         if let source {
                             mediaOptions(source, sources: sourceOptions).disabled(preparingPlayback)
-                        } else if sourceOptionsTask != nil {
+                        } else if sourceOptionsRequest != nil {
                             ProgressView("正在读取音轨与字幕").font(.footnote)
                         }
                     } else if detail != nil || issue != nil {
@@ -89,12 +91,9 @@ struct MediaDetailsView: View {
                     }
                     partsShelf
                     if let overview = item.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
-                        DisclosureGroup("简介", isExpanded: $overviewExpanded) {
-                            Text(overview).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4)
-                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                        }
+                        MediaSynopsis(text: overview, expanded: $overviewExpanded)
                     }
-                    castShelf
+                    CastShelf(model: model, account: account, people: item.people)
                     chaptersShelf
                     streamDetails
                     relatedShelf("特别内容", entries: specials)
@@ -105,65 +104,91 @@ struct MediaDetailsView: View {
         .background(ArcPalette.background)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
-        .task(id: model.libraryRevision) { await reload() }
-        .task(id: initial.id) {
-            if autoplay, !didAutoplay {
-                didAutoplay = true
-                beginPlayback(initialAttempt(at: resumeSeconds))
+        .onGeometryChange(for: Bool.self, of: { $0.size.width > $0.size.height }) { wideViewport = $0 }
+    }
+
+    private var loadedDetailPage: some View {
+        detailPage
+            .task(id: model.libraryRevision) {
+                await reload()
+                if !autoplay { await loadSourceOptions() }
             }
-            if !autoplay { loadSourceOptions() }
-        }
-        .task(id: detail?.id) { if detail != nil { await loadSupplemental() } }
-        .task(id: partsItemID) { await loadAdditionalParts(for: partsItemID) }
-        .refreshable {
-            await reload(force: true)
-            await loadAdditionalParts(for: partsItemID)
-            await loadSupplemental()
-        }
-        .onDisappear {
-            playOperation?.cancel()
-            sourceOptionsTask?.cancel()
-        }
-        .onChange(of: audioIndex) { _, _ in compatibilityAttempt = nil }
-        .onChange(of: subtitleIndex) { _, _ in compatibilityAttempt = nil }
-        .fullScreenCover(item: $playing, onDismiss: retryAfterClosing) { presentation in
-            PlayerScreen(model: model, account: account, initialPresentation: presentation, queueItems: queueItems, onRetry: { active, position, tracks in
-                pendingRetryItem = active.item
-                pendingRetry = active.attempt.retry(mode: active.input.route.mode, position: position, tracks: tracks)
-            }, onCompatibility: { active, position, tracks in
-                compatibilityItem = active.item
-                compatibilityAttempt = active.attempt.retry(mode: nil, position: position, tracks: tracks)
-            })
-        }
-        .alert("允许 Jellyfin 转码？", isPresented: $shouldConfirmConversion, presenting: compatibilityAttempt) { attempt in
-            Button("允许本次转码") { beginPlayback(attempt.retry(mode: .transcode), media: compatibilityItem) }
-            Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("Jellyfin 将重新编码为 H.264／AAC，输出最高 3840 × 2160、30 帧／秒，按 20 Mbps 上限协商。高分辨率片源可能降低画质。")
-        }
-        .alert("影片", isPresented: .init(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
-            Button("好", role: .cancel) { notice = nil }
-        } message: { Text(notice ?? "") }
+            .task(id: initial.id) {
+                if autoplay, !didAutoplay {
+                    didAutoplay = true
+                    beginPlayback(initialAttempt(at: resumeSeconds))
+                }
+            }
+            .task(id: detail?.id) { if detail != nil { await loadSupplemental() } }
+            .task(id: partsItemID) { await loadAdditionalParts(for: partsItemID) }
+            .task(id: model.playbackUpdates) {
+                guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
+                      update.contains(initial.id) || partEntries.contains(where: { update.contains($0.id) }) else { return }
+                async let title: Void = reload(force: true)
+                async let parts: Void = loadAdditionalParts(for: partsItemID, force: true)
+                _ = await (title, parts)
+            }
+            .refreshable {
+                await reload(force: true)
+                async let sources: Void = loadSourceOptions(force: true)
+                async let parts: Void = loadAdditionalParts(for: partsItemID, force: true)
+                async let extras: Void = loadSupplemental()
+                _ = await (sources, parts, extras)
+            }
+            .onDisappear { playOperation?.cancel() }
+            .onChange(of: audioIndex) { _, _ in compatibilityAttempt = nil }
+            .onChange(of: subtitleIndex) { _, _ in compatibilityAttempt = nil }
+    }
+
+    var body: some View {
+        loadedDetailPage
+            .fullScreenCover(item: $playing, onDismiss: retryAfterClosing) { presentation in
+                PlayerScreen(model: model, account: account, initialPresentation: presentation, queueItems: queueItems, onRetry: { active, position, tracks in
+                    pendingRetryItem = active.item
+                    pendingRetryPart = active.partContext
+                    pendingRetry = active.attempt.retry(mode: active.input.route.mode, position: position, tracks: tracks)
+                }, onCompatibility: { active, position, tracks in
+                    compatibilityItem = active.item
+                    compatibilityPart = active.partContext
+                    compatibilityAttempt = active.attempt.retry(mode: nil, position: position, tracks: tracks)
+                })
+            }
+            .alert("允许 Jellyfin 转码？", isPresented: $shouldConfirmConversion, presenting: compatibilityAttempt) { attempt in
+                Button("允许本次转码") { beginPlayback(attempt.retry(mode: .transcode), media: compatibilityItem, part: compatibilityPart) }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("Jellyfin 将重新编码为 H.264／AAC，输出最高 3840 × 2160、30 帧／秒，按 20 Mbps 上限协商。高分辨率片源可能降低画质。")
+            }
+            .alert("影片", isPresented: .init(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+                Button("好", role: .cancel) { notice = nil }
+            } message: { Text(notice ?? "") }
     }
 
     private var hero: some View {
-        let height: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 420 : 310
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let height: CGFloat = wideViewport ? (pad ? 232 : 148) : (pad ? 420 : 310)
+        let hasLogoTag = !item.images(preferred: [.logo]).isEmpty
         return GeometryReader { proxy in
             let ratio = max(1, proxy.size.width / max(1, proxy.size.height))
             ZStack(alignment: .bottomLeading) {
                 MediaArtwork(model: model, account: account, item: item, width: 1280, ratio: ratio,
-                             preferred: [.backdrop, .thumb, .primary])
+                             preferred: [.backdrop, .thumb, .primary], rounded: false)
                 ArcTheme.heroBackdropScrim
-                VStack(alignment: .leading, spacing: 6) {
-                    if !item.images(preferred: [.logo]).isEmpty {
+                ZStack(alignment: .bottomLeading) {
+                    if hasLogoTag {
                         MediaArtwork(model: model, account: account, item: item, width: 512, ratio: 4,
-                                     preferred: [.logo], fit: true).frame(maxWidth: 270, maxHeight: 68)
-                    } else {
+                                     preferred: [.logo], fit: true, rounded: false,
+                                     onImageAvailability: { hasHeroLogo = $0 })
+                            .frame(maxWidth: 270, maxHeight: 68)
+                    }
+                    if !hasLogoTag || !hasHeroLogo {
                         Text(item.name).font(.system(size: UIDevice.current.userInterfaceIdiom == .pad ? 34 : 28, weight: .bold))
-                            .tracking(-0.3).accessibilityAddTraits(.isHeader)
+                            .tracking(-0.3).lineLimit(wideViewport ? 1 : 2)
                     }
                 }.padding(20)
+                    .accessibilityElement(children: .ignore).accessibilityLabel(item.name).accessibilityAddTraits(.isHeader)
             }
+            .clipped()
         }
         .frame(height: height)
     }
@@ -193,24 +218,37 @@ struct MediaDetailsView: View {
                     }
                 }.scrollIndicators(.hidden)
             }
-            let labels = Set(item.genres + visibleMediaTags(item.tags ?? [])).sorted()
-            if !labels.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(labels.prefix(12), id: \.self) { label in
-                            ArcFilterPill(title: label) { model.requestedSearch = label; model.requestedTab = "search" }
-                        }
+            catalogLinks
+        }
+    }
+
+    @ViewBuilder private var catalogLinks: some View {
+        let genres = Array(Set(item.genres)).sorted()
+        let tags = Array(Set(visibleMediaTags(item.tags ?? []))).sorted()
+        let studios = Array(Set(item.studios.map(\.name))).sorted()
+        if !genres.isEmpty || !tags.isEmpty || !studios.isEmpty {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(genres.prefix(12), id: \.self) { genre in
+                        ArcFilterPill(title: genre) { model.openSearch(.genre(genre)) }
                     }
-                }.scrollIndicators(.hidden)
-            }
+                    ForEach(tags.prefix(12), id: \.self) { tag in
+                        ArcFilterPill(title: tag) { model.openSearch(.tag(tag)) }
+                    }
+                    ForEach(studios.prefix(12), id: \.self) { studio in
+                        ArcFilterPill(title: studio) { model.openSearch(.studio(studio)) }
+                    }
+                }
+            }.scrollIndicators(.hidden)
         }
     }
 
     private var actionBar: some View {
         HStack(spacing: 8) {
-            detailAction("从头播放", symbol: "arrow.counterclockwise") { beginPlayback(initialAttempt(at: 0)) }
             detailAction(favorite ? "已收藏" : "收藏", symbol: favorite ? "heart.fill" : "heart") { change(.favorite, !favorite) }
+                .disabled(model.userData.isPending(.favorite, item: item, account: account))
             detailAction(watched ? "已观看" : "标记已看", symbol: watched ? "checkmark.circle.fill" : "checkmark.circle") { change(.watched, !watched) }
+                .disabled(model.userData.isPending(.watched, item: item, account: account))
             Menu {
                 CatalogItemActions(model: model, account: account, item: item)
                 if !item.externalURLs.isEmpty {
@@ -239,39 +277,18 @@ struct MediaDetailsView: View {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 12) {
                     ForEach(entries) { entry in
+                        let seconds = position(for: entry.item)
                         Button {
-                            let seconds = Double(entry.item.positionTicks ?? 0) / 10_000_000
                             let attempt = entry.id == item.id ? initialAttempt(at: seconds)
-                                : PlaybackAttempt(sourceID: nil, audioIndex: nil, subtitleIndex: nil, position: seconds, mode: nil)
-                            beginPlayback(attempt, media: entry.item)
+                                : PlaybackAttempt(sourceID: entry.sourceID, audioIndex: nil, subtitleIndex: nil, position: seconds, mode: nil)
+                            beginPlayback(attempt, media: entry.item, part: entry.partContext)
                         } label: {
                             ArcContinueCard(title: entry.subtitle ?? entry.title,
-                                            remaining: entry.item.runtimeTicks.map { "\($0 / 600_000_000) 分钟" },
-                                            progress: Double(entry.item.positionTicks ?? 0) / Double(max(1, entry.item.runtimeTicks ?? 1))) {
+                                            remaining: entry.item.runtimeTicks.flatMap { $0 > 0 ? arcTime(Double($0) / 10_000_000) : nil },
+                                            progress: seconds / max(1, Double(entry.item.runtimeTicks ?? 0) / 10_000_000)) {
                                 MediaArtwork(model: model, account: account, item: entry.item, ratio: 16 / 9,
                                              preferred: [.thumb, .backdrop, .primary])
                             }.frame(width: 174)
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }.scrollIndicators(.hidden)
-        }
-    }
-
-    @ViewBuilder private var castShelf: some View {
-        if !item.people.isEmpty {
-            ArcSectionHeader(title: "演职员")
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: 16) {
-                    ForEach(item.people.prefix(24)) { person in
-                        NavigationLink {
-                            PersonDetailView(model: model, account: account, personID: person.id, name: person.name)
-                        } label: {
-                            VStack(spacing: 6) {
-                                PersonPortrait(client: model.client, account: account, person: person)
-                                Text(person.name).font(.caption.weight(.semibold)).lineLimit(2)
-                                if let role = person.role { Text(role).font(.caption2).foregroundStyle(ArcTheme.textSecondary).lineLimit(1) }
-                            }.frame(width: 76)
                         }.buttonStyle(.plain)
                     }
                 }
@@ -289,7 +306,7 @@ struct MediaDetailsView: View {
                             beginPlayback(initialAttempt(at: Double(chapter.startPositionTicks) / 1e7))
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                ChapterArtwork(client: model.client, account: account, itemID: item.id, index: index, tag: chapter.imageTag)
+                                ChapterArtwork(model: model, account: account, itemID: item.id, index: index, tag: chapter.imageTag)
                                 Text(chapter.name ?? "第 \(index + 1) 章").lineLimit(1).font(.caption)
                                 Text(arcTime(Double(chapter.startPositionTicks) / 1e7)).font(ArcTheme.timecode)
                                     .foregroundStyle(ArcTheme.textSecondary)
@@ -345,10 +362,12 @@ struct MediaDetailsView: View {
                     }.frame(height: 3).padding(.horizontal, 6).padding(.bottom, 2).allowsHitTesting(false)
                 }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 18) { alternateButtons }
-                VStack(alignment: .leading, spacing: 9) { alternateButtons }
-            }.font(.subheadline)
+            if resumeSeconds > 2 || compatibilityAttempt != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 18) { alternateButtons }
+                    VStack(alignment: .leading, spacing: 9) { alternateButtons }
+                }.font(.subheadline)
+            }
             if preparingPlayback { ProgressView("正在准备播放").font(.subheadline) }
         }
         .disabled(preparingPlayback)
@@ -359,7 +378,7 @@ struct MediaDetailsView: View {
             Button("从头播放") { beginPlayback(initialAttempt(at: 0)) }
         }
         if let compatibilityAttempt {
-            Button("尝试无损转封装") { beginPlayback(compatibilityAttempt.retry(mode: .remux), media: compatibilityItem) }
+            Button("尝试无损转封装") { beginPlayback(compatibilityAttempt.retry(mode: .remux), media: compatibilityItem, part: compatibilityPart) }
             Button("尝试兼容播放") { shouldConfirmConversion = true }
         }
     }
@@ -367,36 +386,45 @@ struct MediaDetailsView: View {
     private func mediaOptions(_ source: MediaSourceInfo, sources: [MediaSourceInfo]) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             if sources.count > 1 {
-                Picker("片源", selection: Binding(
-                    get: { sourceID },
-                    set: { selection in
-                        sourceID = selection
-                        audioIndex = nil
-                        subtitleIndex = nil
-                        compatibilityAttempt = nil
+                LabeledContent("片源") {
+                    Picker("片源", selection: Binding(
+                        get: { sourceID },
+                        set: { selection in
+                            sourceID = selection
+                            audioIndex = nil
+                            subtitleIndex = nil
+                            compatibilityAttempt = nil
+                        }
+                    )) {
+                        Text("自动选择").tag(nil as String?)
+                        ForEach(Array(sources.enumerated()), id: \.element.id) { index, entry in
+                            Text("\(index + 1) · \(PlaybackLaunchCoordinator.versionTitle(entry, for: item))").tag(Optional(entry.id))
+                        }
                     }
-                )) {
-                    Text("自动选择").tag(nil as String?)
-                    ForEach(sources, id: \.id) { entry in
-                        Text(versionTitle(entry)).tag(Optional(entry.id))
-                    }
+                    .labelsHidden().pickerStyle(.menu)
                 }
             }
             if !source.audioStreams.isEmpty {
-                Picker("音轨", selection: $audioIndex) {
-                    Text("自动").tag(nil as Int?)
-                    ForEach(source.audioStreams, id: \.index) { track in
-                        Text(track.displayTitle ?? track.language ?? "音轨 \(track.index)").tag(Optional(track.index))
+                LabeledContent("音轨") {
+                    Picker("音轨", selection: $audioIndex) {
+                        Text("自动").tag(nil as Int?)
+                        ForEach(source.audioStreams, id: \.index) { track in
+                            Text(track.displayTitle ?? track.language ?? "音轨 \(track.index)").tag(Optional(track.index))
+                        }
                     }
+                    .labelsHidden().pickerStyle(.menu)
                 }
             }
             if !source.subtitleStreams.isEmpty {
-                Picker("字幕", selection: $subtitleIndex) {
-                    Text("自动").tag(nil as Int?)
-                    Text("关闭").tag(Optional(-1))
-                    ForEach(source.subtitleStreams, id: \.index) { track in
-                        Text(SubtitleController.label(for: track)).tag(Optional(track.index))
+                LabeledContent("字幕") {
+                    Picker("字幕", selection: $subtitleIndex) {
+                        Text("自动").tag(nil as Int?)
+                        Text("关闭").tag(Optional(-1))
+                        ForEach(source.subtitleStreams, id: \.index) { track in
+                            Text(SubtitleController.label(for: track)).tag(Optional(track.index))
+                        }
                     }
+                    .labelsHidden().pickerStyle(.menu)
                 }
             }
         }
@@ -410,17 +438,46 @@ struct MediaDetailsView: View {
     }
 
     private func reload(force: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        let request = UUID()
+        detailRequest = request
+        defer { if detailRequest == request { detailRequest = nil } }
         issue = nil
         if let snapshot = model.catalogCache.item(for: account.profile, id: initial.id) {
             detail = snapshot.value
             if !force, snapshot.isFresh { return }
         }
         do {
+            let revision = model.userData.revision
             let loaded = try await model.client.item(for: account, id: initial.id)
             try Task.checkCancellation()
-            guard model.isCurrent(account) else { return }
+            guard model.isCurrent(account), detailRequest == request else { return }
+            model.userData.reconcile(loaded, account: account, since: revision)
             model.catalogCache.storeItem(loaded, for: account.profile)
             detail = loaded
+            if let sources = loaded.mediaSources, !sources.isEmpty { loadedSourceOptions = sources }
+            if let sourceID, !sourceOptions.contains(where: { $0.id == sourceID }) {
+                self.sourceID = nil
+                audioIndex = nil
+                subtitleIndex = nil
+            }
+        } catch where !Task.isCancelled {
+            guard detailRequest == request else { return }
+            model.handle(error, account: account)
+            issue = arcMessage(error)
+        } catch {}
+    }
+
+    private func loadSourceOptions(force: Bool = false) async {
+        guard !Task.isCancelled, force || sourceOptions.isEmpty, force || sourceOptionsRequest == nil else { return }
+        let request = UUID()
+        sourceOptionsRequest = request
+        defer { if sourceOptionsRequest == request { sourceOptionsRequest = nil } }
+        do {
+            let info = try await model.client.playbackInfo(for: account, itemID: initial.id)
+            try Task.checkCancellation()
+            guard model.isCurrent(account), sourceOptionsRequest == request else { return }
+            if !info.mediaSources.isEmpty { loadedSourceOptions = info.mediaSources }
             if let sourceID, !sourceOptions.contains(where: { $0.id == sourceID }) {
                 self.sourceID = nil
                 audioIndex = nil
@@ -428,42 +485,20 @@ struct MediaDetailsView: View {
             }
         } catch where !Task.isCancelled {
             model.handle(error, account: account)
-            issue = arcMessage(error)
         } catch {}
     }
 
-    private func loadSourceOptions() {
-        guard sourceOptionsTask == nil, playOperation == nil else { return }
-        sourceOptionsTask = Task {
-            defer { sourceOptionsTask = nil }
-            do {
-                let info = try await model.client.playbackInfo(for: account, itemID: initial.id)
-                try Task.checkCancellation()
-                loadedSourceOptions = info.mediaSources
-                if info.mediaSources.isEmpty { notice = "服务器没有返回可选的媒体片源。" }
-            } catch where !Task.isCancelled {
-                model.handle(error, account: account)
-                notice = arcMessage(error)
-            } catch {}
-        }
-    }
-
-    private func versionTitle(_ entry: MediaSourceInfo) -> String {
-        let video = entry.videoStream
-        let dimensions: String? = if let width = video?.width, let height = video?.height { "\(width)×\(height)" } else { nil }
-        return [entry.name ?? entry.container?.uppercased() ?? "影片片源", dimensions,
-                entry.bitrate.map { String(format: "%.1f Mbps", Double($0) / 1e6) },
-                entry.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }]
-            .compactMap { $0 }.joined(separator: " · ")
+    private func position(for target: MediaItem) -> Double {
+        let ticks = model.userData.positionTicks(for: target, account: account) ?? 0
+        return Double(max(0, ticks)) / 10_000_000
     }
 
     private func change(_ field: UserDataStore.Field, _ value: Bool) {
-        guard !changingFavorite else { return }
-        changingFavorite = true
+        let target = item
+        guard !model.userData.isPending(field, item: target, account: account) else { return }
         Task {
-            defer { changingFavorite = false }
             do {
-                try await model.updateUserData(field, value: value, item: item, account: account)
+                try await model.updateUserData(field, value: value, item: target, account: account)
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             } catch is CancellationError { return }
             catch { notice = arcMessage(error) }
@@ -490,11 +525,17 @@ struct MediaDetailsView: View {
         specials = extras
     }
 
-    private func loadAdditionalParts(for id: String?) async {
+    private func loadAdditionalParts(for id: String?, force: Bool = false) async {
         guard let id else { return }
-        let items = await supplement { try await model.client.additionalParts(for: account, itemID: id) }
-        guard !Task.isCancelled, model.isCurrent(account), id == partsItemID else { return }
-        loadedParts = (id, items)
+        let revision = model.userData.revision
+        do {
+            let items = try await model.catalogCache.additionalParts(for: account, itemID: id, client: model.client, force: force)
+            guard !Task.isCancelled, model.isCurrent(account), id == partsItemID else { return }
+            if force { for item in items { model.userData.reconcile(item, account: account, since: revision) } }
+            loadedParts = (id, items)
+        } catch where !Task.isCancelled {
+            model.handle(error, account: account)
+        } catch {}
     }
 
     private func supplement(_ load: () async throws -> [MediaItem]) async -> [MediaItem] {
@@ -512,33 +553,40 @@ struct MediaDetailsView: View {
         guard let pendingRetry else { return }
         self.pendingRetry = nil
         let media = pendingRetryItem
+        let part = pendingRetryPart
         pendingRetryItem = nil
-        beginPlayback(pendingRetry, media: media)
+        pendingRetryPart = nil
+        beginPlayback(pendingRetry, media: media, part: part)
     }
 
-    private func beginPlayback(_ attempt: PlaybackAttempt, media: MediaItem? = nil) {
+    private func beginPlayback(_ attempt: PlaybackAttempt, media: MediaItem? = nil, part: PlaybackQueueItem.PartContext? = nil) {
         guard playOperation == nil, playing == nil, model.isCurrent(account) else { return }
         let media = media ?? item
+        let entries = queueItems
+        let part = part ?? entries.first(where: { $0.id == media.id })?.partContext
+        let sources = media.id == item.id ? sourceOptions : []
         playOperation = Task {
             defer { playOperation = nil }
-            await play(attempt, media: media)
+            await play(attempt, media: media, part: part, queue: entries, knownSources: sources)
         }
     }
 
-    private func play(_ attempt: PlaybackAttempt, media: MediaItem) async {
+    private func play(_ attempt: PlaybackAttempt, media: MediaItem, part: PlaybackQueueItem.PartContext?,
+                      queue: [PlaybackQueueItem], knownSources: [MediaSourceInfo]) async {
         let compatibility = attempt.mode == .transcode
         do {
-            let title = partEntries.first { $0.id == media.id }?.title
             let prepared = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
-                media, attempt: attempt, displayTitle: title
+                media, attempt: attempt, queueItems: queue, partContext: part, knownSources: knownSources
             )
             model.clearReportIssue()
             compatibilityAttempt = nil
             compatibilityItem = nil
+            compatibilityPart = nil
             playing = prepared
         } catch JellyfinError.transcodingRequired where !compatibility && !Task.isCancelled {
             compatibilityAttempt = attempt
             compatibilityItem = media
+            compatibilityPart = part
             if attempt.mode == .remux { notice = "服务器未为此片源提供无损转封装。" }
             else { shouldConfirmConversion = true }
         } catch is CancellationError { return }
@@ -577,51 +625,73 @@ struct PlayerPresentation: Identifiable {
     let input: PlaybackInput
     let attempt: PlaybackAttempt
     let item: MediaItem
+    let queueItems: [PlaybackQueueItem]
+    let partContext: PlaybackQueueItem.PartContext?
+    let mediaSources: [MediaSourceInfo]
 }
 
-private struct PersonPortrait: View {
-    let client: JellyfinClient
-    let account: JellyfinAccount
-    let person: MediaPerson
-    @State private var image: UIImage?
+private struct MediaSynopsis: View {
+    let text: String
+    @Binding var expanded: Bool
+    @State private var fullHeight: CGFloat = 0
+    @State private var visibleHeight: CGFloat = 0
 
     var body: some View {
-        ZStack {
-            ArcTheme.surfaceCard
-            if let image { Image(uiImage: image).resizable().scaledToFill() }
-            else { Image(systemName: "person.fill").font(.title2).foregroundStyle(ArcTheme.textSecondary) }
+        VStack(alignment: .leading, spacing: 0) {
+            synopsisText.lineLimit(expanded ? nil : 3).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { visibleHeight = $0 }
+                .background(alignment: .topLeading) {
+                    GeometryReader { proxy in
+                        synopsisText.fixedSize(horizontal: false, vertical: true)
+                            .frame(width: proxy.size.width, alignment: .topLeading)
+                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { fullHeight = $0 }
+                            .hidden().accessibilityHidden(true)
+                    }
+                }
+            if expanded || fullHeight > visibleHeight + 1 {
+                Button(expanded ? "收起简介" : "展开简介") { expanded.toggle() }
+                    .font(.subheadline).frame(minHeight: 44)
+            }
         }
-        .frame(width: 72, height: 72).clipShape(Circle()).accessibilityHidden(true)
-        .task(id: person.id) {
-            guard let tag = person.primaryImageTag else { return }
-            do {
-                let bytes = try await client.image(for: account, itemID: person.id, kind: .primary, tag: tag, width: 240)
-                if !Task.isCancelled { image = UIImage(data: bytes) }
-            } catch { return }
-        }
+    }
+
+    private var synopsisText: some View {
+        Text(text).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4)
     }
 }
 
 private struct ChapterArtwork: View {
-    let client: JellyfinClient
+    let model: AppModel
     let account: JellyfinAccount
     let itemID: String
     let index: Int
     let tag: String?
-    @State private var image: UIImage?
+    @Environment(\.displayScale) private var displayScale
+    @State private var loaded: (reference: ImageReference, image: UIImage)?
+
+    private var reference: ImageReference? {
+        tag.map { ImageReference(itemID: itemID, kind: .chapter, tag: $0, index: index) }
+    }
 
     var body: some View {
+        let reference = reference
+        let width = Int(120 * displayScale)
+        let cached = reference.flatMap { model.thumbnails.cachedImage(for: account, reference: $0, width: width) }
+        let displayed = cached ?? (loaded?.reference == reference ? loaded?.image : nil)
         ZStack {
             ArcTheme.surfaceCard
-            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            if let displayed { Image(uiImage: displayed).resizable().scaledToFill() }
             else { Image(systemName: "film").foregroundStyle(ArcTheme.textSecondary) }
         }.frame(width: 120, height: 68).clipShape(.rect(cornerRadius: 8)).accessibilityHidden(true)
-        .task(id: tag) {
-            guard let tag else { return }
+        .task(id: reference) {
+            guard let reference, cached == nil else { return }
             do {
-                let bytes = try await client.image(for: account, itemID: itemID, kind: .chapter, tag: tag, width: 240, index: index)
-                if !Task.isCancelled { image = UIImage(data: bytes) }
-            } catch { return }
+                let image = try await model.thumbnails.image(client: model.client, account: account, reference: reference, width: width)
+                try Task.checkCancellation()
+                loaded = (reference, image)
+            } catch is CancellationError { return }
+            catch { model.handle(error, account: account) }
         }
     }
 }

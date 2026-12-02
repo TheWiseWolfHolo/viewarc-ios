@@ -35,6 +35,28 @@ final class VRFormatDetectionTests: XCTestCase {
         XCTAssertEqual(identified.stereo, .sideBySide)
     }
 
+    func testDirectoryAngleSuppliesPanoramaContextToAChildPart() {
+        let part = VRFormatDetection.detected(name: "part 02", width: 4096, height: 2048,
+                                              video3DFormat: "FullSideBySide", contextNames: ["VR180"])
+        XCTAssertEqual(part.projection, .vr180)
+        XCTAssertEqual(part.stereo, .sideBySide)
+        XCTAssertEqual(part.packing, .full)
+    }
+
+    func testOnlyHighResolutionFullSideBySideWithNearSquareEyesIsInferredWithoutLabels() {
+        let detected = VRFormatDetection.detected(name: "Feature", width: 5120, height: 2560,
+                                                  video3DFormat: "FullSideBySide")
+        XCTAssertEqual(detected.projection, .vr180)
+        XCTAssertEqual(detected.stereo, .sideBySide)
+        XCTAssertEqual(detected.packing, .full)
+        XCTAssertEqual(VRFormatDetection.detected(name: "Feature", width: 5119, height: 2560,
+                                                  video3DFormat: "FullSideBySide").projection, .flat)
+        XCTAssertEqual(VRFormatDetection.detected(name: "Feature", width: 6144, height: 2800,
+                                                  video3DFormat: "FullSideBySide").projection, .flat)
+        XCTAssertEqual(VRFormatDetection.detected(name: "Feature", width: 5120, height: 2560,
+                                                  video3DFormat: "HalfSideBySide").projection, .flat)
+    }
+
     func testRateAndResolutionTokensWithStereoStayFlat() {
         let detected = VRFormatDetection.detected(name: "Sports SBS 360p 180fps", width: 1920, height: 1080)
         XCTAssertEqual(detected.projection, .flat)

@@ -6,6 +6,7 @@ import FoundationNetworking
 struct JellyfinHTTPResult: Sendable {
     let status: Int
     let data: Data
+    let requestedRetryDelay: Bool
 }
 
 final class JellyfinTransport: Sendable {
@@ -29,6 +30,22 @@ final class JellyfinTransport: Sendable {
 
     func send(_ request: URLRequest, within server: ServerAddress, byteLimit: Int) async throws -> JellyfinHTTPResult {
         guard let url = request.url, server.permits(url) else { throw JellyfinError.redirectRejected }
+        let method = request.httpMethod
+        let isProgress = method == "POST" && url.path.lowercased().hasSuffix("/sessions/playing/progress")
+        let repeatable = method == "GET" || method == "HEAD" || isProgress
+        for delay in [Duration.milliseconds(250), .milliseconds(650)] where repeatable {
+            do {
+                let result = try await sendOnce(request, within: server, byteLimit: byteLimit)
+                if result.requestedRetryDelay || ![502, 503, 504].contains(result.status) { return result }
+            } catch JellyfinError.network(let code) where [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(code) {
+                try Task.checkCancellation()
+            }
+            try await Task.sleep(for: delay)
+        }
+        return try await sendOnce(request, within: server, byteLimit: byteLimit)
+    }
+
+    private func sendOnce(_ request: URLRequest, within server: ServerAddress, byteLimit: Int) async throws -> JellyfinHTTPResult {
         let cancellation = TransferCancellation()
         do {
             return try await withTaskCancellationHandler {
@@ -77,6 +94,7 @@ private final class TransferDelegate: NSObject, URLSessionDataDelegate, @uncheck
         let byteLimit: Int
         let continuation: CheckedContinuation<JellyfinHTTPResult, any Error>
         var status: Int?
+        var requestedRetryDelay = false
         var data = Data()
     }
 
@@ -121,6 +139,7 @@ private final class TransferDelegate: NSObject, URLSessionDataDelegate, @uncheck
         let identifier = dataTask.taskIdentifier
         let byteLimit = lock.withLock {
             transfers[identifier]?.status = http.statusCode
+            transfers[identifier]?.requestedRetryDelay = http.value(forHTTPHeaderField: "Retry-After") != nil
             return transfers[identifier]?.byteLimit
         }
         guard let byteLimit else {
@@ -164,7 +183,8 @@ private final class TransferDelegate: NSObject, URLSessionDataDelegate, @uncheck
         if let error {
             transfer.continuation.resume(throwing: error)
         } else if let status = transfer.status {
-            transfer.continuation.resume(returning: JellyfinHTTPResult(status: status, data: transfer.data))
+            transfer.continuation.resume(returning: JellyfinHTTPResult(status: status, data: transfer.data,
+                                                                       requestedRetryDelay: transfer.requestedRetryDelay))
         } else {
             transfer.continuation.resume(throwing: JellyfinError.invalidResponse)
         }

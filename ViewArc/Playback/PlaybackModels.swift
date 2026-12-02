@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import ViewArcCore
 
 enum PlaybackStatus: Equatable { case idle, loading, ready, buffering, ended, failed }
@@ -30,20 +31,43 @@ struct PlaybackTrack: Identifiable, Equatable {
 @MainActor
 final class PlaybackReportQueue {
     private let report: @Sendable (PlaybackEvent) async -> Void
-    private var previous: Task<Void, Never>?
+    private(set) var previous: Task<Void, Never>?
 
-    init(report: @escaping @Sendable (PlaybackEvent) async -> Void) {
+    init(after previous: Task<Void, Never>? = nil, report: @escaping @Sendable (PlaybackEvent) async -> Void) {
         self.report = report
+        self.previous = previous
     }
 
     func send(_ event: PlaybackEvent) {
         let prior = previous
         let report = report
+        let background: StopReportBackgroundTask?
+        if case .stopped = event { background = StopReportBackgroundTask() }
+        else { background = nil }
         previous = Task {
+            defer { background?.end() }
             await prior?.value
             await report(event)
         }
     }
 
     func flush() async { await previous?.value }
+}
+
+@MainActor
+private final class StopReportBackgroundTask {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "ViewArc.PlaybackStopped") { [weak self] in
+            Task { @MainActor [weak self] in self?.end() }
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        let finished = identifier
+        identifier = .invalid
+        UIApplication.shared.endBackgroundTask(finished)
+    }
 }

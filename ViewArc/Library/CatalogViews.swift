@@ -2,11 +2,7 @@ import SwiftUI
 import ViewArcCore
 
 func visibleMediaTags(_ tags: [String]) -> [String] {
-    tags.filter { tag in
-        let prefix = tag.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || ":：_-=＝|｜.·[]【】".contains($0) }).first
-        guard let prefix else { return false }
-        return !["py", "pinyin"].contains(prefix.lowercased())
-    }
+    tags.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && CatalogSearchMatching.pinyinTagValue($0) == nil }
 }
 
 @MainActor
@@ -14,7 +10,7 @@ struct HomeView: View {
     let model: AppModel
     let account: JellyfinAccount
     @State private var home: HomeContent
-    @State private var loadingRevision: Int?
+    @State private var shelfRequests: [CatalogSnapshotCache.Shelf: UUID] = [:]
     @State private var pendingServerChange: AccountProfile?
     @State private var perLibrary: [String: [MediaItem]] = [:]
 
@@ -34,7 +30,7 @@ struct HomeView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 30) {
+            LazyVStack(alignment: .leading, spacing: 26) {
                 serverHeading
 
                 shelf("继续观看", content: Shelf(items: home.resume.items?.filter {
@@ -62,7 +58,13 @@ struct HomeView: View {
             CatalogDestination(model: model, account: account, item: item)
         }
         .background(ArcPalette.background)
-        .task(id: model.libraryRevision) { await reload() }
+        .task { await reload() }
+        .onChange(of: model.libraryRevision) { _, _ in Task { await reload(force: true) } }
+        .onChange(of: model.favoritesRevision) { _, _ in Task { await reload(for: [.favorites], force: true) } }
+        .task(id: model.playbackUpdates?.id) {
+            guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id else { return }
+            await reload(for: [.resume, .nextUp], force: true)
+        }
         .refreshable { await reload(force: true) }
         .confirmUnencryptedHTTP($pendingServerChange) { profile in
             model.allowHTTP(to: profile.server)
@@ -128,7 +130,7 @@ struct HomeView: View {
                         }.scrollIndicators(.hidden)
                     }
                 } else if content.issue == nil {
-                    ProgressView().accessibilityLabel("正在载入").padding(.horizontal, 20)
+                    skeleton(ratio: ratio)
                 }
                 if let issue = content.issue {
                     VStack(alignment: .leading, spacing: 7) {
@@ -140,62 +142,103 @@ struct HomeView: View {
         }
     }
 
-    private func reload(force: Bool = false) async {
-        let revision = model.libraryRevision
-        guard loadingRevision != revision, model.isCurrent(account), !Task.isCancelled else { return }
-        loadingRevision = revision
-        defer { if loadingRevision == revision { loadingRevision = nil } }
-        async let libraries = fetch(.libraries, previous: home.libraries, force: force, revision: revision) {
-            try await model.client.libraries(for: account)
-        }
-        async let resume = fetch(.resume, previous: home.resume, force: force, revision: revision) {
-            try await model.client.resume(for: account)
-        }
-        async let recent = fetch(.recent, previous: home.recent, force: force, revision: revision) {
-            try await model.client.recent(for: account)
-        }
-        async let nextUp = fetch(.nextUp, previous: home.nextUp, force: force, revision: revision) {
-            try await model.client.nextUp(for: account, limit: 16)
-        }
-        async let favorites = fetch(.favorites, previous: home.favorites, force: force, revision: revision) {
-            try await model.client.favorites(for: account, limit: 16)
-        }
-        async let collections = fetch(.collections, previous: home.collections, force: force, revision: revision) {
-            var filter = MediaFilter()
-            filter.includeItemTypes = ["BoxSet"]
-            filter.recursive = true
-            return try await model.client.items(for: account, filter: filter, offset: 0, limit: 16).items
-        }
-        let fresh = await HomeContent(libraries: libraries, resume: resume, recent: recent, nextUp: nextUp,
-                                      favorites: favorites, collections: collections)
-        guard !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) else { return }
-        home = fresh
-        for library in (fresh.libraries.items ?? []).prefix(6) {
-            if !force, perLibrary[library.id] != nil { continue }
-            do {
-                let entries = try await model.client.recent(for: account, parentID: library.id, limit: 12)
-                guard !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) else { return }
-                perLibrary[library.id] = entries
-            } catch is CancellationError { return }
-            catch { model.handle(error, account: account) }
+    private func reload(for shelves: [CatalogSnapshotCache.Shelf] = CatalogSnapshotCache.Shelf.allCases, force: Bool = false) async {
+        guard model.isCurrent(account), !Task.isCancelled else { return }
+        await withTaskGroup(of: Void.self) { group in
+            let ordered = shelves.sorted { $0 == .resume && $1 != .resume }
+            for shelf in ordered {
+                let priority: TaskPriority = shelf == .resume ? .userInitiated : .medium
+                group.addTask(priority: priority) { await loadShelf(shelf, force: force) }
+            }
         }
     }
 
-    private func fetch(_ shelf: CatalogSnapshotCache.Shelf, previous: Shelf, force: Bool, revision: Int,
-                       _ load: () async throws -> [MediaItem]) async -> Shelf {
-        let cached = model.catalogCache.shelf(shelf, for: account.profile)
-        if !force, previous.issue == nil, let cached, cached.isFresh { return Shelf(items: cached.value) }
-        do {
-            let entries = try await load()
-            try Task.checkCancellation()
-            guard model.libraryRevision == revision, model.isCurrent(account) else { return previous }
-            model.catalogCache.storeShelf(entries, shelf, for: account.profile)
-            return Shelf(items: entries)
-        } catch {
-            guard !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) else { return previous }
-            model.handle(error, account: account)
-            return Shelf(items: previous.items ?? cached?.value, issue: arcMessage(error))
+    private func loadShelf(_ shelf: CatalogSnapshotCache.Shelf, force: Bool) async {
+        let request = UUID()
+        shelfRequests[shelf] = request
+        let cache = model.catalogCache.shelf(shelf, for: account.profile)
+        if !force, home[shelf].issue == nil, let cache, cache.isFresh {
+            home[shelf] = Shelf(items: cache.value)
+            if shelf == .libraries { await loadRecentPerLibrary(cache.value, request: request, force: false) }
+            return
         }
+        let stateRevision = model.userData.revision
+        do {
+            let entries = try await requestShelf(shelf)
+            guard !Task.isCancelled, model.isCurrent(account), shelfRequests[shelf] == request else { return }
+            model.userData.reconcile(entries, account: account, since: stateRevision)
+            home[shelf] = Shelf(items: entries)
+            model.catalogCache.storeShelf(entries, shelf, for: account.profile)
+            if shelf == .libraries { await loadRecentPerLibrary(entries, request: request, force: force) }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, model.isCurrent(account), shelfRequests[shelf] == request else { return }
+            model.handle(error, account: account)
+            home[shelf] = Shelf(items: home[shelf].items ?? cache?.value, issue: arcMessage(error))
+        }
+    }
+
+    private func requestShelf(_ shelf: CatalogSnapshotCache.Shelf) async throws -> [MediaItem] {
+        switch shelf {
+        case .libraries: return try await model.client.libraries(for: account)
+        case .resume: return try await model.client.resume(for: account)
+        case .recent: return try await model.client.recent(for: account)
+        case .nextUp: return try await model.client.nextUp(for: account, limit: 16)
+        case .favorites: return try await model.client.favorites(for: account, limit: 16)
+        case .collections:
+            let filter = MediaFilter(includeItemTypes: ["BoxSet"], recursive: true)
+            return try await model.client.items(for: account, filter: filter, offset: 0, limit: 16).items
+        }
+    }
+
+    private struct LibraryRecent: Sendable {
+        let id: String
+        let result: Result<[MediaItem], any Error>
+    }
+
+    private func loadRecentPerLibrary(_ libraries: [MediaItem], request: UUID, force: Bool) async {
+        let pending = libraries.prefix(6).filter { force || perLibrary[$0.id] == nil }
+        let client = model.client
+        let stateRevision = model.userData.revision
+        await withTaskGroup(of: LibraryRecent.self) { group in
+            for library in pending {
+                group.addTask {
+                    do {
+                        let entries = try await client.recent(for: account, parentID: library.id, limit: 12)
+                        return LibraryRecent(id: library.id, result: .success(entries))
+                    } catch { return LibraryRecent(id: library.id, result: .failure(error)) }
+                }
+            }
+            for await response in group {
+                guard !Task.isCancelled, model.isCurrent(account), shelfRequests[.libraries] == request else {
+                    group.cancelAll()
+                    return
+                }
+                switch response.result {
+                case .success(let entries):
+                    model.userData.reconcile(entries, account: account, since: stateRevision)
+                    perLibrary[response.id] = entries
+                case .failure(let error):
+                    if !(error is CancellationError) { model.handle(error, account: account) }
+                }
+            }
+        }
+    }
+
+    private func skeleton(ratio: CGFloat) -> some View {
+        let width: CGFloat = ratio < 1 ? 128 : 200
+        return HStack(spacing: 12) {
+            ForEach(0..<3) { _ in
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(ArcTheme.surfaceCard)
+                    .frame(width: width, height: width / ratio)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .padding(.horizontal, 20)
+        .accessibilityLabel("正在载入")
     }
 
     private struct Shelf: Sendable {
@@ -210,6 +253,29 @@ struct HomeView: View {
         var nextUp: Shelf
         var favorites: Shelf
         var collections: Shelf
+
+        subscript(_ shelf: CatalogSnapshotCache.Shelf) -> Shelf {
+            get {
+                switch shelf {
+                case .libraries: libraries
+                case .resume: resume
+                case .recent: recent
+                case .nextUp: nextUp
+                case .favorites: favorites
+                case .collections: collections
+                }
+            }
+            set {
+                switch shelf {
+                case .libraries: libraries = newValue
+                case .resume: resume = newValue
+                case .recent: recent = newValue
+                case .nextUp: nextUp = newValue
+                case .favorites: favorites = newValue
+                case .collections: collections = newValue
+                }
+            }
+        }
     }
 }
 
@@ -219,6 +285,7 @@ struct LibrariesView: View {
     let account: JellyfinAccount
     @State private var libraries: [MediaItem]?
     @State private var issue: String?
+    @State private var actorLibrary: MediaItem?
 
     var body: some View {
         Group {
@@ -230,12 +297,13 @@ struct LibrariesView: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 164), spacing: 12)], spacing: 12) {
                             ForEach(libraries, id: \.id) { library in
                                 NavigationLink(value: library) {
-                                    Label(library.name, systemImage: library.collectionSymbol)
-                                        .font(.headline).foregroundStyle(ArcTheme.textPrimary)
-                                        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
-                                        .padding(.horizontal, 14)
-                                        .background(ArcTheme.surfaceCard, in: .rect(cornerRadius: 14))
-                                        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(ArcTheme.strokeHairline) }
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        MediaArtwork(model: model, account: account, item: library, width: 300, ratio: 16 / 9,
+                                                     preferred: [.thumb, .backdrop, .primary])
+                                        Label(library.name, systemImage: library.collectionSymbol)
+                                            .font(.headline).foregroundStyle(ArcTheme.textPrimary)
+                                            .padding(.horizontal, 10).padding(.bottom, 10)
+                                    }.background(ArcTheme.surfaceCard, in: .rect(cornerRadius: 12))
                                 }.buttonStyle(.plain)
                             }
                         }.padding(16)
@@ -251,7 +319,23 @@ struct LibrariesView: View {
         .background(ArcPalette.background)
         .navigationTitle("媒体库")
         .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
-        .task(id: model.libraryRevision) { await load() }
+        .navigationDestination(item: $actorLibrary) { library in PeopleDirectoryView(model: model, account: account, initialLibrary: library) }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
+            }
+            if let libraries, !libraries.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(libraries) { library in
+                            Button(library.name) { actorLibrary = library }
+                        }
+                    } label: { Label("按库浏览演员", systemImage: "person.2") }
+                }
+            }
+        }
+        .task { await load() }
+        .onChange(of: model.libraryRevision) { _, _ in Task { await load(force: true) } }
     }
 
     private func load(force: Bool = false) async {
@@ -312,29 +396,57 @@ struct MediaCard: View {
     let item: MediaItem
     let ratio: CGFloat
     var showProgress = false
+    @State private var cardWidth = 128
+
+    private var progress: Double? {
+        guard let position = model.userData.positionTicks(for: item, account: account),
+              let duration = item.runtimeTicks, position > 0, duration > 0,
+              !model.userData.value(.watched, item: item, account: account) else { return nil }
+        return Double(min(position, duration)) / Double(duration)
+    }
+
+    private var artworkWidth: Int { max(88, min(cardWidth, 1_600)) * 2 }
 
     var body: some View {
         Group {
-            if showProgress, let position = item.positionTicks, let total = item.runtimeTicks, total > 0 {
-                let watched = min(total, max(0, position))
-                ArcContinueCard(title: item.name, remaining: "剩余 \((total - watched) / 600_000_000) 分钟",
-                                progress: Double(watched) / Double(total)) {
-                    MediaArtwork(model: model, account: account, item: item, ratio: ratio, preferred: [.thumb, .backdrop, .primary])
-                }
+            if showProgress, let progress, let duration = item.runtimeTicks,
+               let position = model.userData.positionTicks(for: item, account: account) {
+                let remaining = max(0, duration - min(duration, max(0, position)))
+                ArcContinueCard(title: item.name, remaining: remaining < 600_000_000
+                                ? "剩余不足 1 分钟" : "剩余 \(remaining / 600_000_000) 分钟",
+                                progress: progress) { artwork }
             } else {
-                ArcPosterCard(title: item.name) {
-                    MediaArtwork(model: model, account: account, item: item, ratio: ratio,
-                                 preferred: ratio > 1 ? [.thumb, .backdrop, .primary] : [.primary])
-                        .overlay(alignment: .topTrailing) {
-                            if model.userData.value(.watched, item: item, account: account) {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(ArcTheme.watched)
-                                    .padding(6).accessibilityLabel("已观看")
-                            }
+                ArcPosterCard(title: item.name, subtitle: item.productionYear.map { String($0) }) {
+                    artwork.overlay(alignment: .bottom) {
+                        if let progress {
+                            ProgressView(value: progress).tint(ArcTheme.accent).padding(.horizontal, 3).padding(.bottom, 4)
                         }
+                    }
                 }
             }
         }
+        .onGeometryChange(for: Int.self) { proxy in
+            Int(proxy.size.width.rounded(.up))
+        } action: { width in
+            if width > 0 { cardWidth = width }
+        }
         .contextMenu { CatalogItemActions(model: model, account: account, item: item) }
+    }
+
+    private var artwork: some View {
+        MediaArtwork(model: model, account: account, item: item, width: artworkWidth, ratio: ratio,
+                     preferred: ratio > 1 ? [.thumb, .backdrop, .primary] : [.primary])
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 3) {
+                    ForEach(item.catalogBadges, id: \.self) { badge in ArcBadge(title: badge, isVR: badge == "VR") }
+                }.padding(4)
+            }
+            .overlay(alignment: .topTrailing) {
+                if model.userData.value(.watched, item: item, account: account) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(ArcTheme.watched)
+                        .padding(6).accessibilityLabel("已观看")
+                }
+            }
     }
 }
 
@@ -347,12 +459,12 @@ struct CatalogItemActions: View {
         let favorited = model.userData.value(.favorite, item: item, account: account)
         Button(favorited ? "取消收藏" : "收藏", systemImage: favorited ? "heart.slash" : "heart") {
             mutate(.favorite, to: !favorited)
-        }
+        }.disabled(model.userData.isPending(.favorite, item: item, account: account))
         if item.isPlayable {
             let watched = model.userData.value(.watched, item: item, account: account)
             Button(watched ? "标记未观看" : "标记已观看", systemImage: watched ? "circle" : "checkmark.circle") {
                 mutate(.watched, to: !watched)
-            }
+            }.disabled(model.userData.isPending(.watched, item: item, account: account))
         }
     }
 
@@ -370,18 +482,37 @@ struct MediaRow: View {
     let account: JellyfinAccount
     let item: MediaItem
 
+    private var secondary: String? {
+        let metadata = [item.subtitle, item.productionYear.map { String($0) }, item.catalogDuration, item.catalogRating.map { "\($0) 分" }]
+            .compactMap { $0 }
+        return metadata.isEmpty ? nil : metadata.joined(separator: " · ")
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            MediaArtwork(model: model, account: account, item: item, width: 160).frame(width: 64)
+            MediaArtwork(model: model, account: account, item: item, width: 128, ratio: item.isFolder ? 16 / 9 : 2 / 3)
+                .frame(width: 64)
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name).font(.body).lineLimit(2)
-                if let subtitle = item.subtitle { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
+                if let secondary { Text(secondary).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                let badges = item.catalogBadges
+                if !badges.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(badges, id: \.self) { badge in ArcBadge(title: badge, isVR: badge == "VR") }
+                    }
+                }
+                if let position = model.userData.positionTicks(for: item, account: account), let duration = item.runtimeTicks,
+                   position > 0, duration > 0, !model.userData.value(.watched, item: item, account: account) {
+                    ProgressView(value: Double(min(position, duration)) / Double(duration)).tint(ArcTheme.accent).frame(maxWidth: 160)
+                }
             }
             Spacer(minLength: 0)
             if item.isFolder {
                 Image(systemName: "chevron.forward").font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary).accessibilityHidden(true)
             }
-        }.contentShape(Rectangle())
+        }
+        .contentShape(Rectangle())
+        .contextMenu { CatalogItemActions(model: model, account: account, item: item) }
     }
 }

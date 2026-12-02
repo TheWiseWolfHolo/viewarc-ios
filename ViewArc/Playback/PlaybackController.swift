@@ -82,6 +82,7 @@ final class PlaybackController {
     private(set) var videoOutputGeneration = 0
     private(set) var wantsEDR = false
     private(set) var subtitleText = ""
+    private(set) var bitmapSubtitleInHeadset = false
     let subtitles = SubtitleController()
     var audioDelay: Double = 0 {
         didSet { if audioDelay.isFinite { mpvPlayback?.setProperty("audio-delay", String(audioDelay)) } }
@@ -115,6 +116,7 @@ final class PlaybackController {
     var vrSettings = VRSettings() {
         didSet {
             if vrSettings.usesMetal != oldValue.usesMetal { synchronizeVideoOutput() }
+            if vrSettings.display != oldValue.display { refreshSubtitleAppearance() }
         }
     }
 
@@ -154,8 +156,10 @@ final class PlaybackController {
     @ObservationIgnored private var localMediaURL: URL?
     @ObservationIgnored private var mpvPlayback: MPVPlayback?
     @ObservationIgnored private var lastMPVTimelineUpdate: TimeInterval = 0
+    @ObservationIgnored private var lastMPVMetricsUpdate: TimeInterval = 0
     @ObservationIgnored private var mpvTracks: [MPVPlayback.Track] = []
     @ObservationIgnored private var reporter: PlaybackReportQueue?
+    @ObservationIgnored private var previousPlaybackReport: Task<Void, Never>?
     @ObservationIgnored private var didReportStart = false
     @ObservationIgnored private var itemReachedReady = false
     @ObservationIgnored private var lastReport: TimeInterval = 0
@@ -169,6 +173,8 @@ final class PlaybackController {
     @ObservationIgnored private var colorProbeTask: Task<Void, Never>?
     @ObservationIgnored private var subtitleTask: Task<Void, Never>?
     @ObservationIgnored private var mountedSubtitleOptions: [String: String] = [:]
+    @ObservationIgnored private var subtitleRenderSettings: SubtitleRenderSettings?
+    @ObservationIgnored private var subtitleBottomFraction: Double = 0
     @ObservationIgnored private var lastNativeSubtitleText = ""
     @ObservationIgnored private var activeExternalSubtitleIndex: Int?
     @ObservationIgnored private var requestedExternalSubtitleOnEngineChange: Int?
@@ -195,20 +201,22 @@ final class PlaybackController {
 
     private var activeEngine: any PlaybackEngine { mpvPlayback.map { $0 as any PlaybackEngine } ?? nativeEngine }
 
-    func open(_ input: PlaybackInput) async {
+    func open(_ input: PlaybackInput, preserveViewport: Bool = false) async {
         close()
+        if !preserveViewport { VRStateController.shared.resetViewport() }
         currentInput = input
         automaticVRFormat = VRVideoFormat(settings: input.settings)
         manualVRFormat = input.manualVRFormat
         var settings = input.settings
         (manualVRFormat ?? automaticVRFormat).apply(to: &settings)
         vrSettings = settings
-        if let report = input.report { reporter = PlaybackReportQueue(report: report) }
+        if let report = input.report { reporter = PlaybackReportQueue(after: previousPlaybackReport, report: report) }
         await startTransport(input, from: input.resumeSeconds)
     }
 
     func close() {
         if didReportStart { reporter?.send(.stopped(seconds: position, tracks: currentTrackSelection())) }
+        if let reporter { previousPlaybackReport = reporter.previous }
         reporter = nil
         didReportStart = false
         currentInput = nil
@@ -218,12 +226,6 @@ final class PlaybackController {
         position = 0
         duration = 0
         status = .idle
-    }
-
-    func closeAndWaitForReport() async {
-        let report = reporter
-        close()
-        await report?.flush()
     }
 
     private func startTransport(_ input: PlaybackInput, from resume: Double) async {
@@ -250,6 +252,7 @@ final class PlaybackController {
         mpvProjectingVideoPlanes = false
         mpvSurfaceSize = nil
         lastMPVTimelineUpdate = 0
+        lastMPVMetricsUpdate = 0
         mpvDecodedSize = nil
         mpvFramesPerSecond = nil
         mpvMeasuredBitrate = nil
@@ -519,7 +522,8 @@ final class PlaybackController {
         if let relay { captureRelayEvidence(from: relay) }
     }
 
-    func attachMPVSurface(_ layer: MPVMetalLayer, generation: Int, projection: String, extendedDisplay: Bool, wideDisplay: Bool) {
+    func attachMPVSurface(_ layer: MPVMetalLayer, generation: Int, projection: MPVProjection,
+                          displayFPS: Int, extendedDisplay: Bool, wideDisplay: Bool) {
         guard generation == transportGeneration, isExternalPlayback, status == .loading,
               mpvPlayback == nil, let localMediaURL, let resume = pendingResume else { return }
         guard let shader = Bundle.main.url(forResource: "PanoramaGPU", withExtension: "glsl") else {
@@ -541,7 +545,7 @@ final class PlaybackController {
         do {
             let playback = try MPVPlayback(localURL: localMediaURL, resume: resume, rate: rate,
                                            stream: currentInput?.route.source.videoStream, layer: layer,
-                                           shader: shader, projection: projection, settings: vrSettings,
+                                           shader: shader, projection: projection, settings: vrSettings, startingDisplayFPS: displayFPS,
                                            extendedDisplay: extendedDisplay, wideDisplay: wideDisplay)
             mpvPlayback = playback
             if volume != 1 { playback.setProperty("volume", String(volume * 100)) }
@@ -557,9 +561,14 @@ final class PlaybackController {
         }
     }
 
-    func updateMPVProjection(_ projection: String, generation: Int) {
+    func updateMPVProjection(_ projection: MPVProjection, generation: Int) {
         guard generation == transportGeneration else { return }
         mpvPlayback?.updateProjection(projection, settings: vrSettings)
+    }
+
+    func updateMPVRefreshRate(_ fps: Int, generation: Int) {
+        guard generation == transportGeneration else { return }
+        mpvPlayback?.setDisplayRefreshRate(fps)
     }
 
     func updateMPVDisplay(extended: Bool, wideGamut: Bool, generation: Int) {
@@ -585,8 +594,16 @@ final class PlaybackController {
         mpvPaused = snapshot.paused
         mpvBuffering = snapshot.buffering
         mpvCanSeek = snapshot.canSeek
-        isSeekingMPV = snapshot.loaded && snapshot.seeking && !mpvSeekTimedOut
-        bufferedPosition = position + (snapshot.seeking ? 0 : max(0, snapshot.cacheDuration))
+        let seeking = snapshot.loaded && snapshot.seeking && !mpvSeekTimedOut
+        let seekChanged = isSeekingMPV != seeking || snapshot.seekCompleted || snapshot.seekError != nil
+        if isSeekingMPV != seeking { isSeekingMPV = seeking }
+        if seekChanged || now - lastMPVMetricsUpdate >= 0.25 {
+            lastMPVMetricsUpdate = now
+            let buffered = position + (seeking ? 0 : max(0, snapshot.cacheDuration))
+            if seekChanged || abs(bufferedPosition - buffered) >= 0.25 { bufferedPosition = buffered }
+            if Self.changed(mpvFramesPerSecond, snapshot.framesPerSecond, by: 0.25) { mpvFramesPerSecond = snapshot.framesPerSecond }
+            if Self.changed(mpvMeasuredBitrate, snapshot.bitrate, by: 50_000) { mpvMeasuredBitrate = snapshot.bitrate }
+        }
         if snapshot.seekCompleted || snapshot.seekError != nil {
             mpvSeekDeadline?.cancel()
             mpvSeekDeadline = nil
@@ -639,11 +656,9 @@ final class PlaybackController {
         if snapshot.subtitleError != nil { trackSelectionNotice = "当前字幕未能加载。" }
         videoTrackCount = snapshot.videoTrackCount
         mpvUsesHardware = snapshot.hardwareDecode
-        mpvDroppedFrames = snapshot.droppedFrames
+        if mpvDroppedFrames != snapshot.droppedFrames { mpvDroppedFrames = snapshot.droppedFrames }
         mpvHardwareFormat = snapshot.hardwareFormat
         mpvProjectingVideoPlanes = snapshot.projectingVideoPlanes
-        mpvFramesPerSecond = snapshot.framesPerSecond
-        mpvMeasuredBitrate = snapshot.bitrate
         mpvHDRTransfer = snapshot.hdrTransfer
         if snapshot.decoderWarnings + snapshot.audioWarnings + snapshot.videoWarnings > 0 {
             mpvWarningCounts = "mpv 警告 · 解码 \(snapshot.decoderWarnings) · 音频 \(snapshot.audioWarnings) · 视频输出 \(snapshot.videoWarnings)"
@@ -675,6 +690,11 @@ final class PlaybackController {
             || (isPlaying && now - lastReport >= 10) { sendProgress() }
     }
 
+    private static func changed(_ previous: Double?, _ current: Double?, by threshold: Double) -> Bool {
+        if let previous, let current { return abs(current - previous) >= threshold }
+        return previous != current
+    }
+
     private func stopMPV() {
         mpvPlayback?.close()
         mpvPlayback = nil
@@ -683,6 +703,8 @@ final class PlaybackController {
         mpvSeekDeadline?.cancel()
         mpvSeekDeadline = nil
         mountedSubtitleOptions.removeAll()
+        subtitleRenderSettings = nil
+        bitmapSubtitleInHeadset = false
     }
 
     private func sendProgress() {
@@ -796,9 +818,8 @@ final class PlaybackController {
     }
 
     func resetView() {
-        vrSettings.yaw = 0
-        vrSettings.pitch = 0
         resetGeneration += 1
+        VRStateController.shared.recenter(generation: resetGeneration)
     }
 
     func selectProjection(_ projection: VRProjection) {
@@ -850,12 +871,8 @@ final class PlaybackController {
         var settings = vrSettings
         format.apply(to: &settings)
         let manuallyChangedView = prior.projection != format.projection
-        if manuallyChangedView {
-            settings.yaw = 0
-            settings.pitch = 0
-        }
         vrSettings = settings
-        if manuallyChangedView { resetGeneration += 1 }
+        if manuallyChangedView { resetView() }
         if settings.usesMetal, prior != format, case .failed = panoramaPresentation { retryPanorama() }
     }
 
@@ -1422,6 +1439,10 @@ final class PlaybackController {
     }
 
     func attachSubtitleFile(_ url: URL) async throws {
+        if vrSettings.display == .headset, SubtitlePreferences.isBitmap(url.pathExtension) {
+            trackSelectionNotice = "双目分屏暂不支持图形字幕，请切换文本字幕或手持模式。"
+            return
+        }
         let generation = transportGeneration
         subtitleTask?.cancel()
         if subtitles.preferences.usesNativePresentation(codec: url.pathExtension, headset: vrSettings.display == .headset) {
@@ -1456,16 +1477,50 @@ final class PlaybackController {
         let showNative = !explicitlyDisabledSubtitles && subtitles.preferences.usesNativePresentation(
             codec: track?.codec, headset: vrSettings.display == .headset
         )
-        var options = Dictionary(uniqueKeysWithValues: subtitles.preferences.mpvOptions)
-        options["sub-visibility"] = showNative ? "yes" : "no"
-        for (key, value) in options where mountedSubtitleOptions[key] != value { playback.setProperty(key, value) }
-        mountedSubtitleOptions = options
-        subtitleText = subtitles.text(at: position, engineText: showNative || explicitlyDisabledSubtitles ? "" : engineText)
+        let unsupportedBitmap = !explicitlyDisabledSubtitles && vrSettings.display == .headset && SubtitlePreferences.isBitmap(track?.codec)
+        if bitmapSubtitleInHeadset != unsupportedBitmap { bitmapSubtitleInHeadset = unsupportedBitmap }
+        let renderSettings = SubtitleRenderSettings(preferences: subtitles.preferences, bottomFraction: subtitleBottomFraction, native: showNative)
+        if renderSettings != subtitleRenderSettings {
+            subtitleRenderSettings = renderSettings
+            var options = Dictionary(uniqueKeysWithValues: subtitles.preferences.mpvOptions(reservedBottomFraction: subtitleBottomFraction))
+            options["sub-visibility"] = showNative ? "yes" : "no"
+            let oldEncoding = mountedSubtitleOptions["sub-codepage"]
+            for (key, value) in options where mountedSubtitleOptions[key] != value { playback.setProperty(key, value) }
+            mountedSubtitleOptions = options
+            if let oldEncoding, oldEncoding != options["sub-codepage"], let track, track.externalPath != nil {
+                playback.reloadSubtitle(track.id)
+            }
+        }
+        let text = subtitles.text(at: position, engineText: showNative || explicitlyDisabledSubtitles || unsupportedBitmap ? "" : engineText)
+        if subtitleText != text { subtitleText = text }
+    }
+
+    private struct SubtitleRenderSettings: Equatable {
+        let preferences: SubtitlePreferences
+        let bottomFraction: Double
+        let native: Bool
+    }
+
+    func setSubtitleLayout(height: Double, bottomInset: Double) {
+        let fraction = height > 0 ? min(0.75, max(0, bottomInset / height)) : 0
+        guard fraction.isFinite, abs(subtitleBottomFraction - fraction) >= 0.005 else { return }
+        subtitleBottomFraction = fraction
+        refreshSubtitleAppearance()
     }
 
     func refreshSubtitleAppearance() {
         if let playback = mpvPlayback { updateMPVSubtitle(playback.currentSubtitleText) }
         else { subtitleText = subtitles.text(at: position, engineText: lastNativeSubtitleText) }
+    }
+
+    func reloadSubtitleEncoding() async {
+        let generation = transportGeneration
+        do {
+            if try await subtitles.reloadEncodingIfNeeded(), generation == transportGeneration { refreshSubtitleAppearance() }
+        } catch is CancellationError {
+        } catch {
+            if generation == transportGeneration { trackSelectionNotice = "无法按当前编码读取字幕。" }
+        }
     }
 
     func saveDiagnostics() async throws -> URL { try await DiagnosticsRecorder.shared.save(diagnostics) }

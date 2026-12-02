@@ -43,6 +43,34 @@ final class UserDataStoreTests: XCTestCase {
         XCTAssertFalse(store.value(.favorite, item: item, account: account))
     }
 
+    @MainActor
+    func testOldSnapshotCannotUndoFinishedMutationButFreshSnapshotReconciles() throws {
+        let account = try makeAccount("one")
+        let item = try JSONDecoder().decode(MediaItem.self, from: Data(
+            #"{"Id":"movie","UserData":{"IsFavorite":false,"PlaybackPositionTicks":100}}"#.utf8
+        ))
+        let store = UserDataStore()
+        let beforeWrite = store.revision
+        let write = try XCTUnwrap(store.begin(.favorite, value: true, item: item.id, account: account.profile.id))
+        store.reconcile(item, account: account, since: store.revision)
+        XCTAssertTrue(store.isPending(.favorite, item: item, account: account))
+        store.finish(write, value: true)
+        store.reconcile(item, account: account, since: beforeWrite)
+        XCTAssertTrue(store.value(.favorite, item: item, account: account))
+        store.reconcile(item, account: account, since: store.revision)
+        XCTAssertFalse(store.value(.favorite, item: item, account: account))
+
+        store.recordPlaybackPosition(900, itemID: item.id, account: account)
+        store.reconcile(item, account: account, since: store.revision)
+        XCTAssertEqual(store.positionTicks(for: item, account: account), 900)
+        let beforeReport = store.revision
+        store.confirmPlaybackPosition(itemID: item.id, account: account)
+        store.reconcile(item, account: account, since: beforeReport)
+        XCTAssertEqual(store.positionTicks(for: item, account: account), 900)
+        store.reconcile(item, account: account, since: store.revision)
+        XCTAssertEqual(store.positionTicks(for: item, account: account), 100)
+    }
+
     private func makeAccount(_ id: String) throws -> JellyfinAccount {
         let profile = AccountProfile(server: try ServerAddress("https://jellyfin.example"), serverName: "Jellyfin", userID: id, username: id)
         return try JellyfinAccount(profile: profile, keychainCredential: Data("fixture-token".utf8))

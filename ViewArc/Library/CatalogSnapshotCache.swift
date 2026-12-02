@@ -20,6 +20,7 @@ final class CatalogSnapshotCache {
         case shelf(Shelf)
         case directory(parent: String?, query: String, sort: MediaSort, filter: MediaFilter)
         case item(String)
+        case parts(String)
     }
 
     private struct Key: Hashable {
@@ -33,8 +34,14 @@ final class CatalogSnapshotCache {
         var invalidated = false
     }
 
+    private struct PartsRequest {
+        let id: UUID
+        let task: Task<[MediaItem], any Error>
+    }
+
     private let clock = ContinuousClock()
     private var entries: [Key: Entry] = [:]
+    private var partsRequests: [Key: PartsRequest] = [:]
     private let shelfDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
         .appendingPathComponent("ViewArcCatalog", isDirectory: true)
 
@@ -84,17 +91,44 @@ final class CatalogSnapshotCache {
         write(item, scope: .item(AppModel.preferenceID(item.id)), for: account)
     }
 
-    func invalidatePlayback(for account: AccountProfile, itemID: String) {
+    func additionalParts(for account: JellyfinAccount, itemID: String, client: JellyfinClient, force: Bool = false) async throws -> [MediaItem] {
+        let scope = Scope.parts(AppModel.preferenceID(itemID))
+        if !force, let cached: CatalogSnapshot<[MediaItem]> = read(scope, for: account.profile), cached.isFresh {
+            return cached.value
+        }
+        let key = Key(account: AppModel.preferenceID(account.profile.id), scope: scope)
+        if let pending = partsRequests[key] { return try await pending.task.value }
+        let id = UUID()
+        let task = Task {
+            let items = try await client.additionalParts(for: account, itemID: itemID)
+            try Task.checkCancellation()
+            if partsRequests[key]?.id == id { write(items, scope: scope, for: account.profile) }
+            return items
+        }
+        partsRequests[key] = PartsRequest(id: id, task: task)
+        defer { if partsRequests[key]?.id == id { partsRequests.removeValue(forKey: key) } }
+        return try await task.value
+    }
+
+    func invalidatePlayback(for account: AccountProfile, itemID: String, parentID: String? = nil) {
         let id = AppModel.preferenceID(account.id)
         entries[Key(account: id, scope: .shelf(.resume))]?.invalidated = true
         entries[Key(account: id, scope: .shelf(.nextUp))]?.invalidated = true
         entries[Key(account: id, scope: .shelf(.favorites))]?.invalidated = true
-        entries[Key(account: id, scope: .item(AppModel.preferenceID(itemID)))]?.invalidated = true
+        for item in Set([itemID, parentID].compactMap { $0 }) {
+            let itemKey = AppModel.preferenceID(item)
+            entries[Key(account: id, scope: .item(itemKey))]?.invalidated = true
+            let key = Key(account: id, scope: .parts(itemKey))
+            entries[key]?.invalidated = true
+            partsRequests.removeValue(forKey: key)?.task.cancel()
+        }
     }
 
     func remove(for account: AccountProfile) {
         let id = AppModel.preferenceID(account.id)
         entries = entries.filter { $0.key.account != id }
+        let pending = partsRequests.keys.filter { $0.account == id }
+        for key in pending { partsRequests.removeValue(forKey: key)?.task.cancel() }
         for shelf in Shelf.allCases {
             if let url = shelfFile(shelf, account: account) { try? FileManager.default.removeItem(at: url) }
         }
@@ -111,6 +145,11 @@ final class CatalogSnapshotCache {
         record["ParentId"] = item.parentID
         record["ProductionYear"] = item.productionYear
         record["RunTimeTicks"] = item.runtimeTicks
+        record["PartCount"] = item.partCount
+        record["Video3DFormat"] = item.video3DFormat
+        record["Width"] = item.width
+        record["Height"] = item.height
+        record["CommunityRating"] = item.communityRating
         record["CollectionType"] = item.collectionType
         record["SeriesId"] = item.seriesID
         record["SeasonId"] = item.seasonID

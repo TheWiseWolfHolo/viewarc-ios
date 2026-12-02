@@ -10,22 +10,20 @@ struct DirectoryView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage private var layout: CatalogLayout
     @State private var query = ""
-    @State private var sort: MediaSort = .nameAscending
+    @State private var sort: MediaSort
     @State private var filter = MediaFilter()
+    @State private var vrOnly = false
     @State private var serverFilters: LibraryFilters?
     @State private var filterIssue: String?
     @State private var totalCount: Int?
     @State private var items: [MediaItem] = []
-    @State private var seen: Set<String> = []
+    @State private var offsets: [Int?] = []
     @State private var invalidItemCount = 0
-    @State private var offset: Int? = 0
     @State private var issue: String?
-    @State private var awaiting = false
-    @State private var initial = true
-    @State private var context: LoadContext?
+    @State private var loading = false
     @State private var loadedContext: LoadContext?
-    @State private var retryFirstPage = false
     @State private var generation = UUID()
+    @State private var showingPeople = false
 
     init(model: AppModel, account: JellyfinAccount, folder: MediaItem?) {
         self.model = model
@@ -41,292 +39,327 @@ struct DirectoryView: View {
         }
         let sort = UserDefaults.standard.string(forKey: "catalog.sort." + identity).flatMap(MediaSort.init(rawValue:)) ?? fallback
         _sort = State(initialValue: sort)
-        let initialContext = LoadContext(query: "", sort: sort, filter: MediaFilter())
-        if let folder, let cached = model.catalogCache.directory(
-            for: account.profile, parentID: folder.id, query: initialContext.query, sort: initialContext.sort
-        ) {
-            _context = State(initialValue: initialContext)
+        if let cached = model.catalogCache.directory(for: account.profile, parentID: folder?.id, query: "", sort: sort) {
+            _loadedContext = State(initialValue: LoadContext(query: "", sort: sort, filter: .init(), vrOnly: false))
             _items = State(initialValue: cached.value.items)
-            _seen = State(initialValue: Set(cached.value.items.map(\.id)))
-            _offset = State(initialValue: cached.value.offset)
+            _offsets = State(initialValue: [cached.value.offset])
             _invalidItemCount = State(initialValue: cached.value.invalidItemCount)
-            _initial = State(initialValue: false)
         }
     }
 
+    private var context: LoadContext {
+        LoadContext(query: query.trimmingCharacters(in: .whitespacesAndNewlines), sort: sort, filter: filter, vrOnly: vrOnly)
+    }
+    private var advancedCount: Int {
+        [!filter.genres.isEmpty, !filter.years.isEmpty, !filter.tags.isEmpty, filter.nameStartsWithOrGreater != nil]
+            .filter { $0 }.count
+    }
+    private var hasFilters: Bool { filter != MediaFilter() || vrOnly }
+    private var hasMore: Bool { offsets.contains(where: { $0 != nil }) }
+    private var displayedItems: [MediaItem] {
+        guard loadedContext == context else { return [] }
+        if filter.playState == .unplayed {
+            return items.filter { !model.userData.value(.watched, item: $0, account: account) }
+        }
+        return items
+    }
+
     var body: some View {
-        Group {
-            if folder == nil, currentContext.query.isEmpty {
-                ContentUnavailableView("输入片名搜索", systemImage: "magnifyingglass")
-            } else if items.isEmpty, initial || context != currentContext {
-                ProgressView("正在载入…")
-            } else if items.isEmpty, let issue {
-                LoadProblem(message: issue) { Task { await reload(currentContext, force: true) } }
-            } else if items.isEmpty, offset == nil {
-                ContentUnavailableView {
-                    Label(
-                        invalidItemCount > 0 ? "返回的条目无法识别" : (currentContext.query.isEmpty ? "空目录" : "没有匹配结果"),
-                        systemImage: invalidItemCount > 0 ? "exclamationmark.circle" : (currentContext.query.isEmpty ? "folder" : "magnifyingglass")
-                    )
-                } description: {
-                    EmptyView()
-                } actions: {
-                    Button("刷新") { Task { await reload(currentContext, force: true) } }
-                        .disabled(awaiting)
+        listing
+            .background(ArcPalette.background)
+            .navigationTitle(folder?.name ?? "搜索媒体")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "搜索媒体")
+            .safeAreaInset(edge: .top, spacing: 0) { if folder != nil { filters } }
+            .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
+            .navigationDestination(isPresented: $showingPeople) {
+                PeopleDirectoryView(model: model, account: account, initialLibrary: folder)
+            }
+            .toolbar { directoryToolbar }
+            .onChange(of: sort) { _, value in
+                let id = AppModel.preferenceID(account.profile.id + "/" + (folder?.id ?? "all"))
+                UserDefaults.standard.set(value.rawValue, forKey: "catalog.sort." + id)
+            }
+            .onChange(of: model.libraryRevision) { _, _ in Task { await reload(force: true) } }
+            .task(id: folder?.id) { await loadFilters() }
+            .task(id: context) { await reload(force: false) }
+            .task(id: model.playbackUpdates?.id) { await refreshPlaybackItem() }
+    }
+
+    @ViewBuilder private var listing: some View {
+        if folder == nil && context.query.isEmpty {
+            ContentUnavailableView("输入片名搜索", systemImage: "magnifyingglass")
+        } else if displayedItems.isEmpty && (loadedContext != context || loading) {
+            ProgressView("正在载入…")
+        } else if displayedItems.isEmpty, let issue {
+            LoadProblem(message: issue) { Task { await loadPage() } }
+        } else if displayedItems.isEmpty && !hasMore {
+            ContentUnavailableView {
+                Label(hasFilters || !context.query.isEmpty ? "无匹配结果" : "空目录", systemImage: "folder")
+            } description: {
+                EmptyView()
+            } actions: {
+                if hasFilters { Button("清除筛选", action: resetFilters) }
+                else { Button("刷新") { Task { await reload(force: true) } } }
+            }
+        } else {
+            collection
+        }
+    }
+
+    @ToolbarContentBuilder private var directoryToolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Menu {
+                Picker("排序", selection: $sort) {
+                    ForEach(MediaSort.allCases, id: \.self) { Text($0.viewArcTitle).tag($0) }
                 }
-            } else {
-                collection
-            }
-        }
-        .background(ArcPalette.background)
-        .navigationTitle(folder?.name ?? "搜索媒体")
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索媒体")
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if folder != nil { filters }
-        }
-        .overlay(alignment: .top) {
-            if awaiting, !items.isEmpty { ProgressView().progressViewStyle(.linear).frame(height: 2) }
-        }
-        .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    if currentContext.query.isEmpty, folder != nil {
-                        Picker("排序", selection: $sort) {
-                            ForEach(MediaSort.allCases, id: \.self) { Text($0.viewArcTitle).tag($0) }
-                        }
-                    }
-                    Picker("显示方式", selection: $layout) {
-                        ForEach(CatalogLayout.allCases, id: \.self) { option in
-                            Label(option.title, systemImage: option.icon).tag(option)
-                        }
-                    }
-                } label: {
-                    Label(currentContext.query.isEmpty && folder != nil ? "排序与显示方式" : "显示方式",
-                          systemImage: "line.3.horizontal.decrease.circle")
+                Picker("显示方式", selection: $layout) {
+                    ForEach(CatalogLayout.allCases, id: \.self) { Label($0.title, systemImage: $0.icon).tag($0) }
                 }
-            }
+                if folder != nil {
+                    Button("按此库浏览演员", systemImage: "person.2") { showingPeople = true }
+                }
+            } label: { Label("排序与显示方式", systemImage: "line.3.horizontal.decrease.circle") }
         }
-        .onChange(of: sort) { _, value in
-            let id = AppModel.preferenceID(account.profile.id + "/" + (folder?.id ?? "all"))
-            UserDefaults.standard.set(value.rawValue, forKey: "catalog.sort." + id)
-        }
-        .onChange(of: model.libraryRevision) { _, _ in Task { await reload(currentContext, force: true) } }
-        .task(id: folder?.id) {
-            guard let folder else { return }
-            do {
-                let available = try await model.client.filters(for: account, parentID: folder.id)
-                guard !Task.isCancelled, model.isCurrent(account) else { return }
-                serverFilters = available
-            } catch where !Task.isCancelled { filterIssue = arcMessage(error) }
-            catch { return }
-        }
-        .task(id: currentContext) {
-            let requested = currentContext
-            guard folder != nil || !requested.query.isEmpty else { return }
-            guard loadedContext != requested || context != requested else { return }
-            if !requested.query.isEmpty, snapshot(for: requested) == nil {
-                do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
-            }
-            await reload(requested)
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
         }
     }
 
     private var filters: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ArcFilterPill(title: "全部", selected: filter == MediaFilter()) { filter = MediaFilter() }
+            HStack(spacing: 6) {
+                ArcFilterPill(title: "全部", selected: !hasFilters, action: resetFilters)
                 ArcFilterPill(title: "未观看", selected: filter.playState == .unplayed) {
                     filter.playState = filter.playState == .unplayed ? nil : .unplayed
                 }
-                ArcFilterPill(title: "VR", selected: !Set(filter.tags).isDisjoint(with: vrTags)) {
-                    if Set(filter.tags).isDisjoint(with: vrTags) { filter.tags += vrTags }
-                    else { filter.tags.removeAll { vrTags.contains($0) } }
+                ArcFilterPill(title: "VR", selected: vrOnly) { vrOnly.toggle() }
+                ArcFilterPill(title: "4K · 8K", selected: filter.is4K == true) {
+                    filter.is4K = filter.is4K == true ? nil : true
                 }
-                ArcFilterPill(title: "4K · 8K", selected: filter.is4K == true) { filter.is4K = filter.is4K == true ? nil : true }
                 ArcFilterPill(title: "有字幕", selected: filter.hasSubtitles == true) {
                     filter.hasSubtitles = filter.hasSubtitles == true ? nil : true
                 }
                 ArcFilterPill(title: "平铺", selected: filter.recursive == true) {
                     filter.recursive = filter.recursive == true ? nil : true
                 }
-                Menu {
-                    if let serverFilters {
-                        Picker("类型", selection: Binding(get: { filter.genres.first }, set: { filter.genres = $0.map { [$0] } ?? [] })) {
-                            Text("不限").tag(nil as String?)
-                            ForEach(serverFilters.genres, id: \.name) { Text($0.name).tag(Optional($0.name)) }
-                        }
-                        Picker("年份", selection: Binding(get: { filter.years.first }, set: { filter.years = $0.map { [$0] } ?? [] })) {
-                            Text("不限").tag(nil as Int?)
-                            ForEach(serverFilters.years, id: \.self) { Text(String($0)).tag(Optional($0)) }
-                        }
-                        Picker("标签", selection: Binding(get: { filter.tags.first }, set: { filter.tags = $0.map { [$0] } ?? [] })) {
-                            Text("不限").tag(nil as String?)
-                            ForEach(visibleMediaTags(serverFilters.tags), id: \.self) { Text($0).tag(Optional($0)) }
-                        }
-                    } else if let filterIssue { Text(filterIssue) }
-                    Picker("按首字母开始", selection: $filter.nameStartsWithOrGreater) {
-                        Text("全部").tag(nil as String?)
-                        ForEach("ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init), id: \.self) { Text($0).tag(Optional($0)) }
-                    }
-                } label: {
-                    Label("更多筛选", systemImage: "slider.horizontal.3").font(.subheadline)
-                        .padding(.horizontal, 9).frame(minHeight: 44)
-                }
-            }
-            .padding(.horizontal, 16)
+                advancedMenu
+            }.padding(.horizontal, 16)
         }
-        .scrollIndicators(.hidden)
-        .frame(minHeight: 46)
-        .background(.ultraThinMaterial)
+        .scrollIndicators(.hidden).background(.ultraThinMaterial)
     }
 
-    private let vrTags = ["VR", "VR180", "VR360", "VR全景"]
+    private var advancedMenu: some View {
+        Menu {
+            if let serverFilters {
+                Picker("类型", selection: Binding(get: { filter.genres.first }, set: { filter.genres = $0.map { [$0] } ?? [] })) {
+                    Text("不限").tag(nil as String?)
+                    ForEach(serverFilters.genres, id: \.name) { Text($0.name).tag(Optional($0.name)) }
+                }
+                Picker("年份", selection: Binding(get: { filter.years.first }, set: { filter.years = $0.map { [$0] } ?? [] })) {
+                    Text("不限").tag(nil as Int?)
+                    ForEach(serverFilters.years, id: \.self) { Text(String($0)).tag(Optional($0)) }
+                }
+                Picker("标签", selection: Binding(get: { filter.tags.first }, set: { filter.tags = $0.map { [$0] } ?? [] })) {
+                    Text("不限").tag(nil as String?)
+                    ForEach(visibleMediaTags(serverFilters.tags), id: \.self) { Text($0).tag(Optional($0)) }
+                }
+            } else if let filterIssue {
+                Text(filterIssue)
+                Button("重试") { Task { await loadFilters() } }
+            }
+            Picker("按首字母开始", selection: $filter.nameStartsWithOrGreater) {
+                Text("全部").tag(nil as String?)
+                ForEach("ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init), id: \.self) { Text($0).tag(Optional($0)) }
+            }
+        } label: {
+            Label(advancedCount == 0 ? "更多筛选" : "更多筛选 · \(advancedCount)", systemImage: "slider.horizontal.3")
+                .font(.subheadline).padding(.horizontal, 9).frame(minHeight: 44)
+                .foregroundStyle(advancedCount == 0 ? ArcTheme.textSecondary : ArcTheme.accent)
+        }
+    }
 
     private var collection: some View {
         ScrollView {
             if let totalCount {
-                Text("\(totalCount) 项").font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                Text("\(totalCount) 项").font(.caption).foregroundStyle(ArcTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
             }
-            LazyVGrid(columns: columns, spacing: layout == .list ? 6 : 18) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    NavigationLink(value: item) {
-                        if layout == .list {
-                            MediaRow(model: model, account: account, item: item)
-                                .padding(.vertical, 8).padding(.horizontal, 10)
-                                .background(ArcPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-                        } else {
-                            MediaCard(model: model, account: account, item: item,
-                                      ratio: layout == .wide || item.isFolder ? 16 / 9 : 2 / 3)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .onScrollVisibilityChange(threshold: 0.1) { visible in
-                        if visible, index >= items.count - 24, offset != nil { Task { await loadPage(generation: generation) } }
-                    }
-                }
-            }
+            let folders = displayedItems.filter(\.isFolder)
+            let media = displayedItems.filter { !$0.isFolder }
+            if !folders.isEmpty { itemGrid(folders, isFolder: true) }
+            if !media.isEmpty { itemGrid(media, isFolder: false) }
             nextPage
         }
-        .contentMargins(.horizontal, 18)
-        .safeAreaPadding(.bottom, 16)
-        .refreshable { await reload(currentContext, force: true) }
+        .contentMargins(.horizontal, 16).safeAreaPadding(.bottom, 16)
+        .refreshable { await reload(force: true) }
     }
 
-    private var columns: [GridItem] {
-        if layout == .list || dynamicTypeSize.isAccessibilitySize { return [GridItem(.flexible())] }
-        let minimum: CGFloat = layout == .poster ? 72 : layout == .wide ? 145 : 100
-        return [GridItem(.adaptive(minimum: minimum), spacing: 12, alignment: .top)]
+    private func itemGrid(_ entries: [MediaItem], isFolder: Bool) -> some View {
+        let list = layout == .list || dynamicTypeSize.isAccessibilitySize
+        let minimum: CGFloat = isFolder || layout == .wide ? 145 : layout == .poster ? 78 : 105
+        let columns = [GridItem(list ? .flexible() : .adaptive(minimum: minimum), spacing: 12, alignment: .top)]
+        return LazyVGrid(columns: columns, spacing: layout == .list ? 6 : 16) {
+            ForEach(entries) { item in
+                NavigationLink(value: item) {
+                    if list {
+                        MediaRow(model: model, account: account, item: item)
+                            .padding(8).background(ArcPalette.surface, in: .rect(cornerRadius: 12))
+                    } else {
+                        MediaCard(model: model, account: account, item: item,
+                                  ratio: isFolder || layout == .wide ? 16 / 9 : 2 / 3)
+                    }
+                }.buttonStyle(.plain)
+            }
+        }
     }
 
     @ViewBuilder private var nextPage: some View {
         if let issue {
             VStack(spacing: 8) {
                 Text(issue).font(.footnote).foregroundStyle(.secondary)
-                Button(retryFirstPage ? "重新刷新" : "重试此页") {
-                    Task { await loadPage(generation: generation, replacing: retryFirstPage) }
-                }
-            }
-            .frame(maxWidth: .infinity).padding(.vertical, 12)
-        } else if let offset {
-            Button("载入更多") { Task { await loadPage(generation: generation) } }
-                .opacity(awaiting ? 0 : 1)
-                .overlay { if awaiting { ProgressView().accessibilityLabel("正在载入下一页") } }
+                Button("重试此页") { Task { await loadPage() } }
+            }.frame(maxWidth: .infinity).padding(.vertical, 12)
+        } else if loading {
+            ProgressView().frame(maxWidth: .infinity, minHeight: 44)
+        } else if hasMore {
+            Button("载入更多") { Task { await loadPage() } }
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .id(offset)
+                .id(offsets)
                 .onScrollVisibilityChange(threshold: 0.25) { visible in
-                    if visible { Task { await loadPage(generation: generation) } }
+                    if visible { Task { await loadPage() } }
                 }
         } else if invalidItemCount > 0 {
-            Text("服务器返回的 \(invalidItemCount) 条记录缺少可用标识").font(.footnote)
-                .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 12)
+            Text("服务器有 \(invalidItemCount) 条记录无法识别")
+                .font(.footnote).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity).padding(.vertical, 12)
         }
     }
 
-    private var currentContext: LoadContext {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return LoadContext(query: term, sort: term.isEmpty ? sort : .serverDefault, filter: filter)
+    private func resetFilters() {
+        vrOnly = false
+        filter = MediaFilter()
     }
 
-    private func snapshot(for requested: LoadContext) -> CatalogSnapshot<CatalogSnapshotCache.Directory>? {
-        model.catalogCache.directory(for: account.profile, parentID: folder?.id,
-                                     query: requested.query, sort: requested.sort, filter: requested.filter)
-    }
-
-    private func reload(_ requested: LoadContext, force: Bool = false) async {
-        guard requested == currentContext, model.isCurrent(account), !Task.isCancelled else { return }
-        if context == requested, awaiting, !force { return }
-        let cached = snapshot(for: requested)
-        let requestID = UUID()
-        generation = requestID
-        if context != requested {
-            if let cached { items = cached.value.items }
-            seen = Set(items.map(\.id))
-            offset = if let cached { cached.value.offset } else { 0 }
-            invalidItemCount = cached?.value.invalidItemCount ?? 0
-            loadedContext = nil
+    private func loadFilters() async {
+        guard let folder else { return }
+        do {
+            let filters = try await model.client.filters(for: account, parentID: folder.id)
+            guard !Task.isCancelled, model.isCurrent(account) else { return }
+            serverFilters = filters
+            filterIssue = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            model.handle(error, account: account)
+            filterIssue = arcMessage(error)
         }
-        context = requested
+    }
+
+    private func reload(force: Bool) async {
+        let requested = context
+        guard folder != nil || !requested.query.isEmpty else { return }
+        let id = UUID()
+        generation = id
+        let cached = requested.vrOnly ? nil : model.catalogCache.directory(
+            for: account.profile, parentID: folder?.id, query: requested.query, sort: requested.sort, filter: requested.filter
+        )
+        if loadedContext != requested {
+            items = cached?.value.items ?? []
+            totalCount = nil
+        }
+        loadedContext = requested
+        invalidItemCount = cached?.value.invalidItemCount ?? 0
         issue = nil
-        awaiting = false
-        initial = cached == nil && loadedContext == nil && items.isEmpty
-        if !force, cached?.isFresh == true {
-            loadedContext = requested
+        loading = false
+        if !force, let cached, cached.isFresh {
+            items = cached.value.items
+            offsets = [cached.value.offset]
             return
         }
-        await loadPage(generation: requestID, replacing: true)
+        offsets = requested.requests(parentID: folder?.id).map { _ in 0 }
+        if !force, !requested.query.isEmpty, cached == nil {
+            loading = true
+            do { try await Task.sleep(for: .milliseconds(240)) }
+            catch { if id == generation { loading = false }; return }
+            guard id == generation else { return }
+            loading = false
+        }
+        await loadPage(replacing: true)
     }
 
-    private func loadPage(generation requestID: UUID, replacing: Bool = false) async {
-        guard requestID == generation, let context, context == currentContext,
-              let offset = replacing ? 0 : offset, !awaiting, model.isCurrent(account), !Task.isCancelled else { return }
-        awaiting = true
+    private func loadPage(replacing: Bool = false) async {
+        guard hasMore, !loading, !Task.isCancelled, loadedContext == context else { return }
+        let requested = context
+        let id = generation
+        let stateRevision = model.userData.revision
+        let requests = requested.requests(parentID: folder?.id)
+        let freshPage = replacing || offsets.allSatisfy { $0 == 0 }
+        loading = true
         issue = nil
-        defer {
-            if requestID == generation {
-                awaiting = false
-                initial = false
+        defer { if generation == id { loading = false } }
+        let results = await fetchCatalogPages(client: model.client, account: account, requests: requests, offsets: offsets, limit: 100)
+        guard generation == id, context == requested, !Task.isCancelled, model.isCurrent(account) else { return }
+        var collected = freshPage ? [] : items
+        var seen = Set(collected.map(\.id))
+        var received = false
+        for result in results {
+            switch result.result {
+            case .success(let page):
+                received = true
+                model.userData.reconcile(page.items, account: account, since: stateRevision)
+                collected += page.items.filter { item in
+                    (!requested.vrOnly || CatalogSearchMatching.isVR(item)) && seen.insert(item.id).inserted
+                }
+                offsets[result.index] = page.nextOffset
+                invalidItemCount += page.invalidItemCount
+                if requests.count == 1 { totalCount = page.totalCount }
+            case .failure(let error):
+                if error is CancellationError { continue }
+                model.handle(error, account: account)
+                issue = arcMessage(error)
             }
         }
-        do {
-            let page = try await model.client.items(
-                for: account,
-                parentID: folder?.id,
-                query: context.query.isEmpty ? nil : context.query,
-                sort: context.sort,
-                filter: context.filter,
-                offset: offset,
-                limit: 200
-            )
-            try Task.checkCancellation()
-            guard generation == requestID, context == currentContext, model.isCurrent(account) else { return }
-            if offset == 0 {
-                items = []
-                seen = []
-                invalidItemCount = 0
-                loadedContext = context
-            }
-            for item in page.items where seen.insert(item.id).inserted { items.append(item) }
-            invalidItemCount += page.invalidItemCount
-            totalCount = page.totalCount
-            self.offset = page.nextOffset
-            model.catalogCache.storeDirectory(.init(items: items, offset: page.nextOffset, invalidItemCount: invalidItemCount),
-                                              for: account.profile, parentID: folder?.id,
-                                              query: context.query, sort: context.sort, filter: context.filter)
-        } catch where !Task.isCancelled {
-            guard generation == requestID, context == currentContext, model.isCurrent(account) else { return }
-            model.handle(error, account: account)
-            retryFirstPage = offset == 0
-            issue = arcMessage(error)
-        } catch {}
+        if received {
+            items = requests.count == 1 ? collected : sortedMedia(collected, by: requested.sort)
+            if requests.count == 1 {
+                model.catalogCache.storeDirectory(.init(items: items, offset: offsets.first ?? nil, invalidItemCount: invalidItemCount),
+                                                  for: account.profile, parentID: folder?.id, query: requested.query,
+                                                  sort: requested.sort, filter: requested.filter)
+            } else if !hasMore { totalCount = collected.count }
+        }
+    }
+
+    private func refreshPlaybackItem() async {
+        guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
+              items.contains(where: { update.contains($0.id) }) else { return }
+        let requested = items.filter { update.contains($0.id) }.map(\.id)
+        let id = generation
+        for idToRefresh in requested {
+            let revision = model.userData.revision
+            do {
+                let item = try await model.client.item(for: account, id: idToRefresh)
+                guard id == generation, !Task.isCancelled, model.isCurrent(account),
+                      let index = items.firstIndex(where: { $0.id == idToRefresh }) else { return }
+                model.userData.reconcile(item, account: account, since: revision)
+                items[index] = item
+            } catch is CancellationError {
+                return
+            } catch { model.handle(error, account: account) }
+        }
     }
 
     private struct LoadContext: Equatable {
         let query: String
         let sort: MediaSort
         let filter: MediaFilter
+        let vrOnly: Bool
+
+        func requests(parentID: String?) -> [CatalogPageRequest] {
+            CatalogSearchMatching.vrVariants(filter, enabled: vrOnly).map {
+                CatalogPageRequest(parentID: parentID, term: query.isEmpty ? nil : query, sort: sort, filter: $0)
+            }
+        }
     }
 }
 

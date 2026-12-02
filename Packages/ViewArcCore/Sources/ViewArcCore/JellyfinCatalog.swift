@@ -167,7 +167,14 @@ public extension JellyfinClient {
     }
 
     func additionalParts(for account: JellyfinAccount, itemID: String) async throws -> [MediaItem] {
-        let response: ItemList = try await groupedCall(["Videos", itemID, "AdditionalParts"], account: account)
+        // Some Jellyfin versions use fixed DTO fields here. The player inherits the parent's
+        // projection/catalog context when a server omits these fields from a part.
+        let query = Self.itemFields.map { parameter in
+            parameter.name == "fields"
+                ? URLQueryItem(name: parameter.name, value: (parameter.value ?? "") + ",Path")
+                : parameter
+        }
+        let response: ItemList = try await groupedCall(["Videos", itemID, "AdditionalParts"], account: account, query: query)
         return response.items
     }
 
@@ -234,6 +241,53 @@ public extension JellyfinClient {
             .init(name: "searchTerm", value: term), try Self.limitParameter(limit),
         ])
         return response.items
+    }
+
+    func personPage(for account: JellyfinAccount, query: String = "", parentID: String? = nil,
+                    actorsOnly: Bool = true, favoritesOnly: Bool = false, fromLetter: String? = nil,
+                    sort: MediaSort = .nameAscending, offset: Int = 0, limit: Int = 48,
+                    supportsScopedPaging: Bool) async throws -> MediaPage {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard offset >= 0, (1...200).contains(limit), term.utf8.count <= 1_024 else { throw JellyfinError.invalidResponse }
+        let (end, overflow) = offset.addingReportingOverflow(limit)
+        guard !overflow else { throw JellyfinError.invalidResponse }
+        var parameters = Self.itemFields
+        if !term.isEmpty { parameters.append(.init(name: "searchTerm", value: term)) }
+        if actorsOnly { parameters.append(.init(name: "personTypes", value: "Actor")) }
+        if favoritesOnly { parameters.append(.init(name: "isFavorite", value: "true")) }
+        if supportsScopedPaging {
+            if let parentID { parameters.append(.init(name: "parentId", value: parentID)) }
+            if let fromLetter { parameters.append(.init(name: "nameStartsWithOrGreater", value: fromLetter)) }
+            parameters += [
+                .init(name: "startIndex", value: String(offset)),
+                .init(name: "limit", value: String(limit)),
+                .init(name: "enableTotalRecordCount", value: "true"),
+            ]
+            parameters += sort.query
+            let raw: ItemList = try await groupedCall(["Persons"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
+            let page = try MediaPage(raw, offset: offset, limit: limit)
+            if sort == .random { return MediaPage(items: page.items.shuffled(), nextOffset: nil, totalCount: page.totalCount) }
+            return page
+        }
+        // Jellyfin 10.11 does not apply an offset to /Persons. A growing prefix preserves actor-role filtering.
+        guard parentID == nil, end <= 2_000 else { throw JellyfinError.invalidResponse }
+        let needsNameSelection = fromLetter != nil || sort == .nameDescending || sort == .random
+        let requested = needsNameSelection ? 2_000 : end
+        parameters.append(.init(name: "limit", value: String(requested)))
+        let raw: ItemList = try await groupedCall(["Persons"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
+        let entries = raw.items.filter { person in
+            guard let fromLetter else { return true }
+            return person.name.localizedStandardCompare(fromLetter) != .orderedAscending
+        }
+        let ordered: [MediaItem]
+        switch sort {
+        case .nameDescending: ordered = entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
+        case .random: ordered = entries.shuffled()
+        default: ordered = entries
+        }
+        let page = Array(ordered.dropFirst(offset).prefix(limit))
+        let next: Int? = sort == .random ? nil : ((end < ordered.count || (!needsNameSelection && raw.entries.count == requested && end < 2_000)) ? end : nil)
+        return MediaPage(items: page, nextOffset: next, totalCount: raw.entries.count < requested ? ordered.count : nil)
     }
 
     func searchHints(for account: JellyfinAccount, query: String, limit: Int = 16) async throws -> [SearchHint] {

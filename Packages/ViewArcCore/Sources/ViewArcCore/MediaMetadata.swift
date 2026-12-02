@@ -68,6 +68,12 @@ public struct MediaMetadata: Decodable, Hashable, Sendable {
     public let originalTitle: String?
     public let taglines: [String]?
     public let premiereDate: String?
+    public let birthDate: String?
+    public let birthPlace: String?
+    public let productionLocations: [String]?
+    public let width: Int?
+    public let height: Int?
+    public let hasSubtitles: Bool?
     public let dateCreated: String?
     public let officialRating: String?
     public let communityRating: Double?
@@ -92,6 +98,8 @@ public struct MediaMetadata: Decodable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case collectionType = "CollectionType", originalTitle = "OriginalTitle", taglines = "Taglines"
         case premiereDate = "PremiereDate", dateCreated = "DateCreated", officialRating = "OfficialRating"
+        case birthDate = "BirthDate", birthPlace = "BirthPlace", productionLocations = "ProductionLocations"
+        case width = "Width", height = "Height", hasSubtitles = "HasSubtitles"
         case communityRating = "CommunityRating", criticRating = "CriticRating"
         case partCount = "PartCount", childCount = "ChildCount", recursiveItemCount = "RecursiveItemCount"
         case localTrailerCount = "LocalTrailerCount", specialFeatureCount = "SpecialFeatureCount"
@@ -146,6 +154,10 @@ public extension MediaItem {
     var originalTitle: String? { details.originalTitle }
     var taglines: [String] { details.taglines ?? [] }
     var premiereDate: String? { details.premiereDate }
+    var birthDate: String? { details.birthDate ?? details.premiereDate }
+    var birthPlace: String? { details.birthPlace ?? details.productionLocations?.first }
+    var width: Int? { details.width }
+    var height: Int? { details.height }
     var dateCreated: String? { details.dateCreated }
     var officialRating: String? { details.officialRating }
     var communityRating: Double? { details.communityRating }

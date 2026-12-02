@@ -9,38 +9,45 @@ struct VRSubtitleOverlay: View {
     let preferences: SubtitlePreferences
     let settings: VRSettings
     let controlsVisible: Bool
+    var controlsHeight: CGFloat = 0
     var italic = false
 
     var body: some View {
         Group {
             if !text.isEmpty, settings.display == .headset {
                 GeometryReader { binocular(in: $0.size) }.ignoresSafeArea()
-            } else if !text.isEmpty, preferences.presentation == .world, settings.projection != .flat {
-                GeometryReader { world(in: $0.size) }.ignoresSafeArea()
+            } else if !text.isEmpty, preferences.handheldPresentation == .world, settings.projection != .flat {
+                WorldSubtitleView(text: text, preferences: preferences, italic: italic).ignoresSafeArea()
             } else if !text.isEmpty {
                 GeometryReader { geometry in
+                    let minimum = max(18, geometry.size.height * preferences.bottomFraction)
+                    let bottom = geometry.safeAreaInsets.bottom + max(minimum, controlsVisible ? controlsHeight + 16 : 0)
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
-                        caption
-                            .frame(maxWidth: min(850, geometry.size.width * 0.87))
-                            .padding(.bottom, controlsVisible ? 118 : max(18, geometry.size.height * preferences.bottomFraction))
+                        caption(in: geometry.size)
+                            .frame(maxWidth: min(680, geometry.size.width * 0.82))
+                            .padding(.bottom, bottom)
                     }
                     .frame(maxWidth: .infinity)
                     .animation(.easeInOut(duration: 0.22), value: controlsVisible)
                 }
+                .safeAreaPadding(.horizontal)
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private var caption: some View {
-        let size = min(max(preferences.fontSize, 14), 44)
+    private func caption(in viewport: CGSize, multiplier: Double = 1) -> some View {
+        let size = captionFontSize(in: viewport, preferences: preferences) * multiplier
         let outline = max(0, preferences.outline)
         let shadow = max(0, preferences.shadow)
         return ZStack {
             if outline > 0 {
-                let directions: [(CGFloat, CGFloat)] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                let diagonal = CGFloat(0.7071)
+                let directions: [(CGFloat, CGFloat)] = [(1, 0), (-1, 0), (0, 1), (0, -1),
+                                                          (diagonal, diagonal), (-diagonal, diagonal),
+                                                          (diagonal, -diagonal), (-diagonal, -diagonal)]
                 ForEach(directions.indices, id: \.self) { index in
                     let direction = directions[index]
                     styledText(size).foregroundStyle(.black)
@@ -49,9 +56,9 @@ struct VRSubtitleOverlay: View {
             }
             styledText(size).foregroundStyle(color)
         }
-        .shadow(color: .black.opacity(0.85), radius: shadow, x: 0, y: shadow)
-        .padding(.horizontal, 10).padding(.vertical, 4)
-        .background(.black.opacity(min(max(preferences.backgroundOpacity, 0), 0.9)), in: RoundedRectangle(cornerRadius: 5))
+        .shadow(color: .black.opacity(0.72), radius: shadow, x: 0, y: 1)
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .background(.black.opacity(min(max(preferences.backgroundOpacity, 0), 0.9)), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func styledText(_ size: Double) -> some View {
@@ -59,36 +66,16 @@ struct VRSubtitleOverlay: View {
             .italic(italic)
             .font(.system(size: size, weight: .semibold))
             .multilineTextAlignment(.center)
+            .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private var color: Color {
         switch preferences.color {
-        case .white: .white
+        case .white: Color(hex: 0xF5F5F7)
         case .yellow: Color(red: 1, green: 1, blue: 0.4)
         case .cyan: Color(red: 0.40, green: 0.91, blue: 0.98)
         case .green: Color(red: 0.73, green: 0.97, blue: 0.63)
-        }
-    }
-
-    @ViewBuilder private func world(in size: CGSize) -> some View {
-        let state = VRStateController.shared
-        let pitch = min(max(preferences.worldPitchDegrees, -35), 15) * .pi / 180
-        let anchor = ProjectionMath.orientation(yaw: Double(state.subtitleAnchorYaw), pitch: pitch)
-        let direction = state.latestRotation.inverse.act(anchor.act(SIMD3<Float>(0, 0, 1)))
-        let tangent = tan(Float(settings.constrainedFieldOfView * .pi / 360))
-        if direction.z > 0.02, size.width > 0, size.height > 0 {
-            let x = direction.x / (direction.z * tangent * Float(size.width / size.height))
-            let y = direction.y / (direction.z * tangent)
-            let fade = max(0, min(1, (1 - max(abs(x), abs(y))) * 6))
-            if fade > 0 {
-                let scale = CGFloat(2.4 / min(max(preferences.worldDistance, 1.5), 4) * preferences.worldScale)
-                caption.frame(maxWidth: min(720, size.width * 0.75))
-                    .rotation3DEffect(.radians(Double(-x) * 0.17), axis: (x: 0, y: 1, z: 0), perspective: 0.22)
-                    .scaleEffect(scale)
-                    .opacity(Double(fade))
-                    .position(x: size.width * (0.5 + CGFloat(x) * 0.5), y: size.height * (0.5 - CGFloat(y) * 0.5))
-            }
         }
     }
 
@@ -101,18 +88,135 @@ struct VRSubtitleOverlay: View {
 
     private func binocularEye(in size: CGSize, left: Bool) -> some View {
         let width = size.width / 2
-        let shift = CGFloat(min(max(preferences.stereoDepthParallax, 0), 0.04))
+        let shift = CGFloat(min(max(preferences.stereoDepthParallax, 0), 0.03))
         let sign: CGFloat = left ? 1 : -1
-        return caption
+        return caption(in: size, multiplier: 0.78)
             .frame(maxWidth: width * 0.82)
-            .scaleEffect(0.82)
-            .position(x: width * (0.5 + sign * shift), y: size.height * (1 - max(0.1, preferences.bottomFraction)))
+            .position(x: width * (0.5 + sign * shift), y: size.height * (1 - max(0.14, preferences.bottomFraction)))
             .frame(width: width, height: size.height)
             .distortionEffect(ShaderLibrary.default.viewArcSubtitleLens(
                 .float2(Float(width), Float(size.height)), .float(Float(sign) * Float(settings.constrainedIPDShift)),
                 .float(Float(settings.constrainedDistortionK1)), .float(Float(settings.constrainedDistortionK2))
             ), maxSampleOffset: CGSize(width: width, height: size.height), isEnabled: width > 0 && size.height > 0)
             .clipped()
+    }
+}
+
+private func captionFontSize(in size: CGSize, preferences: SubtitlePreferences) -> Double {
+    Double(max(14, min(size.width, size.height) * 0.046)) * preferences.textScale
+}
+
+private struct WorldSubtitleView: UIViewRepresentable {
+    let text: String
+    let preferences: SubtitlePreferences
+    let italic: Bool
+
+    func makeUIView(context: Context) -> Surface {
+        Surface(frame: .zero)
+    }
+
+    func updateUIView(_ view: Surface, context: Context) {
+        view.configure(text: text, preferences: preferences, italic: italic)
+    }
+
+    final class Surface: UIView {
+        private let box = UIView()
+        private let label = UILabel()
+        private var text = ""
+        private var preferences = SubtitlePreferences()
+        private var italic = false
+        private var frameState: VRStateController.Frame?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            clipsToBounds = true
+            box.layer.cornerRadius = 8
+            box.layer.opacity = 0
+            label.numberOfLines = 3
+            label.textAlignment = .center
+            label.lineBreakMode = .byTruncatingTail
+            box.addSubview(label)
+            addSubview(box)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                VRStateController.shared.removeFrameObserver(for: self)
+                frameState = nil
+                box.layer.opacity = 0
+            } else {
+                VRStateController.shared.observeFrames(for: self) { [weak self] frame in
+                    self?.frameState = frame
+                    self?.applyFrame()
+                }
+            }
+        }
+
+        func configure(text: String, preferences: SubtitlePreferences, italic: Bool) {
+            guard self.text != text || self.preferences != preferences || self.italic != italic else { return }
+            self.text = text
+            self.preferences = preferences
+            self.italic = italic
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bounds.width > 24, bounds.height > 0 else { box.layer.opacity = 0; return }
+            let size = captionFontSize(in: bounds.size, preferences: preferences)
+            let regular = UIFont.systemFont(ofSize: size, weight: .semibold)
+            let font = italic ? UIFont.italicSystemFont(ofSize: size) : regular
+            let color: UIColor
+            switch preferences.color {
+            case .white: color = UIColor(red: 245 / 255, green: 245 / 255, blue: 247 / 255, alpha: 1)
+            case .yellow: color = UIColor(red: 1, green: 1, blue: 0.4, alpha: 1)
+            case .cyan: color = UIColor(red: 0.40, green: 0.91, blue: 0.98, alpha: 1)
+            case .green: color = UIColor(red: 0.73, green: 0.97, blue: 0.63, alpha: 1)
+            }
+            label.attributedText = NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: color, .strokeColor: UIColor.black,
+                .strokeWidth: -100 * preferences.outline / size,
+            ])
+            label.layer.shadowColor = UIColor.black.cgColor
+            label.layer.shadowOpacity = 0.72
+            label.layer.shadowOffset = CGSize(width: 0, height: 1)
+            label.layer.shadowRadius = preferences.shadow
+            box.backgroundColor = .black.withAlphaComponent(preferences.backgroundOpacity)
+            let width = min(680, bounds.width * 0.82)
+            let measured = label.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            box.bounds = CGRect(origin: .zero, size: CGSize(width: min(width, measured.width) + 24, height: measured.height + 10))
+            label.frame = box.bounds.insetBy(dx: 12, dy: 5)
+            applyFrame()
+        }
+
+        private func applyFrame() {
+            guard let frameState, bounds.width > 0, bounds.height > 0 else { return }
+            let pitch = preferences.worldPitchDegrees * .pi / 180
+            let anchor = ProjectionMath.orientation(yaw: Double(frameState.subtitleAnchorYaw), pitch: pitch)
+            let direction = frameState.rotation.inverse.act(anchor.act(SIMD3<Float>(0, 0, 1)))
+            let tangent = tan(Float(frameState.fieldOfView * .pi / 360))
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if direction.z > 0.02, tangent > 0 {
+                let x = direction.x / (direction.z * tangent * Float(bounds.width / bounds.height))
+                let y = direction.y / (direction.z * tangent)
+                let fade = max(0, min(1, (1 - max(abs(x), abs(y))) * 6))
+                let scale = CGFloat(2.4 / preferences.worldDistance * preferences.worldScale)
+                box.layer.opacity = fade
+                box.layer.position = CGPoint(x: bounds.width * (0.5 + CGFloat(x) * 0.5), y: bounds.height * (0.5 - CGFloat(y) * 0.5))
+                var perspective = CATransform3DIdentity
+                perspective.m34 = -1 / 700
+                perspective = CATransform3DRotate(perspective, CGFloat(-x) * 0.17, 0, 1, 0)
+                box.layer.transform = CATransform3DScale(perspective, scale, scale, 1)
+            } else {
+                box.layer.opacity = 0
+            }
+            CATransaction.commit()
+        }
     }
 }
 

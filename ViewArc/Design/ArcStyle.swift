@@ -4,8 +4,8 @@ import ViewArcCore
 
 enum ArcPalette {
     static let accent = Color("AccentColor")
-    static let background = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? .black : .systemBackground })
-    static let surface = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(ArcTheme.surfaceCard) : .secondarySystemBackground })
+    static let background = ArcTheme.canvasPrimary
+    static let surface = ArcTheme.surfaceCard
     static let placeholder = Color(uiColor: .tertiarySystemFill)
 }
 
@@ -50,9 +50,13 @@ struct MediaArtwork: View {
     var ratio: CGFloat = 1.5
     var preferred: [ImageKind] = [.primary]
     var fit = false
+    var rounded = true
+    var contentAlignment: Alignment = .center
+    var onImageAvailability: ((Bool) -> Void)? = nil
     @Environment(\.displayScale) private var displayScale
     @State private var image: UIImage?
     @State private var loaded: Identity?
+    @State private var placeholder: (hash: String, image: UIImage)?
 
     private struct Identity: Hashable {
         let account: String
@@ -66,38 +70,48 @@ struct MediaArtwork: View {
         let pixels = [240, 400, 640, 960, 1600].first { Double($0) >= requested } ?? 1600
         let references = item.images(preferred: preferred)
         let identity = Identity(account: account.profile.id, item: item.id, width: pixels, references: references)
-        let cached = model.thumbnails.cachedImage(for: account, item: item, width: pixels, preferred: preferred)
+        let cached = references.lazy.compactMap { model.thumbnails.cachedImage(for: account, reference: $0, width: pixels) }.first
+        let placeholderHash = fit ? nil : references.compactMap(\.blurHash).first
         GeometryReader { proxy in
             ZStack {
                 if !fit { ArcPalette.surface }
                 if let resolved = cached ?? (loaded == identity ? image : nil) {
                     Image(uiImage: resolved).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
-                } else if let placeholder = model.thumbnails.placeholder(for: item, preferred: preferred), !fit {
-                    Image(uiImage: placeholder).resizable().scaledToFill()
+            } else if let hash = placeholderHash,
+                      let visible = model.thumbnails.cachedPlaceholder(for: hash) ?? (placeholder?.hash == hash ? placeholder?.image : nil) {
+                Image(uiImage: visible).resizable().scaledToFill()
                 } else if !fit {
-                    Image(systemName: item.isFolder ? item.collectionSymbol : "film")
+                Image(systemName: item.kind == "Person" ? "person.fill" : item.isFolder ? item.collectionSymbol : "film")
                         .font(.system(size: min(32, max(15, proxy.size.height * 0.22)), weight: .light))
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height).clipped()
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: contentAlignment).clipped()
         }
         .aspectRatio(ratio, contentMode: .fit)
-        .clipShape(.rect(cornerRadius: 10))
-        .overlay { if !fit { RoundedRectangle(cornerRadius: 10).strokeBorder(ArcTheme.strokeHairline).allowsHitTesting(false) } }
+        .clipShape(.rect(cornerRadius: rounded ? 10 : 0))
+        .overlay { if !fit, rounded { RoundedRectangle(cornerRadius: 10).strokeBorder(ArcTheme.strokeHairline).allowsHitTesting(false) } }
         .accessibilityHidden(true)
         .task(id: identity) {
-            guard !references.isEmpty, cached == nil else { return }
+            if cached != nil { onImageAvailability?(true); return }
+            onImageAvailability?(false)
+            guard !references.isEmpty else { return }
             do {
                 let result = try await model.thumbnails.image(client: model.client, account: account, item: item,
                                                               width: pixels, preferred: preferred)
                 guard !Task.isCancelled, model.isCurrent(account) else { return }
                 withAnimation(.easeIn(duration: 0.15)) { loaded = identity; image = result }
+                onImageAvailability?(true)
             } catch is CancellationError {
                 return
             } catch {
                 model.handle(error, account: account)
             }
+        }
+        .task(id: placeholderHash) {
+            guard cached == nil, let hash = placeholderHash, let image = await model.thumbnails.placeholder(for: hash),
+                  !Task.isCancelled else { return }
+            placeholder = (hash, image)
         }
     }
 }

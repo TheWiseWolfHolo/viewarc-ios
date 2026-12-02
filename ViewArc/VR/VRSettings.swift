@@ -108,8 +108,6 @@ struct VRSettings: Codable, Hashable, Sendable {
     var fieldOfView: Double = 80
     var sensitivity: Double = 1
     var packing: StereoPacking = .automatic
-    var yaw: Double = 0
-    var pitch: Double = 0
     var display: VRDisplayMode = .handheld
     var eyeSwap = false
     var horizontalFlip = false
@@ -124,7 +122,7 @@ struct VRSettings: Codable, Hashable, Sendable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case projection, stereo, eye, motionEnabled, fieldOfView, sensitivity, packing, yaw, pitch
+        case projection, stereo, eye, motionEnabled, fieldOfView, sensitivity, packing
         case display, eyeSwap, horizontalFlip, verticalFlip, flatFill, horizonLock, tiltOffset, ipdShift, distortionK1, distortionK2
     }
 
@@ -137,8 +135,6 @@ struct VRSettings: Codable, Hashable, Sendable {
         fieldOfView = try fields.decodeIfPresent(Double.self, forKey: .fieldOfView) ?? fieldOfView
         sensitivity = try fields.decodeIfPresent(Double.self, forKey: .sensitivity) ?? sensitivity
         packing = try fields.decodeIfPresent(StereoPacking.self, forKey: .packing) ?? packing
-        yaw = try fields.decodeIfPresent(Double.self, forKey: .yaw) ?? yaw
-        pitch = try fields.decodeIfPresent(Double.self, forKey: .pitch) ?? pitch
         display = try fields.decodeIfPresent(VRDisplayMode.self, forKey: .display) ?? display
         eyeSwap = try fields.decodeIfPresent(Bool.self, forKey: .eyeSwap) ?? eyeSwap
         horizontalFlip = try fields.decodeIfPresent(Bool.self, forKey: .horizontalFlip) ?? horizontalFlip
@@ -174,25 +170,10 @@ struct VRSettings: Codable, Hashable, Sendable {
 
     var constrainedFieldOfView: Double { fieldOfView.isFinite ? min(max(fieldOfView, 35), 115) : 80 }
     var constrainedSensitivity: Double { sensitivity.isFinite ? min(max(sensitivity, 0.25), 3) : 1 }
-    var constrainedPitch: Double { pitch.isFinite ? min(max(pitch, -.pi / 2), .pi / 2) : 0 }
-    var constrainedYaw: Double { yaw.isFinite ? yaw.remainder(dividingBy: 2 * .pi) : 0 }
-
-    mutating func pan(horizontal: Double, vertical: Double, viewportHeight: Double, viewportAspect: Double) {
-        guard viewportHeight > 0, horizontal.isFinite, vertical.isFinite else { return }
-        let anglePerPoint = constrainedFieldOfView * .pi / 180 / viewportHeight * constrainedSensitivity
-        let requestedYaw = constrainedYaw - horizontal * anglePerPoint
-        if projection == .vr180 {
-            let nativeAspect = display == .headset ? viewportAspect * 0.5 : viewportAspect
-            let edge = ProjectionMath.yawLimit(verticalFOV: constrainedFieldOfView, viewportAspect: nativeAspect)
-            yaw = min(max(requestedYaw, -edge), edge)
-        } else {
-            yaw = requestedYaw.remainder(dividingBy: 2 * .pi)
-        }
-        pitch = min(max(constrainedPitch + vertical * anglePerPoint, -85 * .pi / 180), 85 * .pi / 180)
-    }
-
     func suggestsPanorama(width: Int?, height: Int?) -> Bool {
-        guard projection == .flat, stereo == .mono, let width, let height, width >= 4096, height > 0 else { return false }
+        let canUseFullSideBySide = stereo == .sideBySide && packing != .half
+        guard projection == .flat, stereo == .mono || canUseFullSideBySide,
+              let width, let height, width >= 4096, height > 0 else { return false }
         return abs(Double(width) / Double(height) - 2) <= 0.04
     }
 
@@ -294,8 +275,6 @@ struct GlobalVRPreferences: Codable, Hashable, Sendable {
         settings.ipdShift = ipdShift
         settings.distortionK1 = distortionK1
         settings.distortionK2 = distortionK2
-        settings.yaw = 0
-        settings.pitch = 0
         return settings
     }
 }
@@ -335,8 +314,6 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         settings.verticalFlip = verticalFlip
         if let tiltOffset { settings.tiltOffset = tiltOffset }
         settings.flatFill = flatFill
-        settings.yaw = 0
-        settings.pitch = 0
         return settings
     }
 }

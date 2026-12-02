@@ -1,5 +1,56 @@
 import SwiftUI
 
+struct ArcLabeledSlider: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double?
+    let format: (Double) -> String
+
+    init(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>, step: Double? = nil,
+         format: @escaping (Double) -> String = { $0.formatted(.number.precision(.fractionLength(0...2))) }) {
+        self.title = title
+        self._value = value
+        self.range = range
+        self.step = step
+        self.format = format
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(format(value)).foregroundStyle(.secondary).monospacedDigit()
+            }.accessibilityHidden(true)
+            if let step {
+                Slider(value: $value, in: range, step: step).accessibilityLabel(title)
+            } else {
+                Slider(value: $value, in: range).accessibilityLabel(title)
+            }
+        }
+    }
+}
+
+struct ArcLabeledPicker<Selection: Hashable, Content: View>: View {
+    let title: String
+    @Binding var selection: Selection
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String, selection: Binding<Selection>, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self._selection = selection
+        self.content = content
+    }
+
+    var body: some View {
+        LabeledContent(title) {
+            Picker(title, selection: $selection, content: content)
+                .labelsHidden().pickerStyle(.menu)
+        }
+    }
+}
+
 struct ArcBadge: View {
     let title: String
     var isVR = false
@@ -51,7 +102,7 @@ struct ArcFilterPill: View {
             }
             .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(minHeight: 32)
             .background(selected ? ArcTheme.surfacePillSelected : ArcTheme.surfacePill, in: Capsule())
-            .overlay { Capsule().strokeBorder(selected ? .white.opacity(0.75) : .clear) }
+            .overlay { Capsule().strokeBorder(selected ? ArcTheme.textPrimary.opacity(0.65) : .clear) }
             .frame(minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -91,6 +142,7 @@ struct ArcContinueCard<Content: View>: View {
             .background(ArcTheme.cardBottomScrim)
         }
         .clipShape(.rect(cornerRadius: 14))
+        .foregroundStyle(.white)
     }
 }
 

@@ -120,6 +120,14 @@ public struct MediaPage: Sendable {
     public let totalCount: Int?
     public let invalidItemCount: Int
 
+    init(items: [MediaItem], nextOffset: Int?, totalCount: Int?) {
+        self.items = items
+        self.nextOffset = nextOffset
+        self.totalCount = totalCount
+        returnedCount = items.count
+        invalidItemCount = 0
+    }
+
     init(_ response: ItemList, offset: Int, limit: Int) throws {
         returnedCount = response.entries.count
         totalCount = response.totalCount.flatMap { $0 >= 0 ? $0 : nil }

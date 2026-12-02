@@ -180,14 +180,13 @@ final class PlaybackGeometryTests: XCTestCase {
     }
 
     func testVR180PanClampsManualYawBeforeReversing() {
-        var settings = VRSettings()
-        settings.projection = .vr180
-        settings.pan(horizontal: -5000, vertical: 0, viewportHeight: 450, viewportAspect: 2)
-        let edge = ProjectionMath.yawLimit(verticalFOV: settings.fieldOfView, viewportAspect: 2)
-        let prior = settings.yaw
-        XCTAssertLessThanOrEqual(abs(prior), edge)
-        settings.pan(horizontal: 4, vertical: 0, viewportHeight: 450, viewportAspect: 2)
-        XCTAssertLessThan(settings.yaw, prior)
+        var viewport = VRViewportMotion()
+        let edge = ProjectionMath.yawLimit(verticalFOV: VRSettings().constrainedFieldOfView, viewportAspect: 2)
+        viewport.rotate(yaw: 4, pitch: 0)
+        let prior = viewport.angles(device: .zero, tilt: 0, yawLimit: edge).x
+        XCTAssertEqual(prior, edge, accuracy: 0.0001)
+        viewport.rotate(yaw: -0.01, pitch: 0)
+        XCTAssertLessThan(viewport.angles(device: .zero, tilt: 0, yawLimit: edge).x, prior)
     }
 
     func testPoseSeparatesRollFromYawAndPitch() {

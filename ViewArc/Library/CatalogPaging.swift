@@ -1,0 +1,136 @@
+import Foundation
+import ViewArcCore
+
+struct CatalogPageRequest: Sendable {
+    let parentID: String?
+    let term: String?
+    let sort: MediaSort
+    let filter: MediaFilter
+
+    init(parentID: String? = nil, term: String? = nil, sort: MediaSort, filter: MediaFilter) {
+        self.parentID = parentID
+        self.term = term
+        self.sort = sort
+        self.filter = filter
+    }
+}
+
+struct CatalogPageResult: Sendable {
+    let index: Int
+    let result: Result<MediaPage, any Error>
+}
+
+func fetchCatalogPages(
+    client: JellyfinClient, account: JellyfinAccount, requests: [CatalogPageRequest], offsets: [Int?], limit: Int
+) async -> [CatalogPageResult] {
+    await withTaskGroup(of: CatalogPageResult.self, returning: [CatalogPageResult].self) { group in
+        for (index, request) in requests.enumerated() {
+            guard let offset = offsets[index] else { continue }
+            group.addTask {
+                do {
+                    let page = try await client.items(for: account, parentID: request.parentID, query: request.term,
+                                                      sort: request.sort, filter: request.filter, offset: offset, limit: limit)
+                    return CatalogPageResult(index: index, result: .success(page))
+                } catch {
+                    return CatalogPageResult(index: index, result: .failure(error))
+                }
+            }
+        }
+        var results: [CatalogPageResult] = []
+        for await result in group { results.append(result) }
+        return results.sorted { $0.index < $1.index }
+    }
+}
+
+struct CatalogVideoFilter: Equatable, Hashable, Sendable {
+    var vr = false
+    var highResolution = false
+    var subtitles = false
+    var unwatched = false
+    var favorite = false
+
+    func mediaFilter(_ base: MediaFilter = .init(recursive: true)) -> MediaFilter {
+        var filter = base
+        if highResolution { filter.is4K = true }
+        if subtitles { filter.hasSubtitles = true }
+        if unwatched { filter.playState = .unplayed }
+        if favorite { filter.isFavorite = true }
+        return filter
+    }
+}
+
+extension MediaSort {
+    var searchTitle: String {
+        switch self {
+        case .serverDefault: "相关度"
+        case .nameAscending: "名称升序"
+        case .nameDescending: "名称降序"
+        case .releaseDateDescending: "最新发行"
+        case .recent: "最近添加"
+        case .communityRatingDescending: "观众评分"
+        case .random: "随机"
+        default: rawValue
+        }
+    }
+
+    static let catalogChoices: [Self] = [.releaseDateDescending, .recent, .nameAscending, .nameDescending, .communityRatingDescending]
+}
+
+extension MediaItem {
+    var catalogBadges: [String] {
+        var badges: [String] = []
+        if CatalogSearchMatching.isVR(self) { badges.append("VR") }
+        let source = mediaSources?.first
+        let pixelWidth = source?.videoStream?.width ?? width ?? 0
+        if pixelWidth >= 7_680 { badges.append("8K") }
+        else if pixelWidth >= 3_840 { badges.append("4K") }
+        if let partCount, partCount > 1 { badges.append("\(partCount) 段") }
+        if source?.subtitleStreams.contains(where: { CatalogSearchMatching.isChinese($0.language) }) == true
+            || tags?.contains(where: { $0.contains("中字") || $0.contains("中文字幕") }) == true {
+            badges.append("中字")
+        }
+        return badges
+    }
+
+    var catalogDuration: String? {
+        guard let runtimeTicks, runtimeTicks >= 600_000_000 else { return nil }
+        return "\(runtimeTicks / 600_000_000) 分钟"
+    }
+
+    var catalogRating: String? {
+        guard let communityRating, communityRating.isFinite, communityRating > 0 else { return nil }
+        return communityRating.formatted(.number.precision(.fractionLength(1)))
+    }
+}
+
+func sortedMedia(_ entries: [MediaItem], by sort: MediaSort) -> [MediaItem] {
+    guard sort != .serverDefault, sort != .random else { return entries }
+    return entries.sorted { lhs, rhs in
+        switch sort {
+        case .releaseDateAscending, .releaseDateDescending:
+            let left = lhs.premiereDate ?? ""
+            let right = rhs.premiereDate ?? ""
+            if left != right { return sort == .releaseDateAscending ? left < right : left > right }
+        case .recent, .dateAddedAscending:
+            let left = lhs.dateCreated ?? ""
+            let right = rhs.dateCreated ?? ""
+            if left != right { return sort == .dateAddedAscending ? left < right : left > right }
+        case .communityRatingDescending:
+            let left = lhs.communityRating ?? 0
+            let right = rhs.communityRating ?? 0
+            if left != right { return left > right }
+        case .criticRatingDescending:
+            let left = lhs.criticRating ?? 0
+            let right = rhs.criticRating ?? 0
+            if left != right { return left > right }
+        case .runtimeAscending, .runtimeDescending:
+            let left = lhs.runtimeTicks ?? 0
+            let right = rhs.runtimeTicks ?? 0
+            if left != right { return sort == .runtimeAscending ? left < right : left > right }
+        default: break
+        }
+        let comparison = lhs.name.localizedStandardCompare(rhs.name)
+        if comparison == .orderedSame { return lhs.id < rhs.id }
+        return sort == .nameDescending ? comparison == .orderedDescending : comparison == .orderedAscending
+    }
+}

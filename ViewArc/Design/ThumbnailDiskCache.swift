@@ -59,6 +59,8 @@ actor ThumbnailDiskCache {
         self.byteLimit = byteLimit
     }
 
+    func prewarm() { _ = prepare() }
+
     func data(for key: ThumbnailCacheKey, generation: Int) -> Data? {
         guard permits(key, generation: generation), prepare(), var entry = entries?[key],
               let file = fileURL(key) else { return nil }
@@ -89,8 +91,8 @@ actor ThumbnailDiskCache {
               !addsEntry || (entries?.count ?? 0) < Self.entryLimit else { return }
         do {
             try fileManager.createDirectory(at: folder, withIntermediateDirectories: true,
-                                            attributes: [.protectionKey: FileProtectionType.complete])
-            try data.write(to: file, options: [.atomic, .completeFileProtection])
+                                            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             let now = Date()
             entries?[key] = Entry(bytes: data.count, written: now, accessed: now, persistedAccess: now)
             bytes += data.count - oldBytes
@@ -154,7 +156,7 @@ actor ThumbnailDiskCache {
         if entries != nil { return true }
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                            attributes: [.protectionKey: FileProtectionType.complete])
+                                            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
             var cacheDirectory = directory
             var resources = URLResourceValues()
             resources.isExcludedFromBackup = true

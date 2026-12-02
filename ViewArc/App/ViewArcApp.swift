@@ -21,8 +21,8 @@ struct ViewArcApp: App {
                 Button("刷新资料库") { model.libraryRevision += 1 }.keyboardShortcut("r")
                 Button("首页") { model.requestedTab = "home" }.keyboardShortcut("1")
                 Button("媒体库") { model.requestedTab = "libraries" }.keyboardShortcut("2")
-                Button("收藏") { model.requestedTab = "favorites" }.keyboardShortcut("3")
-                Button("全局搜索") { model.requestedTab = "search" }.keyboardShortcut("4")
+                Button("演员") { model.requestedTab = "people" }.keyboardShortcut("3")
+                Button("收藏") { model.requestedTab = "favorites" }.keyboardShortcut("4")
                 Button("设置") { model.requestedTab = "settings" }.keyboardShortcut(",")
             }
         }
@@ -36,6 +36,32 @@ final class ViewArcOrientationDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+
+enum SearchIntent: Equatable, Hashable, Sendable {
+    case keyword(String), tag(String), genre(String), studio(String)
+
+    var term: String {
+        switch self {
+        case .keyword(let value), .tag(let value), .genre(let value), .studio(let value): value
+        }
+    }
+}
+
+struct SearchRequest: Equatable {
+    let id = UUID()
+    let intent: SearchIntent
+}
+
+struct PlaybackCatalogUpdate: Equatable {
+    let id = UUID()
+    let accountID: String
+    let itemID: String
+    let parentID: String?
+    let isConfirmed: Bool
+    func contains(_ itemID: String) -> Bool { self.itemID == itemID || parentID == itemID }
+}
+
+
 @MainActor
 private struct AppRoot: View {
     let model: AppModel
@@ -43,7 +69,15 @@ private struct AppRoot: View {
     @SceneStorage("scene.viewarc.selectedTab") private var selectedTab = "home"
     @Environment(\.horizontalSizeClass) private var widthClass
     @State private var showingLogin = false
+    @State private var showingSettings = false
+    @State private var addingFromSettings = false
     @State private var libraryTabs: [MediaItem] = []
+    @State private var paths: [String: NavigationPath] = [:]
+    @State private var rootRevisions: [String: Int] = [:]
+
+    private var loginRequest: Binding<AccountProfile?> {
+        Binding(get: { model.reauthenticationProfile }, set: { model.reauthenticationProfile = $0 })
+    }
 
     var body: some View {
         Group {
@@ -58,27 +92,18 @@ private struct AppRoot: View {
         }
         .preferredColorScheme(appearance.colorScheme)
         .background(ArcPalette.background.ignoresSafeArea())
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if model.networkUnavailable, model.active != nil {
-                Label("网络连接已断开", systemImage: "wifi.slash")
-                    .font(.footnote).foregroundStyle(ArcTheme.warning)
-                    .frame(maxWidth: .infinity).padding(7).background(ArcTheme.canvasElevated)
-            }
-        }
-        .overlay(alignment: .top) {
-            if let issue = model.playbackReportIssue, model.active != nil {
-                HStack(spacing: 8) {
-                    Text(issue).font(.footnote)
-                    if let retry = model.playbackReportRetry {
-                        Button("重试") { Task { await retry() } }.frame(minWidth: 44, minHeight: 44)
-                    }
-                    ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 28) { model.clearReportIssue() }
-                }
-                .padding(.leading, 12).background(.regularMaterial, in: .rect(cornerRadius: 12)).padding(.top, 6)
-            }
-        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { statusBanner }
         .sheet(isPresented: $showingLogin) {
             NavigationStack { ServerLoginView(model: model) }
+        }
+        .sheet(isPresented: $showingSettings) {
+            NavigationStack {
+                SettingsView(model: model) { addingFromSettings = true }
+            }
+            .sheet(isPresented: $addingFromSettings) { NavigationStack { ServerLoginView(model: model) } }
+        }
+        .sheet(item: loginRequest) { profile in
+            NavigationStack { ServerLoginView(model: model, preset: profile) }
         }
         .alert("账号", isPresented: .init(
             get: { model.accountIssue != nil },
@@ -90,46 +115,132 @@ private struct AppRoot: View {
         }
     }
 
+    @ViewBuilder private var statusBanner: some View {
+        if model.active != nil {
+            if let issue = model.playbackReportIssue {
+                HStack(spacing: 8) {
+                    Text(issue).font(.footnote)
+                    Spacer(minLength: 4)
+                    if model.playbackReportRetry != nil {
+                        Button("重试") { Task { await model.retryPlaybackReport() } }
+                            .frame(minHeight: 44)
+                    }
+                    ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 28) { model.clearReportIssue() }
+                }
+                .padding(.leading, 12)
+                .background(.regularMaterial, in: .rect(cornerRadius: 12))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 4)
+            } else if model.networkUnavailable {
+                Label("网络连接已断开", systemImage: "wifi.slash")
+                    .font(.footnote)
+                    .foregroundStyle(ArcTheme.warning)
+                    .frame(maxWidth: .infinity)
+                    .padding(7)
+                    .background(ArcTheme.canvasElevated)
+            }
+        }
+    }
+
     private func tabs(_ account: JellyfinAccount) -> some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: tabSelection) {
             Tab("首页", systemImage: "house", value: "home") {
-                NavigationStack { HomeView(model: model, account: account) }
+                stack("home") { HomeView(model: model, account: account) }
             }
             Tab("媒体库", systemImage: "rectangle.stack", value: "libraries") {
-                NavigationStack { LibrariesView(model: model, account: account) }
+                stack("libraries") { LibrariesView(model: model, account: account) }
+            }
+            Tab("演员", systemImage: "person.2", value: "people") {
+                stack("people") { PeopleDirectoryView(model: model, account: account) }
             }
             Tab("收藏", systemImage: "heart", value: "favorites") {
-                NavigationStack { FavoritesView(model: model, account: account) }
+                stack("favorites") { FavoritesView(model: model, account: account) }
             }
-            Tab("设置", systemImage: "gearshape", value: "settings") {
-                NavigationStack { SettingsView(model: model) { showingLogin = true } }
-            }
-            if widthClass == .regular, !libraryTabs.isEmpty {
-                TabSection("我的媒体库") {
-                    ForEach(libraryTabs, id: \.id) { library in
-                        Tab(library.name, systemImage: "rectangle.stack", value: "library/\(library.id)") {
-                            NavigationStack { DirectoryView(model: model, account: account, folder: library) }
+            if widthClass == .regular {
+                Tab("设置", systemImage: "gearshape", value: "settings") {
+                    stack("settings") { SettingsView(model: model) { showingLogin = true } }
+                }
+                if !libraryTabs.isEmpty {
+                    TabSection("我的媒体库") {
+                        ForEach(libraryTabs, id: \.id) { library in
+                            let key = "library/\(library.id)"
+                            Tab(library.name, systemImage: "rectangle.stack", value: key) {
+                                stack(key) { DirectoryView(model: model, account: account, folder: library) }
+                            }
                         }
                     }
                 }
             }
             Tab(value: "search", role: .search) {
-                NavigationStack { GlobalSearchView(model: model, account: account) }
+                stack("search") { GlobalSearchView(model: model, account: account) }
             }
         }
         .tabViewStyle(.sidebarAdaptable)
         .id(account.profile.id)
-        .task(id: account.profile.id) { await loadLibraryTabs(account) }
-        .onChange(of: widthClass) { _, size in
-            if size == .compact, selectedTab.hasPrefix("library/") { selectedTab = "libraries" }
+        .task(id: LibraryTabRequest(accountID: account.profile.id, revision: model.libraryRevision)) {
+            await loadLibraryTabs(account, force: model.libraryRevision > 0)
+        }
+        .onChange(of: widthClass, initial: true) { _, size in
+            if size != .regular, selectedTab == "settings" || selectedTab.hasPrefix("library/") {
+                selectedTab = "libraries"
+            }
+        }
+        .onChange(of: model.active?.profile.id) { previous, value in
+            if previous != value {
+                paths = [:]
+                rootRevisions = [:]
+                libraryTabs = []
+                if selectedTab.hasPrefix("library/") { selectedTab = "libraries" }
+            }
         }
         .onChange(of: model.requestedTab) { _, tab in
-            if let tab { selectedTab = tab; model.requestedTab = nil }
+            guard let tab else { return }
+            if tab == "settings", widthClass != .regular {
+                showingSettings = true
+            } else {
+                selectTab(tab)
+            }
+            model.requestedTab = nil
+        }
+        .onChange(of: model.searchRequest?.id) { _, request in
+            guard request != nil else { return }
+            paths["search"] = NavigationPath()
+            rootRevisions["search", default: 0] += 1
+            selectedTab = "search"
         }
     }
 
-    private func loadLibraryTabs(_ account: JellyfinAccount) async {
-        libraryTabs = model.catalogCache.shelf(.libraries, for: account.profile)?.value ?? []
+    private var tabSelection: Binding<String> {
+        Binding(get: { selectedTab }, set: selectTab)
+    }
+
+    private func selectTab(_ tab: String) {
+        if tab == selectedTab {
+            if paths[tab]?.isEmpty == false {
+                paths[tab] = NavigationPath()
+            } else {
+                rootRevisions[tab, default: 0] += 1
+            }
+        }
+        selectedTab = tab
+    }
+
+    private func stack<Content: View>(_ tab: String, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack(path: Binding(get: { paths[tab] ?? NavigationPath() }, set: { paths[tab] = $0 })) {
+            content()
+        }.id(rootRevisions[tab, default: 0])
+    }
+
+    private struct LibraryTabRequest: Equatable {
+        let accountID: String
+        let revision: Int
+    }
+
+    private func loadLibraryTabs(_ account: JellyfinAccount, force: Bool = false) async {
+        if let cache = model.catalogCache.shelf(.libraries, for: account.profile) {
+            libraryTabs = cache.value
+            if cache.isFresh, !force { return }
+        }
         do {
             let entries = try await model.client.libraries(for: account)
             guard !Task.isCancelled, model.isCurrent(account) else { return }
@@ -166,14 +277,25 @@ final class AppModel {
     @ObservationIgnored var playbackReportRetry: (@MainActor () async -> Void)?
     var libraryRevision = 0
     var requestedTab: String?
-    var requestedSearch: String?
+    private(set) var searchRequest: SearchRequest?
+    var reauthenticationProfile: AccountProfile?
+    private(set) var favoritesRevision = 0
+    private(set) var playbackUpdates: PlaybackCatalogUpdate?
+    @ObservationIgnored private var retryingPlaybackReport = false
+    @ObservationIgnored private var peoplePaging: [String: Bool] = [:]
+    @ObservationIgnored private var vocabularies: [String: (expires: ContinuousClock.Instant, value: LibraryFilters)] = [:]
     private(set) var networkUnavailable = false
     @ObservationIgnored private let connectivity = NWPathMonitor()
 
     init() {
         connectivity.pathUpdateHandler = { [weak self] path in
             let unavailable = path.status == .unsatisfied
-            Task { @MainActor [weak self] in self?.networkUnavailable = unavailable }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let restored = self.networkUnavailable && !unavailable
+                self.networkUnavailable = unavailable
+                if restored { await self.retryPlaybackReport() }
+            }
         }
         connectivity.start(queue: DispatchQueue(label: "viewarc.connectivity"))
         blockedExternalMediaServerIDs = Set(
@@ -199,6 +321,9 @@ final class AppModel {
             return
         }
         selectedProfile = profile
+        reauthenticationProfile = nil
+        searchRequest = nil
+        playbackUpdates = nil
         active = nil
         latestPlaybackDiagnostic = nil
         clearReportIssue()
@@ -212,10 +337,42 @@ final class AppModel {
 
     func finishLogin(_ account: JellyfinAccount) throws {
         try vault.save(account)
-        catalogCache.remove(for: account.profile)
-        userData.remove(account: account.profile.id)
         profiles = try vault.profiles()
-        select(account.profile)
+        if active?.profile.id == account.profile.id {
+            active = account
+            reauthenticationProfile = nil
+            clearReportIssue()
+            libraryRevision += 1
+        } else {
+            catalogCache.remove(for: account.profile)
+            userData.remove(account: account.profile.id)
+            select(account.profile)
+        }
+    }
+
+    func openSearch(_ intent: SearchIntent) {
+        searchRequest = SearchRequest(intent: intent)
+    }
+
+    func catalogVocabulary(for account: JellyfinAccount) async throws -> LibraryFilters {
+        let key = Self.preferenceID(account.profile.id)
+        let clock = ContinuousClock()
+        if let cached = vocabularies[key], cached.expires > clock.now { return cached.value }
+        let result = try await client.filters(for: account)
+        try Task.checkCancellation()
+        guard isCurrent(account) else { throw CancellationError() }
+        vocabularies[key] = (clock.now.advanced(by: .seconds(300)), result)
+        return result
+    }
+
+    func supportsScopedPeople(for account: JellyfinAccount) async throws -> Bool {
+        let key = Self.preferenceID(account.profile.id)
+        if let cached = peoplePaging[key] { return cached }
+        let version = try await client.serverVersion(on: account.profile.server)
+        let components = version.split(separator: ".").prefix(2).compactMap { Int($0) }
+        let supported = components.count == 2 && (components[0] > 10 || (components[0] == 10 && components[1] >= 12))
+        peoplePaging[key] = supported
+        return supported
     }
 
     func requiresHTTPConsent(for server: ServerAddress) -> Bool {
@@ -258,6 +415,10 @@ final class AppModel {
             if selectedProfile?.id == profile.id {
                 active = nil
                 selectedProfile = nil
+                reauthenticationProfile = nil
+                searchRequest = nil
+                playbackUpdates = nil
+                clearReportIssue()
                 latestPlaybackDiagnostic = nil
                 UserDefaults.standard.removeObject(forKey: Self.activeAccountKey)
                 if let next = profiles.first { select(next) }
@@ -270,12 +431,7 @@ final class AppModel {
     func handle(_ error: Error, account: JellyfinAccount) {
         guard isCurrent(account),
               let error = error as? JellyfinError, case .sessionExpired = error else { return }
-        catalogCache.remove(for: account.profile)
-        userData.remove(account: account.profile.id)
-        active = nil
-        latestPlaybackDiagnostic = nil
-        thumbnails.clear(for: account.profile.id)
-        accountIssue = "登录已过期，请重新连接服务器。"
+        if reauthenticationProfile == nil { reauthenticationProfile = account.profile }
     }
 
     func recordReportFailure(_ error: JellyfinError?, account: JellyfinAccount, retry: (@MainActor () async -> Void)? = nil) {
@@ -283,6 +439,13 @@ final class AppModel {
         playbackReportRetry = retry
         playbackReportIssue = error.map(arcMessage) ?? "观看进度同步失败。"
         if let error { handle(error, account: account) }
+    }
+
+    func retryPlaybackReport() async {
+        guard !retryingPlaybackReport, let retry = playbackReportRetry else { return }
+        retryingPlaybackReport = true
+        defer { retryingPlaybackReport = false }
+        await retry()
     }
 
     func clearReportIssue() {
@@ -302,7 +465,7 @@ final class AppModel {
             guard isCurrent(account) else { throw CancellationError() }
             userData.finish(change, value: (field == .favorite ? state.isFavorite : state.played) ?? value)
             catalogCache.invalidatePlayback(for: account.profile, itemID: item.id)
-            libraryRevision += 1
+            if field == .favorite { favoritesRevision += 1 }
         } catch {
             userData.finish(change, value: nil)
             handle(error, account: account)
@@ -310,11 +473,19 @@ final class AppModel {
         }
     }
 
-    func refreshAfterPlayback(account: JellyfinAccount, itemID: String) {
+    func refreshAfterPlayback(account: JellyfinAccount, itemID: String, parentID: String? = nil, positionTicks: Int64? = nil) {
         guard isCurrent(account) else { return }
-        userData.invalidateWatched(item: itemID, account: account.profile.id)
-        catalogCache.invalidatePlayback(for: account.profile, itemID: itemID)
-        libraryRevision += 1
+        if let positionTicks { userData.recordPlaybackPosition(positionTicks, itemID: itemID, account: account) }
+        catalogCache.invalidatePlayback(for: account.profile, itemID: itemID, parentID: parentID)
+        playbackUpdates = PlaybackCatalogUpdate(accountID: account.profile.id, itemID: itemID, parentID: parentID,
+                                                isConfirmed: positionTicks == nil)
+    }
+
+    func confirmPlaybackReport(account: JellyfinAccount, itemID: String, parentID: String? = nil) {
+        guard isCurrent(account) else { return }
+        userData.confirmPlaybackPosition(itemID: itemID, account: account)
+        catalogCache.invalidatePlayback(for: account.profile, itemID: itemID, parentID: parentID)
+        playbackUpdates = PlaybackCatalogUpdate(accountID: account.profile.id, itemID: itemID, parentID: parentID, isConfirmed: true)
     }
 
     func isCurrent(_ account: JellyfinAccount) -> Bool {

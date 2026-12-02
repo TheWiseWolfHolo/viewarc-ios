@@ -84,8 +84,8 @@ public struct JellyfinClient: Sendable {
     }
 
     public func items(for account: JellyfinAccount, parentID: String? = nil, query: String? = nil,
-                      sort: MediaSort = .nameAscending, filter: MediaFilter = .init(),
-                      offset: Int = 0, limit: Int = 200) async throws -> MediaPage {
+                      sort: MediaSort? = nil, filter: MediaFilter = .init(),
+                      offset: Int = 0, limit: Int = 200, includePeople: Bool = false) async throws -> MediaPage {
         let term = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard offset >= 0, (1...200).contains(limit), term.utf8.count <= 1_024 else { throw JellyfinError.invalidResponse }
         var parameters: [URLQueryItem] = [
@@ -95,15 +95,13 @@ public struct JellyfinClient: Sendable {
             .init(name: "enableTotalRecordCount", value: "true"),
             .init(name: "collapseBoxSetItems", value: "false"),
         ]
-        parameters += Self.itemFields
+        parameters += includePeople ? Self.itemFields.map { field in
+            field.name == "fields" ? .init(name: "fields", value: Self.itemFieldNames + ",People") : field
+        } : Self.itemFields
         parameters += filter.query
         if let parentID { parameters.append(.init(name: "parentId", value: parentID)) }
-        if term.isEmpty {
-            parameters += sort.query
-        } else {
-            // Jellyfin can rank and cap candidates before paging. Keep its search order.
-            parameters.append(.init(name: "searchTerm", value: term))
-        }
+        parameters += (sort ?? (term.isEmpty ? .nameAscending : .serverDefault)).query
+        if !term.isEmpty { parameters.append(.init(name: "searchTerm", value: term)) }
         let raw: ItemList = try await groupedCall(["Items"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
         return try MediaPage(raw, offset: offset, limit: limit)
     }
@@ -135,6 +133,11 @@ public struct JellyfinClient: Sendable {
                               accessToken: account.accessToken)
     }
 
+    public func serverVersion(on server: ServerAddress) async throws -> String {
+        guard let version = try await serverInfo(on: server).version else { throw JellyfinError.invalidResponse }
+        return version
+    }
+
     private func serverInfo(on server: ServerAddress) async throws -> PublicServerInfo {
         let info: PublicServerInfo = try await call(["System", "Info", "Public"], server: server, byteLimit: 256 * 1024)
         guard let id = info.id, !id.isEmpty, info.version != nil else { throw JellyfinError.invalidResponse }
@@ -149,9 +152,9 @@ public struct JellyfinClient: Sendable {
     }
 
     // IDs, indexes, image tags and blur hashes are ordinary DTO members, outside the ItemFields enum.
-    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio,Tags,ChildCount,RecursiveItemCount"
+    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio,Tags,Genres,Width,Height,DateCreated,ChildCount,RecursiveItemCount"
     private static let detailFieldNames = itemFieldNames
-        + ",MediaSources,Chapters,Trickplay,Path,Genres,People,Studios,DateCreated,OriginalTitle,Taglines"
+        + ",MediaSources,Chapters,Trickplay,Path,People,Studios,OriginalTitle,Taglines,ProductionLocations"
         + ",ExternalUrls,LocalTrailerCount,SpecialFeatureCount"
 
     static let itemFields: [URLQueryItem] = [

@@ -4,11 +4,61 @@ import SwiftUI
 import UIKit
 
 struct MPVProjection {
-    static func options(settings: VRSettings, rotation: simd_quatf, aspect: Float) -> String {
+    let settings: VRSettings
+    let rotation: simd_quatf
+    let aspect: Float
+    let fieldOfView: Double
+
+    static let settingsKeys = ["viewarc_projection", "viewarc_stereo", "viewarc_packing", "viewarc_eye", "viewarc_display",
+                               "viewarc_eye_swap", "viewarc_flip_x", "viewarc_flip_y", "viewarc_flat_fill", "viewarc_ipd",
+                               "viewarc_k1", "viewarc_k2"]
+    static let viewportKeys = ["viewarc_viewport_aspect", "viewarc_fov", "viewarc_qx", "viewarc_qy", "viewarc_qz", "viewarc_qw"]
+    static let keys = settingsKeys + viewportKeys + ["viewarc_plane_mode"]
+
+    var settingsValues: [String] {
+        [String(settings.projection.shaderValue), String(settings.stereo.shaderValue), String(settings.packing.shaderValue),
+         String(settings.eye.shaderValue), settings.display == .headset ? "1" : "0", settings.eyeSwap ? "1" : "0",
+         settings.horizontalFlip ? "1" : "0", settings.verticalFlip ? "1" : "0", String(settings.flatFill.shaderValue),
+         String(settings.constrainedIPDShift), String(settings.constrainedDistortionK1), String(settings.constrainedDistortionK2)]
+    }
+
+    var viewportValues: [String] {
         let q = rotation.vector
-        return (settings.gpuOptions + ["viewarc_viewport_aspect=\(aspect)",
-                "viewarc_fov=\(Float(settings.constrainedFieldOfView * .pi / 180))",
-                "viewarc_qx=\(q.x)", "viewarc_qy=\(q.y)", "viewarc_qz=\(q.z)", "viewarc_qw=\(q.w)"]).joined(separator: ",")
+        return [String(aspect), String(Float(fieldOfView * .pi / 180)), String(q.x), String(q.y), String(q.z), String(q.w)]
+    }
+
+    func isDifferent(from other: MPVProjection) -> Bool {
+        settings != other.settings || abs(aspect - other.aspect) >= 0.0001 || abs(fieldOfView - other.fieldOfView) >= 0.001
+            || VRViewportMotion.rotationChanged(rotation, other.rotation)
+    }
+}
+
+struct MPVRefreshEstimator {
+    private(set) var requestedRate = 0
+    private var observedRate = 0
+    private var alternateFrames = 0
+
+    mutating func sample(screenMaximum: Int, lowPower: Bool, interval: TimeInterval) -> Int {
+        let maximum = max(1, min(screenMaximum, lowPower ? 60 : 120))
+        if maximum != requestedRate {
+            requestedRate = maximum
+            observedRate = maximum
+            alternateFrames = 0
+        }
+        guard maximum >= 90, interval.isFinite, interval > 0 else { return observedRate }
+        let rate = 1 / interval
+        let candidate: Int
+        if abs(rate - Double(maximum)) <= Double(maximum) * 0.1 { candidate = maximum }
+        else if abs(rate - 60) <= 6 { candidate = 60 }
+        else { alternateFrames = 0; return observedRate }
+        if candidate == observedRate { alternateFrames = 0 }
+        else if alternateFrames >= 11 {
+            observedRate = candidate
+            alternateFrames = 0
+        } else {
+            alternateFrames += 1
+        }
+        return observedRate
     }
 }
 
@@ -86,6 +136,8 @@ struct MPVPlaybackSurface: UIViewRepresentable {
     let controller: PlaybackController
     let active: Bool
     let generation: Int
+    let settings: VRSettings
+    let resetGeneration: Int
 
     func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
 
@@ -95,12 +147,12 @@ struct MPVPlaybackSurface: UIViewRepresentable {
         view.metalLayer.framebufferOnly = true
         view.backgroundColor = .black
         context.coordinator.view = view
-        context.coordinator.interaction.installGestures(in: view)
+        view.onLayoutChanged = { [weak coordinator = context.coordinator] in coordinator?.scheduleFrame() }
         return view
     }
 
     func updateUIView(_ view: Surface, context: Context) {
-        context.coordinator.configure(generation: generation, active: active)
+        context.coordinator.configure(generation: generation, active: active, settings: settings, resetGeneration: resetGeneration)
     }
 
     static func dismantleUIView(_ view: Surface, coordinator: Coordinator) { coordinator.stop() }
@@ -110,6 +162,7 @@ struct MPVPlaybackSurface: UIViewRepresentable {
         var metalLayer: MPVMetalLayer { layer as! MPVMetalLayer }
         var supportsEDR: Bool { (window?.windowScene?.screen.potentialEDRHeadroom ?? 1) > 1 }
         var supportsWideGamut: Bool { traitCollection.displayGamut == .P3 }
+        var onLayoutChanged: (() -> Void)?
         private var previousEDR: Bool?
         private var previousWideGamut: Bool?
 
@@ -118,8 +171,10 @@ struct MPVPlaybackSurface: UIViewRepresentable {
             guard let screen = window?.windowScene?.screen, bounds.width > 0, bounds.height > 0 else { return }
             metalLayer.contentsScale = screen.scale
             let size = CGSize(width: (bounds.width * screen.scale).rounded(), height: (bounds.height * screen.scale).rounded())
-            if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
-            if previousEDR != supportsEDR || previousWideGamut != supportsWideGamut {
+            let sizeChanged = metalLayer.drawableSize != size
+            if sizeChanged { metalLayer.drawableSize = size }
+            let displayChanged = previousEDR != supportsEDR || previousWideGamut != supportsWideGamut
+            if displayChanged {
                 previousEDR = supportsEDR
                 previousWideGamut = supportsWideGamut
                 metalLayer.wantsExtendedDynamicRangeContent = supportsEDR
@@ -127,38 +182,55 @@ struct MPVPlaybackSurface: UIViewRepresentable {
                     metalLayer.colorspace = CGColorSpace(name: supportsWideGamut ? CGColorSpace.displayP3 : CGColorSpace.sRGB)
                 }
             }
+            if sizeChanged || displayChanged { onLayoutChanged?() }
         }
     }
 
     @MainActor
     final class Coordinator: NSObject {
-        let interaction: PanoramaInteraction
         private let controller: PlaybackController
         weak var view: Surface?
         private var displayLink: CADisplayLink?
         private var generation = 0
         private var attachedGeneration: Int?
+        private var settings = VRSettings()
+        private var resetGeneration = 0
+        private var active = false
         private var lastExtendedDisplay: Bool?
         private var lastWideDisplay: Bool?
+        private var refresh = MPVRefreshEstimator()
+        private var lastReportedRefreshRate: Int?
+        private var previousTimestamp: CFTimeInterval?
 
         init(controller: PlaybackController) {
             self.controller = controller
-            interaction = PanoramaInteraction(controller: controller)
         }
 
-        func configure(generation: Int, active: Bool) {
+        func configure(generation: Int, active: Bool, settings: VRSettings, resetGeneration: Int) {
+            let needsFrame = attachedGeneration != generation || active != self.active
+                || settings != self.settings || resetGeneration != self.resetGeneration
             self.generation = generation
-            let needsProjectionUpdates = controller.vrSettings.usesMetal
-            if active { renderCurrentView() }
+            self.settings = settings
+            self.resetGeneration = resetGeneration
+            self.active = active
             if active, displayLink == nil {
-                // gpu-next presents the video; this display link only samples changing view/gyro parameters.
+                // gpu-next owns presentation. This link samples viewport inputs and refresh timing.
                 let link = CADisplayLink(target: self, selector: #selector(updateProjection(_:)))
                 link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
                 link.add(to: .main, forMode: .common)
                 displayLink = link
             }
-            displayLink?.isPaused = !active || (!needsProjectionUpdates && attachedGeneration == generation)
-            if !active { VRStateController.shared.stop(owner: self) }
+            if active {
+                if settings.usesMetal || needsFrame { scheduleFrame() }
+            } else {
+                displayLink?.isPaused = true
+                previousTimestamp = nil
+                VRStateController.shared.stop(owner: self)
+            }
+        }
+
+        func scheduleFrame() {
+            if active, let displayLink, displayLink.isPaused { displayLink.isPaused = false }
         }
 
         func stop() {
@@ -167,35 +239,51 @@ struct MPVPlaybackSurface: UIViewRepresentable {
             VRStateController.shared.stop(owner: self)
         }
 
-        @objc private func updateProjection(_: CADisplayLink) { renderCurrentView() }
-
-        private func renderCurrentView() {
+        @objc private func updateProjection(_ link: CADisplayLink) {
             guard let view, let scene = view.window?.windowScene else { return }
             let size = view.metalLayer.drawableSize
             guard size.width > 1, size.height > 1 else { return }
-            let settings = controller.vrSettings
             let orientation: UIInterfaceOrientation
             if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
             else { orientation = scene.interfaceOrientation }
-            let rotation = VRStateController.shared.rotation(settings: settings, interface: orientation,
-                                                             owner: self, resetGeneration: controller.resetGeneration,
-                                                             viewportAspect: Double(size.width / size.height))
-            let parameters = MPVProjection.options(settings: settings, rotation: rotation, aspect: Float(size.width / size.height))
+            let currentInterval = link.targetTimestamp - link.timestamp
+            let observedInterval = previousTimestamp.map { link.timestamp - $0 } ?? currentInterval
+            previousTimestamp = link.timestamp
+            let previousRequestedRate = refresh.requestedRate
+            let displayFPS = refresh.sample(screenMaximum: scene.screen.maximumFramesPerSecond,
+                                            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled, interval: observedInterval)
+            if refresh.requestedRate != previousRequestedRate {
+                let maximum = Float(refresh.requestedRate)
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
+            }
+            let aspect = Float(size.width / size.height)
+            let frame = VRStateController.shared.frame(settings: settings, interface: orientation, owner: self,
+                                                        resetGeneration: resetGeneration, viewportAspect: Double(aspect),
+                                                        targetTimestamp: link.targetTimestamp, frameInterval: observedInterval)
+            let parameters = MPVProjection(settings: settings, rotation: frame.rotation, aspect: aspect, fieldOfView: frame.fieldOfView)
+            let extended = view.supportsEDR
+            let wide = view.supportsWideGamut
             if attachedGeneration != generation {
                 attachedGeneration = generation
                 controller.attachMPVSurface(view.metalLayer, generation: generation, projection: parameters,
-                                            extendedDisplay: view.supportsEDR, wideDisplay: view.supportsWideGamut)
+                                            displayFPS: displayFPS, extendedDisplay: extended, wideDisplay: wide)
+                lastReportedRefreshRate = displayFPS
             } else {
+                if lastReportedRefreshRate != displayFPS {
+                    lastReportedRefreshRate = displayFPS
+                    controller.updateMPVRefreshRate(displayFPS, generation: generation)
+                }
                 controller.updateMPVProjection(parameters, generation: generation)
             }
-            let extended = view.supportsEDR
-            let wide = view.supportsWideGamut
             if lastExtendedDisplay != extended || lastWideDisplay != wide {
                 lastExtendedDisplay = extended
                 lastWideDisplay = wide
                 controller.updateMPVDisplay(extended: extended, wideGamut: wide, generation: generation)
             }
-            if !settings.usesMetal { displayLink?.isPaused = true }
+            if !settings.usesMetal {
+                previousTimestamp = nil
+                link.isPaused = true
+            }
         }
     }
 }

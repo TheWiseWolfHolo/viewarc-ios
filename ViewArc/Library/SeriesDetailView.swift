@@ -11,30 +11,42 @@ struct SeriesDetailView: View {
     @State private var episodes: [MediaItem] = []
     @State private var issue: String?
     @State private var loading = true
+    @State private var detail: MediaItem?
+    @State private var episodeRequest = UUID()
+    @State private var overviewExpanded = false
+
+    private var displayedItem: MediaItem { detail ?? item }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                MediaArtwork(model: model, account: account, item: item, width: 1200, ratio: 16 / 9,
+            LazyVStack(alignment: .leading, spacing: 18) {
+                MediaArtwork(model: model, account: account, item: displayedItem, width: 1200, ratio: 16 / 9,
                              preferred: [.backdrop, .thumb, .primary])
                     .overlay(ArcTheme.heroBackdropScrim.allowsHitTesting(false))
-                Text(item.name).font(.system(size: 32, weight: .bold)).accessibilityAddTraits(.isHeader)
+                Text(displayedItem.name).font(.system(size: 32, weight: .bold)).accessibilityAddTraits(.isHeader)
                 if let next = episodes.first(where: { !model.userData.value(.watched, item: $0, account: account) }) ?? episodes.first {
                     NavigationLink {
                         MediaDetailsView(model: model, account: account, initial: next, siblingEpisodes: episodes, autoplay: true)
                     } label: { Label("观看下一集", systemImage: "play.fill") }.buttonStyle(ArcPrimaryButtonStyle())
                 }
-                if let overview = item.overview, !overview.isEmpty { Text(overview).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4) }
+                if let overview = displayedItem.overview, !overview.isEmpty {
+                    Text(overview).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4).lineLimit(overviewExpanded ? nil : 3)
+                    if overview.count > 100 { Button(overviewExpanded ? "收起简介" : "展开简介") { overviewExpanded.toggle() } }
+                }
+                CastShelf(model: model, account: account, people: displayedItem.people)
                 HStack {
                     ArcSectionHeader(title: "剧集")
                     if !seasons.isEmpty {
-                        Picker("季", selection: $seasonID) {
-                            ForEach(seasons, id: \.id) { Text($0.name).tag(Optional($0.id)) }
-                        }.pickerStyle(.menu)
+                        LabeledContent("季") {
+                            Picker("季", selection: $seasonID) {
+                                ForEach(seasons, id: \.id) { Text($0.name).tag(Optional($0.id)) }
+                            }.pickerStyle(.menu)
+                        }
                     }
                 }
                 if loading { ProgressView().accessibilityLabel("正在载入剧集") }
                 if let issue { LoadProblem(message: issue) { Task { await loadSeasons() } } }
+                if !loading, episodes.isEmpty, issue == nil { ContentUnavailableView("没有可见剧集", systemImage: "tv") }
                 ForEach(episodes, id: \.id) { episode in
                     NavigationLink {
                         MediaDetailsView(model: model, account: account, initial: episode, siblingEpisodes: episodes)
@@ -59,8 +71,38 @@ struct SeriesDetailView: View {
         .background(ArcPalette.background)
         .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
         .task(id: item.id) { await loadSeasons() }
-        .task(id: seasonID) { if !seasons.isEmpty { await loadEpisodes(seasonID) } }
-        .refreshable { await loadSeasons() }
+        .task(id: item.id) { await loadDetail() }
+        .task(id: seasonID) {
+            guard !seasons.isEmpty else { return }
+            episodes = []
+            await loadEpisodes(seasonID)
+        }
+        .task(id: model.playbackUpdates?.id) {
+            guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
+                  update.contains(item.id) || episodes.contains(where: { update.contains($0.id) }) else { return }
+            await loadEpisodes(seasonID)
+        }
+        .refreshable {
+            async let detail: Void = loadDetail(force: true)
+            async let seasons: Void = loadSeasons()
+            _ = await (detail, seasons)
+        }
+    }
+
+    private func loadDetail(force: Bool = false) async {
+        let snapshot = model.catalogCache.item(for: account.profile, id: item.id)
+        if let snapshot {
+            detail = snapshot.value
+            if snapshot.isFresh, !force { return }
+        }
+        let revision = model.userData.revision
+        do {
+            let entry = try await model.client.item(for: account, id: item.id)
+            guard !Task.isCancelled, model.isCurrent(account) else { return }
+            model.userData.reconcile(entry, account: account, since: revision)
+            detail = entry
+            model.catalogCache.storeItem(entry, for: account.profile)
+        } catch { model.handle(error, account: account) }
     }
 
     private func loadSeasons() async {
@@ -85,15 +127,20 @@ struct SeriesDetailView: View {
     }
 
     private func loadEpisodes(_ requested: String?) async {
+        let id = UUID()
+        episodeRequest = id
+        let revision = model.userData.revision
         loading = true
-        defer { if requested == seasonID { loading = false } }
+        issue = nil
+        defer { if episodeRequest == id { loading = false } }
         do {
             let entries = try await model.client.episodes(for: account, seriesID: item.id, seasonID: requested)
-            guard !Task.isCancelled, model.isCurrent(account), requested == seasonID else { return }
+            guard !Task.isCancelled, model.isCurrent(account), requested == seasonID, episodeRequest == id else { return }
+            model.userData.reconcile(entries, account: account, since: revision)
             episodes = ordered(entries)
         } catch is CancellationError { return }
         catch {
-            guard !Task.isCancelled, model.isCurrent(account), requested == seasonID else { return }
+            guard !Task.isCancelled, model.isCurrent(account), requested == seasonID, episodeRequest == id else { return }
             model.handle(error, account: account); issue = arcMessage(error)
         }
     }

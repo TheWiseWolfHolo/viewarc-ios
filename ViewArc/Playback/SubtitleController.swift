@@ -30,7 +30,7 @@ enum SubtitleColor: String, Codable, CaseIterable, Identifiable, Sendable {
     }
     var mpvHex: String {
         switch self {
-        case .white: "#FFFFFFFF"
+        case .white: "#FFF5F5F7"
         case .yellow: "#FFFFFF66"
         case .cyan: "#FF67E8F9"
         case .green: "#FFBBF7A0"
@@ -42,10 +42,10 @@ struct SubtitlePreferences: Codable, Hashable, Sendable {
     var presentation: VRSubtitlePresentationMode = .hud
     var fontSize: Double = 22
     var bottomFraction: Double = 0.08
-    var backgroundOpacity: Double = 0.45
+    var backgroundOpacity: Double = 0.52
     var color: SubtitleColor = .white
     var outline: Double = 1.5
-    var shadow: Double = 1.0
+    var shadow: Double = 2.0
     var delaySeconds: Double = 0
     var encoding: SubtitleEncoding = .automatic
     var forceStyle = false
@@ -70,21 +70,30 @@ struct SubtitlePreferences: Codable, Hashable, Sendable {
     }
 
     static func needsMPV(_ codec: String?) -> Bool {
-        ["ass", "ssa", "hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "vobsub", "dvb_subtitle", "sup"].contains(codec?.lowercased() ?? "")
+        ["ass", "ssa"].contains(codec?.lowercased() ?? "") || isBitmap(codec)
     }
+
+    static func isBitmap(_ codec: String?) -> Bool {
+        ["hdmv_pgs_subtitle", "pgs", "dvd_subtitle", "vobsub", "dvb_subtitle", "sup"].contains(codec?.lowercased() ?? "")
+    }
+
+    var textScale: Double { min(1.6, max(0.75, fontSize / 22)) }
+    var handheldPresentation: VRSubtitlePresentationMode { presentation == .world ? .world : .hud }
 
     func usesNativePresentation(codec: String?, headset: Bool) -> Bool {
-        !headset && presentation == .hud && Self.needsMPV(codec)
+        !headset && handheldPresentation == .hud && Self.needsMPV(codec)
     }
 
-    var mpvOptions: [(String, String)] {
+    func mpvOptions(reservedBottomFraction: Double) -> [(String, String)] {
         let alpha = Int((255 * min(max(backgroundOpacity, 0), 0.9)).rounded())
-        return [("sub-scale", String(min(max(fontSize, 14), 44) / 22)),
-                ("sub-pos", String(Int((100 * (1 - min(max(bottomFraction, 0.04), 0.35))).rounded()))),
-                ("sub-color", color.mpvHex), ("sub-back-color", String(format: "#%02X000000", alpha)),
+        let bottom = min(0.75, max(0.04, bottomFraction, reservedBottomFraction))
+        let background = alpha > 0 ? String(format: "#%02X000000", alpha) : "#B8000000"
+        return [("sub-scale", String(textScale)), ("sub-pos", String(Int((100 * (1 - bottom)).rounded()))),
+                ("sub-color", color.mpvHex), ("sub-back-color", background),
+                ("sub-border-style", alpha > 0 ? "background-box" : "outline-and-shadow"),
                 ("sub-border-size", String(max(0, outline))), ("sub-shadow-offset", String(max(0, shadow))),
                 ("sub-delay", String(delaySeconds)), ("sub-codepage", encoding == .automatic ? "auto" : encoding.displayName),
-                ("sub-ass-override", forceStyle ? "force" : "yes")]
+                ("sub-ass-override", forceStyle ? "force" : "scale")]
     }
 }
 
@@ -95,6 +104,7 @@ final class SubtitleController {
     private(set) var hasSidecar = false
     private(set) var currentCueIsItalic = false
     @ObservationIgnored private var document: SidecarSubtitleDocument?
+    @ObservationIgnored private var documentSource: (url: URL, codec: String?, encoding: SubtitleEncoding)?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var nativeGeneration = 0
     @ObservationIgnored private var stagedFiles: Set<URL> = []
@@ -107,12 +117,20 @@ final class SubtitleController {
         try Task.checkCancellation()
         guard current == generation else { throw CancellationError() }
         document = loaded
+        documentSource = (url, codec, encoding)
         hasSidecar = true
+    }
+
+    func reloadEncodingIfNeeded() async throws -> Bool {
+        guard let source = documentSource, source.encoding != preferences.encoding else { return false }
+        try await attach(source.url, codec: source.codec)
+        return true
     }
 
     func clearSidecar() {
         generation += 1
         document = nil
+        documentSource = nil
         hasSidecar = false
         currentCueIsItalic = false
     }

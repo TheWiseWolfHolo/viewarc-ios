@@ -49,15 +49,29 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
     func testPreviousPartStopsBeforeTheNextPartStarts() async {
         let log = ReportLog()
         let old = PlaybackReportQueue { await log.record($0) }
-        let next = PlaybackReportQueue { await log.record($0) }
         let tracks = PlaybackTrackSelection(audioStreamIndex: 1, subtitleStreamIndex: -1)
         old.send(.started(seconds: 2, isPaused: false, tracks: tracks))
         old.send(.stopped(seconds: 8, tracks: tracks))
-        await old.flush()
+        let next = PlaybackReportQueue(after: old.previous) { await log.record($0) }
         next.send(.started(seconds: 0, isPaused: false, tracks: tracks))
         await next.flush()
         let events = await log.events
         XCTAssertEqual(events, [.started(2, -1), .stopped(8, -1), .started(0, -1)])
+    }
+
+    func testSubtitleOptionsReserveSpaceAndRetainOriginalASSStyling() {
+        var preferences = SubtitlePreferences()
+        let defaultOptions = Dictionary(uniqueKeysWithValues: preferences.mpvOptions(reservedBottomFraction: 0.22))
+        XCTAssertEqual(defaultOptions["sub-pos"], "78")
+        XCTAssertEqual(defaultOptions["sub-ass-override"], "scale")
+        XCTAssertEqual(defaultOptions["sub-border-style"], "background-box")
+        preferences.backgroundOpacity = 0
+        preferences.forceStyle = true
+        let options = Dictionary(uniqueKeysWithValues: preferences.mpvOptions(reservedBottomFraction: 0))
+        XCTAssertEqual(options["sub-ass-override"], "force")
+        XCTAssertEqual(options["sub-border-style"], "outline-and-shadow")
+        XCTAssertEqual(options["sub-back-color"], "#B8000000")
+        XCTAssertFalse(preferences.usesNativePresentation(codec: "hdmv_pgs_subtitle", headset: true))
     }
 
     @MainActor

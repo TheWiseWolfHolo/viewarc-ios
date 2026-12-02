@@ -270,11 +270,10 @@ vec4 hook() {
 //!BIND HOOKED
 //!WIDTH OUTPUT.w
 //!HEIGHT OUTPUT.h
-//!WHEN viewarc_plane_mode 0.5 > ! viewarc_projection 0.5 < + viewarc_projection 1 = + viewarc_projection 3 = + viewarc_projection 3.5 > viewarc_projection 7.5 < * + viewarc_display 0.5 > +
-//!DESC ViewArc panorama RGB projection or viewport mask
+//!WHEN viewarc_plane_mode 0.5 > ! viewarc_projection 0.5 < + viewarc_projection 3 = +
+//!DESC ViewArc panorama RGB projection
 
-// Full RGB is the fallback for inputs whose plane geometry has not been
-// verified. On the plane path this pass only masks output-sized RGB.
+// Full RGB is the fallback for inputs and projections without plane sampling.
 struct ArcView {
     vec2 screen;
     float aspect;
@@ -416,7 +415,6 @@ vec4 arcSample(ArcSample mapped, vec2 eyeOrigin, vec2 eyeSize, vec2 shift) {
 }
 
 vec4 hook() {
-    bool fast = viewarc_plane_mode > 0.5 && viewarc_projection > 0.5 && viewarc_projection != 3.0;
     vec2 position = HOOKED_pos;
 #ifdef ARC_INPUT_PLANE
     // ALIGN clears the output-plane offset. Apply the original chroma offset
@@ -443,9 +441,6 @@ vec4 hook() {
         return vec4(0.0, 0.0, 0.0, 1.0);
 #endif
     }
-#ifndef ARC_INPUT_PLANE
-    if (fast) return HOOKED_tex(HOOKED_pos);
-#endif
     vec2 eyeSize = max(vec2(1.0), floor(HOOKED_size * split));
     vec2 origin = view.eye == 0 ? vec2(0.0) : ceil(HOOKED_size * (vec2(1.0) - split));
 #ifdef ARC_INPUT_PLANE
@@ -453,4 +448,43 @@ vec4 hook() {
 #else
     return arcSample(mapped, origin, eyeSize, vec2(0.0));
 #endif
+}
+
+//!HOOK MAIN
+//!BIND HOOKED
+//!WIDTH OUTPUT.w
+//!HEIGHT OUTPUT.h
+//!WHEN viewarc_plane_mode 0.5 > viewarc_projection 0.5 > * viewarc_projection 3 = ! * viewarc_projection 1 = viewarc_projection 3.5 > viewarc_projection 7.5 < * + viewarc_display 0.5 > + *
+//!DESC ViewArc mask after planar projection
+
+// The YCbCr passes already mapped both planes. Only test viewport visibility here.
+vec4 hook() {
+    vec2 position = HOOKED_pos;
+    vec2 screen = position * 2.0 - 1.0;
+    float aspect = viewarc_viewport_aspect > 0.0 ? viewarc_viewport_aspect : abs(target_size.x / target_size.y);
+    if (viewarc_display > 0.5) {
+        float eye = position.x < 0.5 ? 0.0 : 1.0;
+        screen.x = (position.x * 2.0 - eye) * 2.0 - 1.0;
+        screen.x -= eye == 0.0 ? viewarc_ipd : -viewarc_ipd;
+        float r2 = dot(screen, screen);
+        screen *= 1.0 + r2 * (viewarc_k1 + r2 * viewarc_k2);
+        if (max(abs(screen.x), abs(screen.y)) > 1.0) return vec4(0.0, 0.0, 0.0, 1.0);
+        aspect *= 0.5;
+    }
+
+    int projection = int(viewarc_projection);
+    if (projection == 1 || (projection >= 4 && projection <= 7)) {
+        float tangent = tan(viewarc_fov * 0.5);
+        vec3 local = vec3(screen.x * tangent * aspect, -screen.y * tangent, 1.0);
+        vec4 rotation = vec4(viewarc_qx, viewarc_qy, viewarc_qz, viewarc_qw);
+        vec3 facing = vec3(2.0 * (rotation.x * rotation.z - rotation.w * rotation.y),
+                           2.0 * (rotation.y * rotation.z + rotation.w * rotation.x),
+                           1.0 - 2.0 * dot(rotation.xy, rotation.xy));
+        float z = dot(facing, local);
+        float cutoff = projection == 5 ? -0.08715574 : projection == 6 ? -0.17364818
+                     : projection == 7 ? -0.34202014 : 0.0;
+        float boundary = cutoff == 0.0 ? 0.0 : cutoff * length(local);
+        if (z < boundary) return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    return HOOKED_tex(position);
 }

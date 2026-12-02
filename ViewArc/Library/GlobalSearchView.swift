@@ -3,139 +3,329 @@ import ViewArcCore
 
 @MainActor
 struct GlobalSearchView: View {
-    private enum Scope: String, CaseIterable, Identifiable {
-        case all = "全部", video = "影片", series = "剧集", people = "演职员"
-        var id: Self { self }
-    }
     let model: AppModel
     let account: JellyfinAccount
     @State private var text = ""
+    @State private var facet: SearchIntent?
     @State private var scope = Scope.all
+    @State private var filters = CatalogVideoFilter()
+    @State private var sort = MediaSort.serverDefault
     @State private var recentSearches: [String] = []
     @State private var discovered: [MediaItem] = []
-    @State private var items: [MediaItem] = []
+    @State private var media: [MediaItem] = []
     @State private var people: [MediaItem] = []
-    @State private var loading = false
-    @State private var errorMessage: String?
+    @State private var hints: [SearchHint] = []
+    @State private var destination: MediaItem?
+    @State private var storedRequest: Context?
+    @State private var generation = UUID()
+    @State private var requests: [CatalogPageRequest] = []
+    @State private var offsets: [Int?] = []
+    @State private var peopleOffset: Int? = nil
+    @State private var busy = false
+    @State private var issue: String?
+    @State private var hintIssue: String?
 
-    private var historyKey: String { "search.history." + AppModel.preferenceID(account.profile.id) }
     private var query: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var videos: [MediaItem] { items.filter { $0.isPlayable } }
-    private var collections: [MediaItem] { items.filter { $0.kind == "Series" || $0.kind == "BoxSet" } }
+    private var activeIntent: SearchIntent { facet.flatMap { $0.term == query ? $0 : nil } ?? .keyword(query) }
+    private var context: Context { Context(intent: activeIntent, scope: scope, filters: filters, sort: sort) }
+    private var historyKey: String { "catalog.searchHistory." + AppModel.preferenceID(account.profile.id) }
+    private var videos: [MediaItem] { media.filter { CatalogSearchMatching.videoKinds.contains($0.kind) } }
+    private var collections: [MediaItem] { media.filter { CatalogSearchMatching.collectionKinds.contains($0.kind) } }
+    private var hasContent: Bool { !videos.isEmpty || !collections.isEmpty || !people.isEmpty || !currentHints.isEmpty }
+    private var currentHints: [SearchHint] {
+        let displayed = Set((media + people).map(\.id))
+        return Array(hints.lazy.filter { !displayed.contains($0.id) && scope.accepts($0.kind) }.prefix(10))
+    }
+    private var hasMore: Bool { peopleOffset != nil || offsets.contains(where: { $0 != nil }) }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                scopes
-                if query.isEmpty {
-                    if !recentSearches.isEmpty { history }
-                    if !discovered.isEmpty {
-                        ArcSectionHeader(title: "发现")
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 16) {
-                            ForEach(discovered, id: \.id) { item in
-                                NavigationLink(value: item) { MediaCard(model: model, account: account, item: item, ratio: 2 / 3) }
-                                    .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                } else {
-                    if let errorMessage { Label(errorMessage, systemImage: "exclamationmark.circle").foregroundStyle(ArcTheme.warning) }
-                    if scope == .all || scope == .video { group("影片与视频", entries: videos, ratio: 2 / 3) }
-                    if scope == .all || scope == .series { group("合集与剧集", entries: collections, ratio: 16 / 9) }
-                    if scope == .all || scope == .people { group("演职员", entries: people, ratio: 1) }
-                    if scope == .all, !matchingLabels.isEmpty {
-                        ArcSectionHeader(title: "匹配标签")
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 7) {
-                                ForEach(matchingLabels, id: \.self) { label in ArcFilterPill(title: label) { text = label; remember(label) } }
-                            }
-                        }.scrollIndicators(.hidden)
-                    }
-                    if !loading, errorMessage == nil, displayedItems.isEmpty {
-                        ContentUnavailableView.search(text: query)
-                    }
-                }
+            LazyVStack(alignment: .leading, spacing: 16) {
+                searchControls
+                if query.isEmpty { discovery }
+                else { results }
             }
-            .padding(16)
+            .padding(16).frame(maxWidth: 1060).frame(maxWidth: .infinity)
         }
         .overlay(alignment: .top) {
-            if loading { ProgressView().progressViewStyle(.linear).tint(ArcTheme.accent).frame(height: 2) }
+            if busy && !query.isEmpty { ProgressView().progressViewStyle(.linear).frame(height: 2) }
         }
         .background(ArcPalette.background)
-        .navigationTitle("搜索")
-        .searchable(text: $text, prompt: "片名、剧集或演职员")
+        .navigationTitle("搜索").navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $text, prompt: "搜索影片、演员、标签")
         .onSubmit(of: .search) { remember(query) }
-        .onChange(of: model.requestedSearch, initial: true) { _, term in
-            if let term { text = term; model.requestedSearch = nil }
-        }
         .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
-        .task(id: account.profile.id) { await loadDiscovery() }
-        .task(id: query) { await search(query) }
+        .navigationDestination(item: $destination) { CatalogDestination(model: model, account: account, item: $0) }
+        .onChange(of: model.searchRequest, initial: true) { _, request in
+            guard let request else { return }
+            facet = request.intent
+            text = request.intent.term
+            scope = .all
+            filters = CatalogVideoFilter()
+        }
+        .onChange(of: query) { _, term in
+            if term != facet?.term { facet = nil }
+        }
+        .task { await loadDiscovery() }
+        .task(id: context) { await run(context, debounce: true) }
     }
 
-    private var matchingLabels: [String] {
-        let names = items.flatMap { visibleMediaTags($0.tags ?? []) + $0.genres }
-        return Array(Set(names.filter { $0.localizedCaseInsensitiveContains(query) }).sorted().prefix(12))
-    }
-
-    private var displayedItems: [MediaItem] {
-        switch scope {
-        case .all: items + people
-        case .video: videos
-        case .series: collections
-        case .people: people
+    private var searchControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(Scope.allCases, id: \.self) { value in
+                            ArcFilterPill(title: value.rawValue, selected: scope == value) { scope = value }
+                        }
+                    }
+                }.scrollIndicators(.hidden)
+                if scope != .people { CatalogSortMenu(sort: $sort, allowsRelevance: true).frame(minHeight: 44) }
+            }
+            if !query.isEmpty, scope != .people {
+                CatalogVideoFilterPills(filters: $filters, showsFavorite: true)
+            }
         }
     }
 
-    private var scopes: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 7) {
-                ForEach(Scope.allCases) { candidate in
-                    ArcFilterPill(title: candidate.rawValue, selected: scope == candidate) { scope = candidate }
-                }
-            }
-        }.scrollIndicators(.hidden)
-    }
-
-    private var history: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    @ViewBuilder private var discovery: some View {
+        if !recentSearches.isEmpty {
             HStack {
                 ArcSectionHeader(title: "最近搜索")
-                Button("清除") { recentSearches = []; UserDefaults.standard.removeObject(forKey: historyKey) }
-                    .frame(minHeight: 44)
+                Button("清除") {
+                    recentSearches = []
+                    saveHistory()
+                }.frame(minHeight: 44)
             }
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ForEach(recentSearches, id: \.self) { term in
-                        ArcFilterPill(title: term, symbol: "clock") { text = term }
+                        ArcFilterPill(title: term, symbol: "clock") { facet = nil; text = term }
+                            .contextMenu {
+                                Button("删除这条搜索", systemImage: "trash", role: .destructive) {
+                                    recentSearches.removeAll { $0 == term }
+                                    saveHistory()
+                                }
+                            }
                     }
                 }
             }.scrollIndicators(.hidden)
         }
-    }
-
-    @ViewBuilder private func group(_ title: String, entries: [MediaItem], ratio: CGFloat) -> some View {
-        if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                ArcSectionHeader(title: title)
-                ForEach(entries, id: \.id) { item in
+        if scope != .people, !discovered.isEmpty {
+            ArcSectionHeader(title: "最近添加")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 12)], spacing: 14) {
+                ForEach(discovered.filter { scope.accepts($0.kind) }) { item in
                     NavigationLink(value: item) {
-                        HStack(spacing: 12) {
-                            MediaArtwork(model: model, account: account, item: item, width: 240, ratio: ratio)
-                                .frame(width: ratio > 1 ? 96 : ratio == 1 ? 64 : 48)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                if let year = item.productionYear { Text(String(year)).font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary) }
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(ArcTheme.textTertiary)
-                        }.contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .simultaneousGesture(TapGesture().onEnded { remember(query) })
+                        MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
+                    }.buttonStyle(.plain)
                 }
             }
         }
+    }
+
+    @ViewBuilder private var results: some View {
+        if storedRequest == context {
+            group("影片与视频", entries: videos)
+            group("剧集与合集", entries: collections)
+            group("演员", entries: people)
+            if !currentHints.isEmpty {
+                ArcSectionHeader(title: "搜索建议")
+                ForEach(currentHints) { hint in
+                    Button {
+                        Task { await open(hint) }
+                    } label: {
+                        Label(hint.name, systemImage: "magnifyingglass").frame(minHeight: 44)
+                    }.buttonStyle(.plain)
+                }
+            }
+            if let hintIssue { Text(hintIssue).font(.caption).foregroundStyle(.secondary) }
+            if let issue {
+                LoadProblem(message: issue) { Task { await run(context, debounce: false) } }
+            } else if !busy && !hasContent && !hasMore {
+                ContentUnavailableView("没有匹配结果", systemImage: "magnifyingglass")
+            }
+            if hasMore && !busy && issue == nil {
+                Button("载入更多结果") { Task { await loadMore() } }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .id(PageMarker(media: offsets, people: peopleOffset))
+                    .onScrollVisibilityChange(threshold: 0.25) { visible in
+                        if visible { Task { await loadMore() } }
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder private func group(_ title: String, entries: [MediaItem]) -> some View {
+        if !entries.isEmpty {
+            ArcSectionHeader(title: title)
+            ForEach(entries) { item in
+                NavigationLink(value: item) {
+                    if item.kind == "Person" {
+                        HStack(spacing: 12) {
+                            PersonPortrait(model: model, account: account, personID: item.id, name: item.name,
+                                           tag: item.primaryImageTag, diameter: 52)
+                            Text(item.name).font(.body).lineLimit(2)
+                            Spacer(minLength: 0)
+                        }.contentShape(Rectangle())
+                    } else {
+                        MediaRow(model: model, account: account, item: item)
+                    }
+                }
+                .buttonStyle(.plain)
+                .simultaneousGesture(TapGesture().onEnded { remember(query) })
+            }
+        }
+    }
+
+    private func loadDiscovery() async {
+        recentSearches = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
+        if let cache = model.catalogCache.shelf(.recent, for: account.profile)?.value {
+            discovered = cache.filter(\.isPlayable)
+        }
+        do {
+            let loaded = try await model.client.recent(for: account, limit: 18)
+            guard !Task.isCancelled, model.isCurrent(account) else { return }
+            discovered = loaded.filter(\.isPlayable)
+        } catch { model.handle(error, account: account) }
+    }
+
+    private func run(_ context: Context, debounce: Bool) async {
+        let id = UUID()
+        generation = id
+        storedRequest = context
+        media = []
+        people = []
+        hints = []
+        issue = nil
+        hintIssue = nil
+        requests = []
+        offsets = []
+        peopleOffset = nil
+        busy = !context.intent.term.isEmpty
+        guard busy else { return }
+        defer { if id == generation { busy = false } }
+        if debounce, case .keyword = context.intent {
+            do { try await Task.sleep(for: .milliseconds(240)) }
+            catch { return }
+        }
+        guard isCurrent(id, context) else { return }
+
+        requests = context.mediaRequests()
+        offsets = requests.map { _ in 0 }
+        if case .keyword = context.intent, context.scope == .all || context.scope == .people {
+            peopleOffset = 0
+        }
+        async let media: Void = loadMedia(id: id, context: context)
+        async let people: Void = loadPeople(id: id, context: context)
+        async let suggestions: Void = loadHints(id: id, context: context)
+        async let aliases = vocabularyRequests(context)
+        _ = await (media, people, suggestions)
+        let additional = await aliases
+        guard isCurrent(id, context), !additional.isEmpty else { return }
+        let firstAlias = requests.count
+        requests += additional
+        offsets += additional.map { _ in 0 }
+        await loadMedia(id: id, context: context, startAt: firstAlias)
+    }
+
+    private func loadMore() async {
+        guard !busy, hasMore, storedRequest == context, !Task.isCancelled else { return }
+        let id = generation
+        let context = context
+        busy = true
+        defer { if id == generation { busy = false } }
+        async let media: Void = loadMedia(id: id, context: context)
+        async let people: Void = loadPeople(id: id, context: context)
+        _ = await (media, people)
+    }
+
+    private func loadMedia(id: UUID, context: Context, startAt: Int = 0) async {
+        guard !requests.isEmpty, isCurrent(id, context) else { return }
+        let currentRequests = requests
+        let currentOffsets = offsets.enumerated().map { $0.offset < startAt ? nil : $0.element }
+        let revision = model.userData.revision
+        let pages = await fetchCatalogPages(client: model.client, account: account, requests: currentRequests,
+                                            offsets: currentOffsets, limit: 36)
+        guard isCurrent(id, context) else { return }
+        var seen = Set(media.map(\.id))
+        for page in pages {
+            switch page.result {
+            case .success(let value):
+                model.userData.reconcile(value.items, account: account, since: revision)
+                media += value.items.filter { item in
+                    context.scope.accepts(item.kind) &&
+                        (!context.filters.vr || CatalogSearchMatching.isVR(item)) && seen.insert(item.id).inserted
+                }
+                offsets[page.index] = value.nextOffset
+            case .failure(let error):
+                if error is CancellationError { continue }
+                model.handle(error, account: account)
+                issue = arcMessage(error)
+            }
+        }
+        if currentRequests.count > 1 { media = sortedMedia(media, by: context.sort) }
+    }
+
+    private func loadPeople(id: UUID, context: Context) async {
+        guard let start = peopleOffset, isCurrent(id, context) else { return }
+        do {
+            let revision = model.userData.revision
+            let paging = try await model.supportsScopedPeople(for: account)
+            let page = try await model.client.personPage(for: account, query: context.intent.term, actorsOnly: false,
+                                                         offset: start, limit: 24, supportsScopedPaging: paging)
+            guard isCurrent(id, context) else { return }
+            model.userData.reconcile(page.items, account: account, since: revision)
+            var seen = Set(people.map(\.id))
+            people += page.items.filter { $0.kind == "Person" && seen.insert($0.id).inserted }
+            peopleOffset = page.nextOffset
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrent(id, context) else { return }
+            model.handle(error, account: account)
+            if media.isEmpty { issue = arcMessage(error) }
+        }
+    }
+
+    private func loadHints(id: UUID, context: Context) async {
+        guard case .keyword(let term) = context.intent, context.filters == CatalogVideoFilter() else { return }
+        do {
+            let suggestions = try await model.client.searchHints(for: account, query: term, limit: 24)
+            guard isCurrent(id, context) else { return }
+            hints = suggestions
+        } catch { model.handle(error, account: account) }
+    }
+
+    private func vocabularyRequests(_ context: Context) async -> [CatalogPageRequest] {
+        guard case .keyword(let term) = context.intent, context.scope != .people else { return [] }
+        do {
+            let vocabulary = try await model.catalogVocabulary(for: account)
+            return await Task.detached(priority: .userInitiated) {
+                context.aliasRequests(for: vocabulary, term: term)
+            }.value
+        } catch {
+            model.handle(error, account: account)
+            return []
+        }
+    }
+
+    private func open(_ hint: SearchHint) async {
+        let request = generation
+        let context = context
+        do {
+            let item = try await model.client.item(for: account, id: hint.id)
+            guard isCurrent(request, context) else { return }
+            remember(context.intent.term)
+            destination = item
+        } catch {
+            guard isCurrent(request, context) else { return }
+            model.handle(error, account: account)
+            hintIssue = arcMessage(error)
+        }
+    }
+
+    private func isCurrent(_ id: UUID, _ context: Context) -> Bool {
+        generation == id && self.context == context && model.isCurrent(account) && !Task.isCancelled
     }
 
     private func remember(_ value: String) {
@@ -143,50 +333,71 @@ struct GlobalSearchView: View {
         recentSearches.removeAll { $0.caseInsensitiveCompare(value) == .orderedSame }
         recentSearches.insert(String(value.prefix(120)), at: 0)
         recentSearches = Array(recentSearches.prefix(12))
-        UserDefaults.standard.set(recentSearches, forKey: historyKey)
+        saveHistory()
     }
 
-    private func loadDiscovery() async {
-        recentSearches = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
-        if let cached = model.catalogCache.shelf(.recent, for: account.profile) { discovered = Array(cached.value.prefix(18)) }
-        do {
-            let entries = try await model.client.recent(for: account, limit: 18)
-            guard !Task.isCancelled, model.isCurrent(account) else { return }
-            discovered = entries.filter(\.isPlayable)
-        } catch { model.handle(error, account: account) }
-    }
+    private func saveHistory() { UserDefaults.standard.set(recentSearches, forKey: historyKey) }
 
-    private func search(_ term: String) async {
-        guard !term.isEmpty else { loading = false; errorMessage = nil; return }
-        loading = true
-        errorMessage = nil
-        defer { if term == query { loading = false } }
-        do {
-            try await Task.sleep(for: .milliseconds(260))
-            async let page = model.client.items(for: account, query: term, offset: 0, limit: 36)
-            async let cast = model.client.persons(for: account, query: term, limit: 12)
-            async let hints = model.client.searchHints(for: account, query: term, limit: 12)
-            let (matches, talent, suggested) = try await (page, cast, hints)
-            guard !Task.isCancelled, model.isCurrent(account), term == query else { return }
-            let hintedNames = Set(suggested.map(\.name))
-            let folded = term.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            let cached = discovered.filter { item in
-                let corpus = [item.name] + (item.tags ?? []) + item.genres
-                return hintedNames.contains(item.name) || corpus.contains { word in
-                    word.localizedCaseInsensitiveContains(term) ||
-                        word.applyingTransform(.toLatin, reverse: false)?.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-                            .replacingOccurrences(of: " ", with: "").contains(folded) == true
-                }
+    private enum Scope: String, CaseIterable, Sendable {
+        case all = "全部", videos = "影片", collections = "剧集与合集", people = "演员"
+        var kinds: [String] {
+            switch self {
+            case .all: CatalogSearchMatching.browseKinds
+            case .videos: CatalogSearchMatching.videoKinds
+            case .collections: CatalogSearchMatching.collectionKinds
+            case .people: []
             }
-            var seen = Set<String>()
-            items = (matches.items + cached).filter { seen.insert($0.id).inserted }
-            people = talent
-        } catch is CancellationError {
-            return
-        } catch {
-            guard !Task.isCancelled, model.isCurrent(account), term == query else { return }
-            model.handle(error, account: account)
-            errorMessage = arcMessage(error)
         }
+        func accepts(_ kind: String) -> Bool { kinds.contains(kind) || (kind == "Person" && (self == .all || self == .people)) }
+    }
+
+    private struct Context: Equatable, Sendable {
+        let intent: SearchIntent
+        let scope: Scope
+        let filters: CatalogVideoFilter
+        let sort: MediaSort
+
+        func mediaRequests() -> [CatalogPageRequest] {
+            guard scope != .people else { return [] }
+            let base = filters.mediaFilter(MediaFilter(includeItemTypes: scope.kinds, recursive: true))
+            var filter = base
+            let term: String?
+            switch intent {
+            case .keyword(let value): term = value
+            case .tag(let tag): filter.tags = [tag]; term = nil
+            case .genre(let genre): filter.genres = [genre]; term = nil
+            case .studio(let studio): filter.studios = [studio]; term = nil
+            }
+            return makeRequests(filter: filter, term: term)
+        }
+
+        func aliasRequests(for vocabulary: LibraryFilters, term: String) -> [CatalogPageRequest] {
+            let tags = vocabulary.tags.filter { tag in
+                CatalogSearchMatching.matches(CatalogSearchMatching.pinyinTagValue(tag) ?? tag, query: term)
+            }
+            let genres = vocabulary.genres.map(\.name).filter { CatalogSearchMatching.matches($0, query: term) }
+            let base = filters.mediaFilter(MediaFilter(includeItemTypes: scope.kinds, recursive: true))
+            var requests: [CatalogPageRequest] = []
+            if !tags.isEmpty {
+                var tagged = base
+                tagged.tags = Array(tags.prefix(20))
+                requests += makeRequests(filter: tagged, term: nil)
+            }
+            if !genres.isEmpty {
+                var categorized = base
+                categorized.genres = Array(genres.prefix(12))
+                requests += makeRequests(filter: categorized, term: nil)
+            }
+            return requests
+        }
+
+        func makeRequests(filter: MediaFilter, term: String?) -> [CatalogPageRequest] {
+            CatalogSearchMatching.vrVariants(filter, enabled: filters.vr).map { CatalogPageRequest(term: term, sort: sort, filter: $0) }
+        }
+    }
+
+    private struct PageMarker: Hashable {
+        let media: [Int?]
+        let people: Int?
     }
 }

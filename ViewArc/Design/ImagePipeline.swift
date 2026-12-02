@@ -18,11 +18,18 @@ final class ThumbnailStore {
         var consumers: Set<UUID>
     }
 
-    private let disk = ThumbnailDiskCache()
+    private struct KeyInput: Hashable {
+        let accountID: String
+        let reference: ImageReference
+        let width: Int
+    }
+
+    private let disk: ThumbnailDiskCache
     private let memoryLimit: Int
     private let countLimit = 400
     private let placeholders = NSCache<NSString, UIImage>()
     private var memory: [ThumbnailCacheKey: MemoryEntry] = [:]
+    private var keys: [KeyInput: ThumbnailCacheKey] = [:]
     private var memoryBytes = 0
     private var accessOrder: UInt64 = 0
     private var inFlight: [ThumbnailCacheKey: Flight] = [:]
@@ -31,6 +38,9 @@ final class ThumbnailStore {
     private var memoryWarnings: AnyCancellable?
 
     init() {
+        let storedLimit = UserDefaults.standard.integer(forKey: "artwork.diskMiB")
+        let diskLimit = [128, 256, 512, 1_024].contains(storedLimit) ? storedLimit : 256
+        disk = ThumbnailDiskCache(byteLimit: diskLimit * 1_048_576)
         let bytesPerMiB: UInt64 = 1_048_576
         let suggestedLimit = ProcessInfo.processInfo.physicalMemory / 32
         let lowerLimit = 96 * bytesPerMiB
@@ -41,16 +51,13 @@ final class ThumbnailStore {
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in self?.clearMemory() }
             }
+        if UIApplication.shared.isProtectedDataAvailable {
+            Task(priority: .utility) { [disk] in await disk.prewarm() }
+        }
     }
 
     static func widthBucket(_ width: Int) -> Int {
         [240, 400, 640, 960, 1_600].first { $0 >= width } ?? 1_600
-    }
-
-    static func artworkKey(for account: JellyfinAccount, item: MediaItem, width: Int,
-                           preferred: [ImageKind] = [.primary]) -> [ThumbnailCacheKey] {
-        let size = widthBucket(width)
-        return item.images(preferred: preferred).map { key(for: account, image: $0, width: size) }
     }
 
     func cachedImage(for key: ThumbnailCacheKey) -> UIImage? {
@@ -62,17 +69,33 @@ final class ThumbnailStore {
 
     func cachedImage(for account: JellyfinAccount, item: MediaItem, width: Int,
                      preferred: [ImageKind] = [.primary]) -> UIImage? {
-        for key in Self.artworkKey(for: account, item: item, width: width, preferred: preferred) {
-            if let image = cachedImage(for: key) { return image }
+        for reference in item.images(preferred: preferred) {
+            if let image = cachedImage(for: account, reference: reference, width: width) { return image }
         }
         return nil
     }
 
-    func placeholder(for item: MediaItem, preferred: [ImageKind]) -> UIImage? {
-        guard let hash = item.images(preferred: preferred).compactMap(\.blurHash).first else { return nil }
+    func cachedImage(for account: JellyfinAccount, reference: ImageReference, width: Int) -> UIImage? {
+        cachedImage(for: key(for: account, image: reference, width: Self.widthBucket(width)))
+    }
+
+    func image(client: JellyfinClient, account: JellyfinAccount, reference: ImageReference, width: Int) async throws -> UIImage {
+        try await load(client: client, account: account, image: reference, width: Self.widthBucket(width))
+    }
+
+    func cachedPlaceholder(for hash: String) -> UIImage? {
+        placeholders.object(forKey: hash as NSString)
+    }
+
+    func placeholder(for hash: String) async -> UIImage? {
         let cacheKey = hash as NSString
         if let image = placeholders.object(forKey: cacheKey) { return image }
-        guard let image = BlurHashDecoder.image(for: hash) else { return nil }
+        let generation = generation
+        let bitmap = await Task.detached(priority: .utility) {
+            BlurHashDecoder.image(for: hash).map(ThumbnailBitmap.init(image:))
+        }.value
+        guard !Task.isCancelled, self.generation == generation, let bitmap else { return nil }
+        let image = UIImage(cgImage: bitmap.image)
         placeholders.setObject(image, forKey: cacheKey)
         return image
     }
@@ -99,11 +122,13 @@ final class ThumbnailStore {
         let staleFlights = inFlight.keys.filter { accountDigest == nil || $0.accountDigest == accountDigest }
         for key in staleFlights { inFlight.removeValue(forKey: key)?.task.cancel() }
         if let accountDigest {
+            keys = keys.filter { $0.value.accountDigest != accountDigest }
             let keys = memory.keys.filter { $0.accountDigest == accountDigest }
             for key in keys { memoryBytes -= memory.removeValue(forKey: key)?.bytes ?? 0 }
             // BlurHash entries have no account ID and may be reused by several accounts.
             placeholders.removeAllObjects()
         } else {
+            keys.removeAll(keepingCapacity: true)
             clearMemory()
         }
         let previous = pendingClear
@@ -126,14 +151,19 @@ final class ThumbnailStore {
         await disk.setByteLimit(bytes)
     }
 
-    private static func key(for account: JellyfinAccount, image: ImageReference, width: Int) -> ThumbnailCacheKey {
-        ThumbnailCacheKey(accountID: account.profile.id, itemID: image.itemID, width: width,
-                          artworkIdentity: ThumbnailCacheKey.digest([image.kind.rawValue, image.tag, image.index.map { String($0) } ?? ""]))
+    private func key(for account: JellyfinAccount, image: ImageReference, width: Int) -> ThumbnailCacheKey {
+        let input = KeyInput(accountID: account.profile.id, reference: image, width: width)
+        if let known = keys[input] { return known }
+        let key = ThumbnailCacheKey(accountID: input.accountID, itemID: image.itemID, width: width,
+                                    artworkIdentity: ThumbnailCacheKey.digest([image.kind.rawValue, image.tag, image.index.map { String($0) } ?? ""]))
+        if keys.count >= 2_048 { keys.removeAll(keepingCapacity: true) }
+        keys[input] = key
+        return key
     }
 
     private func load(client: JellyfinClient, account: JellyfinAccount, image: ImageReference, width: Int) async throws -> UIImage {
         try Task.checkCancellation()
-        let key = Self.key(for: account, image: image, width: width)
+        let key = key(for: account, image: image, width: width)
         if let image = cachedImage(for: key) { return image }
         let consumer = UUID()
         let flight: Flight
@@ -236,11 +266,10 @@ final class ThumbnailStore {
     }
 }
 
-@MainActor
 enum BlurHashDecoder {
     private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~".utf8)
 
-    static func image(for hash: String) -> UIImage? {
+    static func image(for hash: String) -> CGImage? {
         let bytes = Array(hash.utf8)
         func decode(_ start: Int, _ count: Int) -> Int? {
             guard start + count <= bytes.count else { return nil }
@@ -299,6 +328,6 @@ enum BlurHashDecoder {
                                     space: colorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                                     provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return nil }
-        return UIImage(cgImage: cgImage)
+        return cgImage
     }
 }
