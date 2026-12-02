@@ -4,6 +4,13 @@ import XCTest
 @testable import ViewArc
 
 final class RelayTransferCancellationTests: XCTestCase {
+    func testDisabledDiagnosticDoesNotCarryATargetAddress() {
+        let failure = RelayPlaybackFailure(stage: .source, reason: .externalRedirectDisabled)
+        XCTAssertEqual(failure.diagnosticLine, "媒体流 · 外部媒体跳转已关闭")
+        XCTAssertTrue(failure.message.contains("已关闭"))
+        XCTAssertEqual(Mirror(reflecting: failure.reason).children.count, 0)
+    }
+
     func testRateLimitingNeverTriggersAResign() {
         XCTAssertFalse(RelayTransfer.allowsResign(after: 429))
         XCTAssertFalse(RelayTransfer.allowsResign(after: 416))
