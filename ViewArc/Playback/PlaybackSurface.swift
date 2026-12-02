@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreVideo
 import MetalKit
 import QuartzCore
 import SwiftUI
@@ -11,13 +12,16 @@ struct PlaybackSurface: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Color.black
-            NativePlaybackView(player: controller.player, generation: controller.transportGeneration) { [weak controller] ready, generation in
-                controller?.nativeVideoLayerReady(ready, generation: generation)
+            if !controller.isExternalPlayback {
+                NativePlaybackView(player: controller.player, generation: controller.transportGeneration) { [weak controller] ready, generation in
+                    controller?.nativeVideoLayerReady(ready, generation: generation)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if controller.showsPanoramaSurface {
+            if controller.isExternalPlayback || controller.showsPanoramaSurface {
                 MetalPlaybackView(controller: controller, active: scenePhase == .active,
-                                  output: controller.videoOutput, settings: controller.vrSettings,
+                                  output: controller.videoOutput, usesExternalFrames: controller.isExternalPlayback,
+                                  settings: controller.vrSettings,
                                   wantsEDR: controller.wantsEDR, resetGeneration: controller.resetGeneration,
                                   outputGeneration: controller.videoOutputGeneration,
                                   mediaGeneration: controller.transportGeneration)
@@ -99,6 +103,7 @@ private struct MetalPlaybackView: UIViewRepresentable {
     let controller: PlaybackController
     let active: Bool
     let output: AVPlayerItemVideoOutput?
+    let usesExternalFrames: Bool
     let settings: VRSettings
     let wantsEDR: Bool
     let resetGeneration: Int
@@ -129,9 +134,20 @@ private struct MetalPlaybackView: UIViewRepresentable {
 
     func updateUIView(_ view: MTKView, context: Context) {
         if let renderer = context.coordinator.renderer {
+            let frameProvider: (@MainActor () -> CVPixelBuffer?)?
+            if usesExternalFrames {
+                frameProvider = { [weak controller, mediaGeneration, outputGeneration] in
+                    guard let controller, controller.isExternalPlayback,
+                          controller.transportGeneration == mediaGeneration,
+                          controller.videoOutputGeneration == outputGeneration else { return nil }
+                    return controller.externalVideoFrame()
+                }
+            } else {
+                frameProvider = nil
+            }
             renderer.configure(view, output: output, settings: settings, extendedRange: wantsEDR,
                                active: active, resetGeneration: resetGeneration, outputGeneration: outputGeneration,
-                               mediaGeneration: mediaGeneration)
+                               mediaGeneration: mediaGeneration, externalFrameProvider: frameProvider)
             context.coordinator.setActive(active)
         } else {
             context.coordinator.reportUnavailable(generation: outputGeneration)
@@ -173,6 +189,10 @@ private struct MetalPlaybackView: UIViewRepresentable {
 
         @objc private func draw(_ link: CADisplayLink) {
             guard let view, let renderer else { return }
+            if controller.isExternalPlayback {
+                renderer.displayTick(in: view, hostTime: link.targetTimestamp, playerTime: .invalid, playerAdvances: false)
+                return
+            }
             let player = controller.player
             renderer.displayTick(in: view, hostTime: link.targetTimestamp, playerTime: player.currentTime(),
                                  playerAdvances: player.timeControlStatus == .playing)

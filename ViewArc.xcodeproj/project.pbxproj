@@ -23,7 +23,7 @@
 			knownRegions = ("zh-Hans", Base);
 			mainGroup = CF0000000000000000000002;
 			minimizedProjectReferenceProxies = 1;
-			packageReferences = (CF0000000000000000000008);
+			packageReferences = (CF0000000000000000000008, CF000000000000000000000B);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = CF0000000000000000000005;
 			projectDirPath = "";
@@ -65,6 +65,20 @@
 			package = CF0000000000000000000008;
 			productName = ViewArcCore;
 		};
+		CF000000000000000000000B /* MPVKit */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mpvkit/MPVKit.git";
+			requirement = {kind = exactVersion; version = 1.0.0;};
+		};
+		CF000000000000000000000C /* MPVKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = CF000000000000000000000B;
+			productName = MPVKit;
+		};
+		CF000000000000000000000D /* MPVKit in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = CF000000000000000000000C;
+		};
 		CF0000000000000000000010 /* ViewArc */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = CF0000000000000000000031;
@@ -73,7 +87,7 @@
 			dependencies = ();
 			fileSystemSynchronizedGroups = (CF0000000000000000000003);
 			name = ViewArc;
-			packageProductDependencies = (CF0000000000000000000009);
+			packageProductDependencies = (CF0000000000000000000009, CF000000000000000000000C);
 			productName = ViewArc;
 			productReference = CF0000000000000000000011;
 			productType = "com.apple.product-type.application";
@@ -86,7 +100,7 @@
 			sourceTree = BUILT_PRODUCTS_DIR;
 		};
 		CF0000000000000000000012 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
-		CF0000000000000000000013 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (CF0000000000000000000006); runOnlyForDeploymentPostprocessing = 0;};
+		CF0000000000000000000013 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (CF0000000000000000000006, CF000000000000000000000D); runOnlyForDeploymentPostprocessing = 0;};
 		CF0000000000000000000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;};
 		CF0000000000000000000020 /* ViewArcTests */ = {
 			isa = PBXNativeTarget;

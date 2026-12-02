@@ -30,8 +30,12 @@ final class PlaybackController {
     private var actualVideoTrackDecodable: Bool?
     private var actualVideoTrackFormat: String?
     private var enabledMissingVideoTrack = false
-    private var usesPixelOutputForPlainVideo = false
-    private var attemptedPlainVideoRecovery = false
+    private(set) var isExternalPlayback = false
+    private var switchedFromNative = false
+    private var mpvErrorCode: Int32?
+    private var mpvUsesHardware = false
+    private var mpvDroppedFrames: Int64?
+    private var mpvRenderFailure: MPVVideoOutput.RenderFailure?
     private var panoramaDiagnostics: PanoramaSurfaceDiagnostics?
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
@@ -52,10 +56,7 @@ final class PlaybackController {
     private(set) var subtitleText = ""
     var vrSettings = VRSettings() {
         didSet {
-            if vrSettings.usesMetal != oldValue.usesMetal {
-                if !vrSettings.usesMetal { usesPixelOutputForPlainVideo = false }
-                synchronizeVideoOutput()
-            }
+            if vrSettings.usesMetal != oldValue.usesMetal { synchronizeVideoOutput() }
         }
     }
 
@@ -64,7 +65,7 @@ final class PlaybackController {
         return needsVideoOutput
     }
 
-    private var needsVideoOutput: Bool { vrSettings.usesMetal || usesPixelOutputForPlainVideo }
+    private var needsVideoOutput: Bool { vrSettings.usesMetal || isExternalPlayback }
 
     var videoFormatLabel: String {
         let format = VRVideoFormat(settings: vrSettings)
@@ -73,7 +74,7 @@ final class PlaybackController {
     }
 
     var nativePictureIssue: String? {
-        guard !showsPanoramaSurface, nativeVideoTimedOut, !nativeVideoReady else { return nil }
+        guard !isExternalPlayback, !showsPanoramaSurface, nativeVideoTimedOut, !nativeVideoReady else { return nil }
         if videoTrackCount == 0 { return "收到的媒体没有视频轨。" }
         if actualVideoTrackDecodable == false { return "系统播放器无法解码这条原片视频轨。" }
         if enabledVideoTrackCount == 0 { return "系统播放器没有启用可显示的视频轨。" }
@@ -82,12 +83,18 @@ final class PlaybackController {
 
     var awaitingFirstVideoFrame: Bool { panoramaPresentation == .waiting }
     var renderingError: String? {
-        guard vrSettings.usesMetal, case let .failed(issue) = panoramaPresentation else { return nil }
+        guard needsVideoOutput, case let .failed(issue) = panoramaPresentation else { return nil }
+        if isExternalPlayback, videoTrackCount == 0 { return "原片没有视频轨。" }
+        if isExternalPlayback, issue == .noFrame { return "mpv 还没有输出可显示的视频帧。" }
         return issue.message
     }
 
     @ObservationIgnored private var currentInput: PlaybackInput?
     @ObservationIgnored private var relay: MediaRelay?
+    @ObservationIgnored private var localMediaURL: URL?
+    @ObservationIgnored private var mpvPlayback: MPVPlayback?
+    @ObservationIgnored private var mpvMonitor: Task<Void, Never>?
+    @ObservationIgnored private var mpvTracks: [MPVPlayback.Track] = []
     @ObservationIgnored private var reporter: PlaybackReportQueue?
     @ObservationIgnored private var didReportStart = false
     @ObservationIgnored private var itemReachedReady = false
@@ -96,6 +103,7 @@ final class PlaybackController {
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var notifications: [NSObjectProtocol] = []
+    @ObservationIgnored private var audioInterruptionObserver: NSObjectProtocol?
     @ObservationIgnored private var tracksTask: Task<Void, Never>?
     @ObservationIgnored private var colorProbeTask: Task<Void, Never>?
     @ObservationIgnored private var nativeTracks: NativePlaybackTracks?
@@ -162,8 +170,11 @@ final class PlaybackController {
         actualVideoTrackDecodable = nil
         actualVideoTrackFormat = nil
         enabledMissingVideoTrack = false
-        usesPixelOutputForPlainVideo = false
-        attemptedPlainVideoRecovery = false
+        switchedFromNative = false
+        mpvErrorCode = nil
+        mpvUsesHardware = false
+        mpvDroppedFrames = nil
+        mpvRenderFailure = nil
         panoramaDiagnostics = nil
         itemReachedReady = false
         position = resume.isFinite ? max(0, resume) : 0
@@ -184,6 +195,12 @@ final class PlaybackController {
             let localURL = try await relay.start(with: input.route.url)
             try Task.checkCancellation()
             guard generation == transportGeneration else { return }
+            localMediaURL = localURL
+            observeAudioInterruptions(generation: generation)
+            if input.route.mode == .directPlay, input.route.source.isRemote || vrSettings.usesMetal {
+                startMPV(at: position)
+                return
+            }
             let item = AVPlayerItem(url: localURL)
             if vrSettings.usesMetal { synchronizeVideoOutput(on: item) }
             player.replaceCurrentItem(with: item)
@@ -209,13 +226,13 @@ final class PlaybackController {
         }
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
-                guard let self, generation == self.transportGeneration else { return }
+                guard let self, generation == self.transportGeneration, !self.isExternalPlayback else { return }
                 self.updateTimeControl()
             }
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor in
-                guard let self, generation == self.transportGeneration else { return }
+                guard let self, generation == self.transportGeneration, !self.isExternalPlayback else { return }
                 self.updateTiming(time.seconds)
             }
         }
@@ -223,7 +240,7 @@ final class PlaybackController {
         notifications = [
             center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, generation == self.transportGeneration else { return }
+                    guard let self, generation == self.transportGeneration, !self.isExternalPlayback else { return }
                     self.status = .ended
                     self.isPlaying = false
                     self.updateTiming(self.player.currentTime().seconds)
@@ -239,31 +256,36 @@ final class PlaybackController {
             center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] notice in
                 let error = notice.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? any Error
                 Task { @MainActor in
-                    guard let self, generation == self.transportGeneration else { return }
-                    self.fail(self.itemReachedReady ? .reading : .opening, error: error)
+                    guard let self, generation == self.transportGeneration, !self.isExternalPlayback else { return }
+                    self.handleNativeFailure(error)
                 }
             },
             center.addObserver(forName: AVPlayerItem.playbackStalledNotification, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, generation == self.transportGeneration, self.isPlaying else { return }
+                    guard let self, generation == self.transportGeneration, !self.isExternalPlayback, self.isPlaying else { return }
                     self.status = .buffering
                 }
             },
             center.addObserver(forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, generation == self.transportGeneration else { return }
+                    guard let self, generation == self.transportGeneration, !self.isExternalPlayback else { return }
                     self.refreshTrackSelection()
-                }
-            },
-            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notice in
-                let type = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-                let options = notice.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                Task { @MainActor in
-                    guard let self, generation == self.transportGeneration else { return }
-                    self.audioInterrupted(type: type, options: options)
                 }
             }
         ]
+    }
+
+    private func observeAudioInterruptions(generation: Int) {
+        audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] notice in
+            let type = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let options = notice.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor in
+                guard let self, generation == self.transportGeneration else { return }
+                self.audioInterrupted(type: type, options: options)
+            }
+        }
     }
 
     private func itemStatusChanged(generation: Int) {
@@ -284,7 +306,7 @@ final class PlaybackController {
                 loadTrackGroups(from: item, generation: generation)
             }
         case .failed:
-            fail(itemReachedReady ? .reading : .opening, error: item.error)
+            handleNativeFailure(item.error)
         case .unknown:
             break
         @unknown default:
@@ -306,8 +328,12 @@ final class PlaybackController {
         if isPlaying {
             do {
                 if !audioSessionActive { try configureAudio() }
-                player.defaultRate = rate
-                player.play()
+                if let mpvPlayback {
+                    mpvPlayback.setPaused(false)
+                } else {
+                    player.defaultRate = rate
+                    player.play()
+                }
             } catch {
                 fail(itemReachedReady ? .reading : .opening, error: error)
                 return
@@ -334,12 +360,13 @@ final class PlaybackController {
         let clockAdvancing = !seeking && scenePhase == .active && player.timeControlStatus == .playing
         if panoramaPresentation == .waiting, frameDeadline.reached(playhead: seconds, isPlaying: clockAdvancing) {
             recoverPanorama(.noFrame)
+            if isExternalPlayback { return }
         }
         if !nativeVideoReady, !nativeVideoTimedOut,
            nativeVideoDeadline.reached(playhead: seconds, isPlaying: clockAdvancing) {
             nativeVideoTimedOut = true
             if let relay { captureRelayEvidence(from: relay) }
-            recoverPlainVideoIfNeeded()
+            if !vrSettings.usesMetal, switchFromNativeToMPV() { return }
         }
         let containing = item.loadedTimeRanges.lazy.map(\.timeRangeValue).first {
             $0.start.seconds <= seconds && CMTimeRangeGetEnd($0).seconds >= seconds
@@ -352,6 +379,124 @@ final class PlaybackController {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if didReportStart, isPlaying, now - lastReport >= 10 { sendProgress() }
+    }
+
+    private func handleNativeFailure(_ error: (any Error)?) {
+        let codes = PlaybackSystemErrorCode.chain(for: error)
+        if let first = codes.first, first.category == "AVFoundation" || first.category == "Core Media",
+           !codes.contains(where: { $0.category == "URLSession" }), switchFromNativeToMPV() {
+            for code in codes where !systemErrors.contains(code) { systemErrors.append(code) }
+            return
+        }
+        fail(itemReachedReady ? .reading : .opening, error: error)
+    }
+
+    @discardableResult
+    private func switchFromNativeToMPV() -> Bool {
+        guard currentInput?.route.mode == .directPlay, !isExternalPlayback, !switchedFromNative,
+              videoTrackCount != 0, primaryRelayFailure == nil, localMediaURL != nil else { return false }
+        switchedFromNative = true
+        let playhead = position
+        detachNativePlayer()
+        seekGeneration += 1
+        seeking = false
+        startMPV(at: playhead)
+        return true
+    }
+
+    private func startMPV(at playhead: Double) {
+        guard let localMediaURL else { return }
+        status = .loading
+        pendingResume = nil
+        itemReachedReady = false
+        resetVideoOutput()
+        panoramaPresentation = .waiting
+        isExternalPlayback = true
+        if let relay { captureRelayEvidence(from: relay) }
+        do {
+            let playback = try MPVPlayback(localURL: localMediaURL, resume: playhead, rate: rate)
+            mpvPlayback = playback
+            mpvMonitor = Task { [weak self, weak playback] in
+                while !Task.isCancelled, let playback {
+                    self?.sampleMPV(playback)
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
+        } catch {
+            mpvErrorCode = (error as? MPVPlayback.Failure)?.code ?? (error as? MPVVideoOutput.InitializationError)?.status
+            fail(.externalOpening, error: nil)
+        }
+    }
+
+    func externalVideoFrame() -> CVPixelBuffer? { mpvPlayback?.takeFrame() }
+
+    private func sampleMPV(_ playback: MPVPlayback) {
+        let snapshot = playback.sample()
+        if let code = snapshot.errorCode {
+            mpvErrorCode = code
+            fail(itemReachedReady ? .reading : .externalOpening, error: nil)
+            return
+        }
+        if let seconds = snapshot.duration, seconds > 0 { duration = seconds }
+        if let seconds = snapshot.position, !snapshot.seeking { position = max(0, seconds) }
+        bufferedPosition = position + max(0, snapshot.cacheDuration)
+        if snapshot.ended {
+            if duration > 0 { position = duration }
+            status = .ended
+            isPlaying = false
+            if panoramaPresentation == .waiting { finishPanoramaWithFailure(.noFrame) }
+            if didReportStart {
+                reporter?.send(.stopped(seconds: position, tracks: currentTrackSelection()))
+                didReportStart = false
+            }
+            stopMPV()
+            deactivateAudio()
+            return
+        }
+        guard snapshot.loaded else { return }
+        let becameReady = !itemReachedReady
+        if becameReady {
+            itemReachedReady = true
+            status = .ready
+            if let route = currentInput?.route { trackSelectionNotice = playback.applyRequestedTracks(route) }
+        }
+        if becameReady {
+            mpvTracks = snapshot.tracks
+            audioOptions = mpvTracks.filter { $0.type == "audio" }.map(\.option)
+            subtitleOptions = mpvTracks.filter { $0.type == "sub" }.map(\.option)
+            canDisableSubtitle = !subtitleOptions.isEmpty
+        }
+        selectedAudioID = snapshot.selectedAudio
+        selectedSubtitleID = snapshot.selectedSubtitle
+        subtitleText = snapshot.subtitleText
+        videoTrackCount = snapshot.videoTrackCount
+        mpvUsesHardware = snapshot.hardwareDecode
+        mpvDroppedFrames = snapshot.droppedFrames
+        mpvRenderFailure = snapshot.renderFailure
+        if let stereo = snapshot.stereo, automaticVRFormat.stereo != stereo {
+            automaticVRFormat.stereo = stereo
+            automaticVRFormat.packing = .automatic
+            if manualVRFormat == nil { applyVRFormat(automaticVRFormat) }
+        }
+        if becameReady { activatePlayback() }
+        guard status != .failed else { return }
+        status = isPlaying && snapshot.buffering ? .buffering : .ready
+        if panoramaPresentation == .waiting {
+            if snapshot.videoTrackCount == 0 {
+                finishPanoramaWithFailure(.noFrame)
+            } else if frameDeadline.reached(playhead: position, isPlaying: isPlaying && !snapshot.buffering && !snapshot.seeking) {
+                finishPanoramaWithFailure(.noFrame)
+            }
+        }
+        if didReportStart, currentTrackSelection() != lastReportedTracks
+            || (isPlaying && ProcessInfo.processInfo.systemUptime - lastReport >= 10) { sendProgress() }
+    }
+
+    private func stopMPV() {
+        mpvMonitor?.cancel()
+        mpvMonitor = nil
+        mpvPlayback?.close()
+        mpvPlayback = nil
     }
 
     private func sendProgress() {
@@ -376,7 +521,8 @@ final class PlaybackController {
         frameDeadline.reset()
         guard isPlaying else { return }
         isPlaying = false
-        player.pause()
+        if let mpvPlayback { mpvPlayback.setPaused(true) }
+        else { player.pause() }
         if status == .buffering { status = .ready }
         sendProgress()
     }
@@ -393,6 +539,10 @@ final class PlaybackController {
     func setRate(_ newRate: Float) {
         guard newRate.isFinite, (0.5...2).contains(newRate), rate != newRate else { return }
         rate = newRate
+        if let mpvPlayback {
+            mpvPlayback.setRate(newRate)
+            return
+        }
         player.defaultRate = rate
         if player.timeControlStatus == .playing { player.rate = rate }
     }
@@ -411,6 +561,14 @@ final class PlaybackController {
     private func seekInternal(to seconds: Double, then: @escaping @MainActor () -> Void) {
         guard seconds.isFinite else { return }
         let target = duration > 0 ? min(duration, max(0, seconds)) : max(0, seconds)
+        if let mpvPlayback {
+            frameDeadline.reset()
+            subtitleText = ""
+            position = target
+            mpvPlayback.seek(to: target)
+            then()
+            return
+        }
         seekGeneration += 1
         let revision = seekGeneration
         let transport = transportGeneration
@@ -564,6 +722,7 @@ final class PlaybackController {
         failurePhase = phase
         errorMessage = primaryRelayFailure?.message ?? phase.message
         status = .failed
+        stopMPV()
         if let relay {
             relay.stop()
             captureRelayEvidence(from: relay)
@@ -582,6 +741,34 @@ final class PlaybackController {
 
     private func releaseTransport() {
         transportGeneration += 1
+        detachNativePlayer()
+        stopMPV()
+        if let audioInterruptionObserver { NotificationCenter.default.removeObserver(audioInterruptionObserver) }
+        audioInterruptionObserver = nil
+        isExternalPlayback = false
+        localMediaURL = nil
+        mpvTracks = []
+        resetVideoOutput()
+        relay?.stop()
+        relay = nil
+        isPlaying = false
+        bufferedPosition = 0
+        pendingResume = nil
+        seeking = false
+        audioOptions = []
+        subtitleOptions = []
+        lastReportedTracks = nil
+        trackSelectionNotice = nil
+        selectedAudioID = nil
+        selectedSubtitleID = nil
+        canDisableSubtitle = false
+        interruptedWhilePlaying = false
+        isAudioInterrupted = false
+        resumeAfterInactive = false
+        deactivateAudio()
+    }
+
+    private func detachNativePlayer() {
         tracksTask?.cancel()
         tracksTask = nil
         colorProbeTask?.cancel()
@@ -596,26 +783,8 @@ final class PlaybackController {
         if let item = player.currentItem, let videoOutput { item.remove(videoOutput) }
         detachSubtitleOutput()
         player.replaceCurrentItem(with: nil)
-        resetVideoOutput()
         streamDynamicRange = .unknown
-        relay?.stop()
-        relay = nil
-        isPlaying = false
-        bufferedPosition = 0
-        pendingResume = nil
-        seeking = false
-        audioOptions = []
-        subtitleOptions = []
         nativeTracks = nil
-        lastReportedTracks = nil
-        trackSelectionNotice = nil
-        selectedAudioID = nil
-        selectedSubtitleID = nil
-        canDisableSubtitle = false
-        interruptedWhilePlaying = false
-        isAudioInterrupted = false
-        resumeAfterInactive = false
-        deactivateAudio()
     }
 
     private func deactivateAudio() {
@@ -628,8 +797,9 @@ final class PlaybackController {
         switch event {
         case .frameDisplayed:
             panoramaPresentation = .displayed
+            if isExternalPlayback, let relay { captureRelayEvidence(from: relay) }
         case let .issue(issue):
-            if issue == .metalUnavailable || videoOutput != nil { recoverPanorama(issue) }
+            if issue == .metalUnavailable || isExternalPlayback || videoOutput != nil { recoverPanorama(issue) }
         case let .diagnostics(details):
             panoramaDiagnostics = details
         case let .displaySupportsEDR(supportsEDR):
@@ -640,29 +810,17 @@ final class PlaybackController {
     }
 
     func nativeVideoLayerReady(_ ready: Bool, generation: Int) {
-        guard generation == transportGeneration else { return }
+        guard generation == transportGeneration, !isExternalPlayback else { return }
         if ready {
             nativeVideoReady = true
             nativeVideoTimedOut = false
-            if usesPixelOutputForPlainVideo {
-                usesPixelOutputForPlainVideo = false
-                if !vrSettings.usesMetal { synchronizeVideoOutput() }
-            }
         }
     }
 
-    private func recoverPlainVideoIfNeeded() {
-        guard !vrSettings.usesMetal, !attemptedPlainVideoRecovery, status == .ready || status == .buffering,
-              currentInput?.route.mode == .directPlay, videoTrackCount != 0, actualVideoTrackDecodable != false else { return }
-        attemptedPlainVideoRecovery = true
-        usesPixelOutputForPlainVideo = true
-        panoramaPresentation = .waiting
-        synchronizeVideoOutput()
-    }
-
     func retryPanorama() {
-        guard vrSettings.usesMetal, case .failed = panoramaPresentation else { return }
+        guard needsVideoOutput, case .failed = panoramaPresentation else { return }
         panoramaPresentation = .waiting
+        frameDeadline.reset()
         synchronizeVideoOutput()
     }
 
@@ -674,6 +832,7 @@ final class PlaybackController {
                 synchronizeVideoOutput()
                 return
             }
+            if switchFromNativeToMPV() { return }
         case .metalUnavailable, .drawable, .command:
             break
         }
@@ -681,10 +840,13 @@ final class PlaybackController {
     }
 
     private func finishPanoramaWithFailure(_ issue: PanoramaRenderIssue) {
+        if isExternalPlayback {
+            panoramaPresentation = .failed(issue)
+            return
+        }
         if let item = player.currentItem, let videoOutput { item.remove(videoOutput) }
         resetVideoOutput()
         detachSubtitleOutput()
-        usesPixelOutputForPlainVideo = false
         panoramaPresentation = .failed(issue)
     }
 
@@ -841,6 +1003,11 @@ final class PlaybackController {
     }
 
     func currentTrackSelection() -> PlaybackTrackSelection {
+        if isExternalPlayback {
+            let audio = mpvTracks.first { $0.type == "audio" && $0.id == selectedAudioID }
+            let subtitle = mpvTracks.first { $0.type == "sub" && $0.id == selectedSubtitleID }
+            return PlaybackTrackSelection(audioStreamIndex: audio?.streamIndex, subtitleStreamIndex: subtitle?.streamIndex)
+        }
         guard let route = currentInput?.route, let item = player.currentItem, let nativeTracks else {
             return PlaybackTrackSelection(audioStreamIndex: nil, subtitleStreamIndex: nil)
         }
@@ -848,12 +1015,21 @@ final class PlaybackController {
     }
 
     func selectAudio(_ id: String) {
+        if let mpvPlayback {
+            mpvPlayback.selectAudio(id)
+            return
+        }
         guard let item = player.currentItem else { return }
         nativeTracks?.selectAudio(id, on: item)
         refreshTrackSelection()
     }
 
     func selectSubtitle(_ id: String?) {
+        if let mpvPlayback {
+            mpvPlayback.selectSubtitle(id)
+            subtitleText = ""
+            return
+        }
         guard let item = player.currentItem else { return }
         nativeTracks?.selectSubtitle(id, on: item)
         subtitleText = ""
@@ -863,8 +1039,8 @@ final class PlaybackController {
     var diagnostics: String {
         let current = player.currentItem
         let videoSize = current?.presentationSize ?? .zero
-        let width = Int(exactly: videoSize.width.rounded()) ?? 0
-        let height = Int(exactly: videoSize.height.rounded()) ?? 0
+        let width = panoramaDiagnostics?.width ?? Int(exactly: videoSize.width.rounded()) ?? 0
+        let height = panoramaDiagnostics?.height ?? Int(exactly: videoSize.height.rounded()) ?? 0
         let access = current?.accessLog()?.events.last
         let hardware = [("H.264", kCMVideoCodecType_H264), ("HEVC", kCMVideoCodecType_HEVC),
                         ("VP9", kCMVideoCodecType_VP9), ("AV1", kCMVideoCodecType_AV1)]
@@ -872,6 +1048,7 @@ final class PlaybackController {
         var lines = [
             "ViewArc 构建 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知")",
             "播放方式 \(currentInput.map { String(describing: $0.route.mode) } ?? "未知")",
+            "播放引擎 \(isExternalPlayback ? "mpv" : "AVPlayer")",
             "画面 \(width) × \(height)",
             "缓冲 \(String(format: "%.1f", max(0, bufferedPosition - position))) 秒",
             "硬件解码能力 \(hardware)"
@@ -902,13 +1079,20 @@ final class PlaybackController {
             if access.numberOfDroppedVideoFrames >= 0 { lines.append("丢帧 \(access.numberOfDroppedVideoFrames)") }
         }
         if let renderingError { lines.append("全景画面 \(renderingError)") }
-        lines.append("原生画面 \(nativeVideoReady ? "已就绪" : nativeVideoTimedOut ? "未取得首帧" : "等待")")
+        if isExternalPlayback {
+            lines.append("mpv 画面 \(panoramaDiagnostics?.displayed == true ? "已呈现" : "未呈现") · \(mpvUsesHardware ? "VideoToolbox" : "未报告硬解")")
+            if let mpvDroppedFrames, mpvDroppedFrames >= 0 { lines.append("mpv 丢帧 \(mpvDroppedFrames)") }
+            if let mpvErrorCode { lines.append("mpv 错误 \(mpvErrorCode)") }
+            if let mpvRenderFailure { lines.append("mpv 帧输出 \(mpvRenderFailure.stage.rawValue) \(mpvRenderFailure.status)") }
+            if switchedFromNative { lines.append("原片 已从 AVPlayer 切换至 mpv") }
+        } else {
+            lines.append("原生画面 \(nativeVideoReady ? "已就绪" : nativeVideoTimedOut ? "未取得首帧" : "等待")")
+        }
         if let videoTrackCount { lines.append("实际视频轨 \(videoTrackCount)") }
         if let enabledVideoTrackCount { lines.append("已启用视频轨 \(enabledVideoTrackCount)") }
         if enabledMissingVideoTrack { lines.append("视频轨已重新启用") }
         if let actualVideoTrackDecodable { lines.append(actualVideoTrackDecodable ? "实际视频轨 系统报告可解码" : "实际视频轨 系统报告不可解码") }
         if let actualVideoTrackFormat { lines.append("实际视频轨格式 \(actualVideoTrackFormat)") }
-        if attemptedPlainVideoRecovery { lines.append("普通视频 已尝试本机取帧恢复") }
         if let outputBuffer { lines.append("全景请求像素格式 \(outputBuffer.rawValue)") }
         if let panoramaDiagnostics { lines.append(panoramaDiagnostics.diagnosticLine) }
         if let trackSelectionNotice { lines.append(trackSelectionNotice) }

@@ -41,7 +41,7 @@ struct PlayerScreen: View {
                         Text(issue).font(.footnote)
                     }
                     if controller.renderingError != nil, controller.status != .ended {
-                        Button("重试全景", action: controller.retryPanorama)
+                        Button("重试画面", action: controller.retryPanorama)
                     }
                     ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
                 }

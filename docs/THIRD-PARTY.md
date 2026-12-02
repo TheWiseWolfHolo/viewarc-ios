@@ -1,6 +1,14 @@
 # 第三方组件与许可证记录
 
-查看日期为 2026-12-02。应用使用 Apple SDK 随系统提供的框架和 SF Symbols。`ViewArcCore` 是同仓库 Swift 包。八个调研仓库用作接口、技术与交互参考，其源码、预编译播放器、样片、图标和品牌资源均未纳入应用。没有远程应用运行时 SwiftPM 依赖的情况下，SwiftPM 无需生成依赖锁文件。GitHub Actions 的构建工具版本以工作流中的 `uses` 引用为准。
+查看日期为 2026-12-03。应用使用 Apple SDK 随系统提供的框架和 SF Symbols。`ViewArcCore` 是同仓库 Swift 包。App 通过 SwiftPM 引入一个远程运行时包，其他调研仓库仅作接口、技术与交互参考。GitHub Actions 的构建工具版本以工作流中的 `uses` 引用为准。
+
+## 已引入依赖
+
+`MPVKit` 1.0.0，提交 `288527dffbc6d3e63cce147fc7b520c64a791603`，上游根许可证为 LGPL-3.0。App 链接 SwiftPM 产品 `MPVKit` 并通过 `Libmpv` 调用播放器。共享 [依赖锁](../ViewArc.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved) 固定版本与提交。上游清单和发布记录为 `Libmpv.xcframework.zip` 给出相同的 SHA-256，`c381ceb4c1504efac12da95293e56585bbeb691634aa64e3a729f517169933ba`。其他二进制由同一清单指定来源和校验和。 [固定版本清单](https://github.com/mpvkit/MPVKit/blob/288527dffbc6d3e63cce147fc7b520c64a791603/Package.swift)、[上游发布](https://github.com/mpvkit/MPVKit/releases/tag/1.0.0)、[许可证](https://github.com/mpvkit/MPVKit/blob/288527dffbc6d3e63cce147fc7b520c64a791603/LICENSE)
+
+对外分发前，核对实际链接的二进制、每项传递依赖和构建配置，并准备对应的源码、通知及 LGPL 所需的重新链接或替换方式。上游构建脚本和包清单是核对入口，许可结果须对应实际导出的 IPA。 [上游构建脚本](https://github.com/mpvkit/MPVKit/tree/288527dffbc6d3e63cce147fc7b520c64a791603/Sources/BuildScripts)
+
+## 调研参考
 
 | 上游 | 核对版本与许可证 | 将来引入时应履行的事项 |
 | --- | --- | --- |
