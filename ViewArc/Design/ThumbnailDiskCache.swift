@@ -54,7 +54,7 @@ actor ThumbnailDiskCache {
 
     init(directory: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
         .appendingPathComponent("ViewArc-Thumbnails", isDirectory: true),
-         byteLimit: Int = Self.defaultByteLimit) {
+         byteLimit: Int = ThumbnailDiskCache.defaultByteLimit) {
         self.directory = directory
         self.byteLimit = byteLimit
     }

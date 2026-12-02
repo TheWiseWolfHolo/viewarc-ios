@@ -203,142 +203,175 @@ struct PlayerScreen: View {
         }
     }
 
+    private var keyboardStage: some View {
+        stage
+            .background(PlayerWindowReader { windowScene = $0 }.allowsHitTesting(false))
+            .focusable(!voiceOver)
+            .focused($keyboardControls)
+            .focusEffectDisabled()
+            .onKeyPress(.space, phases: .down) { _ in
+                guard !options, !voiceOver, !screenLocked else { return .ignored }
+                togglePlayback()
+                return .handled
+            }
+            .onKeyPress(.escape, phases: .down) { _ in
+                guard !screenLocked else { return .ignored }
+                if options { closeDrawer(); return .handled }
+                dismiss()
+                return .handled
+            }
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+                handleArrow(press.key, fast: press.modifiers.contains(.shift))
+            }
+            .onKeyPress(keys: ["j", "l", "r", "c", "[", "]", "m"], phases: [.down]) { press in
+                handleShortcut(press.key)
+            }
+    }
+
+    private var sessionStage: some View {
+        keyboardStage
+            .statusBarHidden((!controls || screenLocked) && !voiceOver)
+            .preferredColorScheme(.dark)
+            .persistentSystemOverlays(controls ? .automatic : .hidden)
+            .task(id: presentation.id) { await openCurrentPresentation() }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                controller.setScenePhase(phase)
+                if phase != .active { queue?.cancelAutoAdvance() }
+            }
+            .onChange(of: flatNative, initial: true) { _, flat in
+                controller.player.allowsExternalPlayback = flat
+                if !flat { pictureInPicture.attach(nil) }
+            }
+            .onChange(of: windowScene) { _, scene in
+                if autoLandscape { OrientationLockController.shared.preferLandscape(in: scene) }
+            }
+    }
+
+    private var playbackUpdates: some View {
+        sessionStage
+            .onChange(of: PlaybackAttempt.ticks(controller.position) / 10_000_000) { _, _ in
+                publishNowPlaying()
+                if autoSkipSegments, let segment = activeSegment { skipSegment(segment) }
+            }
+            .onChange(of: controller.isPlaying) { _, _ in publishNowPlaying() }
+            .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
+            .onChange(of: queueItems) { _, items in
+                if queue == nil, !items.isEmpty {
+                    queue = PlaybackQueue(items: items, startingAt: presentation.item.id)
+                    configureRemoteControls()
+                }
+            }
+            .onChange(of: controller.status) { _, status in
+                if status == .ended, autoAdvance, scenePhase == .active {
+                    queue?.scheduleAutoAdvance(partDelay: partDelay, open: openNext)
+                }
+            }
+            .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
+            .task(id: presentation.item.id) { await loadSegments() }
+            .task(id: previewRequest) { await loadPreview(previewRequest) }
+    }
+
+    private var timedOverlays: some View {
+        playbackUpdates
+            .task(id: adjustmentRevision) { await hideAdjustment() }
+            .task(id: jumpFeedback) { await hideJumpFeedback() }
+            .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled }
+            .task(id: ControlsTimer(revision: controlsRevision, playing: controller.isPlaying)) { await hideControlsIfPlaying() }
+            .task(id: controller.status == .ready ? presentation.id : nil) { await suggestPanorama() }
+            .task(id: controller.status) { await updateBufferingOverlay() }
+            .task(id: showUnlock) { await hideUnlock() }
+    }
+
     var body: some View {
-        stage.background(PlayerWindowReader { windowScene = $0 }.allowsHitTesting(false))
-        .focusable(!voiceOver)
-        .focused($keyboardControls)
-        .focusEffectDisabled()
-        .onKeyPress(.space, phases: .down) { _ in
-            guard !options, !voiceOver, !screenLocked else { return .ignored }
-            togglePlayback()
-            return .handled
-        }
-        .onKeyPress(.escape, phases: .down) { _ in
-            guard !screenLocked else { return .ignored }
-            if options { closeDrawer(); return .handled }
-            dismiss()
-            return .handled
-        }
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
-            handleArrow(press.key, fast: press.modifiers.contains(.shift))
-        }
-        .onKeyPress(keys: ["j", "l", "r", "c", "[", "]", "m"], phases: [.down]) { press in
-            handleShortcut(press.key)
-        }
-        .statusBarHidden((!controls || screenLocked) && !voiceOver)
-        .preferredColorScheme(.dark)
-        .persistentSystemOverlays(controls ? .automatic : .hidden)
-        .task(id: presentation.id) {
-            keyboardControls = !voiceOver
-            if queue == nil, !queueItems.isEmpty { queue = PlaybackQueue(items: queueItems, startingAt: presentation.item.id) }
-            controller.backgroundAudioEnabled = backgroundAudio
-            pictureInPicture.onActiveChanged = { [weak controller] in controller?.isPictureInPictureActive = $0 }
-            if autoLandscape { OrientationLockController.shared.preferLandscape(in: windowScene) }
-            configureRemoteControls()
-            await controller.open(presentation.input)
-        }
-        .onChange(of: scenePhase, initial: true) { _, phase in
-            controller.setScenePhase(phase)
-            if phase != .active { queue?.cancelAutoAdvance() }
-        }
-        .onChange(of: flatNative, initial: true) { _, flat in
-            controller.player.allowsExternalPlayback = flat
-            if !flat { pictureInPicture.attach(nil) }
-        }
-        .onChange(of: windowScene) { _, scene in
-            if autoLandscape { OrientationLockController.shared.preferLandscape(in: scene) }
-        }
-        .onChange(of: PlaybackAttempt.ticks(controller.position) / 10_000_000) { _, _ in
-            publishNowPlaying()
-            if autoSkipSegments, let segment = activeSegment { skipSegment(segment) }
-        }
-        .onChange(of: controller.isPlaying) { _, _ in publishNowPlaying() }
-        .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
-        .onChange(of: queueItems) { _, items in
-            if queue == nil, !items.isEmpty {
-                queue = PlaybackQueue(items: items, startingAt: presentation.item.id)
-                configureRemoteControls()
+        timedOverlays
+            .onChange(of: controller.manualVRFormat) { _, format in
+                VRVideoFormatPreferences.save(format, for: presentation.formatKey)
             }
-        }
-        .onChange(of: controller.status) { _, status in
-            if status == .ended, autoAdvance, scenePhase == .active {
-                queue?.scheduleAutoAdvance(partDelay: partDelay, open: openNext)
+            .task(id: controller.vrSettings) { await saveViewSettings() }
+            .onDisappear(perform: closePlayback)
+            .sheet(isPresented: $showingDiagnostics, onDismiss: {
+                keyboardControls = !voiceOver
+                setControls(true)
+            }) {
+                NavigationStack { DiagnosticsDetailView(diagnostic: diagnosticText, notice: model.playbackReportIssue, canSave: true) }
             }
-        }
-        .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
-        .task(id: presentation.item.id) { await loadSegments() }
-        .task(id: previewRequest) { await loadPreview(previewRequest) }
-        .task(id: adjustmentRevision) {
-            guard adjustment != nil else { return }
-            do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
-            adjustment = nil
-        }
-        .task(id: jumpFeedback) {
-            guard jumpFeedback != nil else { return }
-            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
-            jumpFeedback = nil
-        }
-        .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled }
-        .task(id: ControlsTimer(revision: controlsRevision, playing: controller.isPlaying)) { await hideControlsIfPlaying() }
-        .task(id: controller.status == .ready ? presentation.id : nil) {
-            let id = presentation.id
-            guard controller.status == .ready, lastPanoramaSuggestion != id, controller.manualVRFormat == nil,
-                  let video = presentation.input.route.source.videoStream,
-                  controller.vrSettings.suggestsPanorama(width: video.width, height: video.height) else { return }
-            lastPanoramaSuggestion = id
-            showPanoramaSuggestion = true
-            do { try await Task.sleep(for: .seconds(5)) } catch {
-                if presentation.id == id { showPanoramaSuggestion = false }
-                return
+            .fileImporter(isPresented: $showingSubtitlePicker, allowedContentTypes: Self.subtitleTypes) { result in
+                Task { await importSubtitle(result) }
             }
+    }
+
+    private func openCurrentPresentation() async {
+        keyboardControls = !voiceOver
+        if queue == nil, !queueItems.isEmpty { queue = PlaybackQueue(items: queueItems, startingAt: presentation.item.id) }
+        controller.backgroundAudioEnabled = backgroundAudio
+        pictureInPicture.onActiveChanged = { [weak controller] in controller?.isPictureInPictureActive = $0 }
+        if autoLandscape { OrientationLockController.shared.preferLandscape(in: windowScene) }
+        configureRemoteControls()
+        await controller.open(presentation.input)
+    }
+
+    private func hideAdjustment() async {
+        guard adjustment != nil else { return }
+        do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+        adjustment = nil
+    }
+
+    private func hideJumpFeedback() async {
+        guard jumpFeedback != nil else { return }
+        do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+        jumpFeedback = nil
+    }
+
+    private func suggestPanorama() async {
+        let id = presentation.id
+        guard controller.status == .ready, lastPanoramaSuggestion != id, controller.manualVRFormat == nil,
+              let video = presentation.input.route.source.videoStream,
+              controller.vrSettings.suggestsPanorama(width: video.width, height: video.height) else { return }
+        lastPanoramaSuggestion = id
+        showPanoramaSuggestion = true
+        do { try await Task.sleep(for: .seconds(5)) } catch {
             if presentation.id == id { showPanoramaSuggestion = false }
+            return
         }
-        .task(id: controller.status) {
-            showBuffering = false
-            guard controller.status == .buffering else { return }
-            do {
-                try await Task.sleep(for: .milliseconds(400))
-                showBuffering = controller.status == .buffering
-            } catch { return }
+        if presentation.id == id { showPanoramaSuggestion = false }
+    }
+
+    private func updateBufferingOverlay() async {
+        showBuffering = false
+        guard controller.status == .buffering else { return }
+        do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+        showBuffering = controller.status == .buffering
+    }
+
+    private func hideUnlock() async {
+        guard showUnlock, screenLocked, !voiceOver else { return }
+        do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+        showUnlock = false
+    }
+
+    private func saveViewSettings() async {
+        let settings = controller.vrSettings
+        let mediaKey = presentation.mediaKey
+        do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+        if controller.status != .idle, presentation.mediaKey == mediaKey { VRPreferences.save(settings, for: mediaKey) }
+    }
+
+    private func closePlayback() {
+        if controller.status != .idle {
+            VRPreferences.save(controller.vrSettings, for: presentation.mediaKey)
+            VRVideoFormatPreferences.save(controller.manualVRFormat, for: presentation.formatKey)
         }
-        .task(id: showUnlock) {
-            guard showUnlock, screenLocked, !voiceOver else { return }
-            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
-            showUnlock = false
-        }
-        .onChange(of: controller.manualVRFormat) { _, format in
-            VRVideoFormatPreferences.save(format, for: presentation.formatKey)
-        }
-        .task(id: controller.vrSettings) {
-            let settings = controller.vrSettings
-            let mediaKey = presentation.mediaKey
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            if controller.status != .idle, presentation.mediaKey == mediaKey { VRPreferences.save(settings, for: mediaKey) }
-        }
-        .onDisappear {
-            if controller.status != .idle {
-                VRPreferences.save(controller.vrSettings, for: presentation.mediaKey)
-                VRVideoFormatPreferences.save(controller.manualVRFormat, for: presentation.formatKey)
-            }
-            model.latestPlaybackDiagnostic = diagnosticText
-            remoteBridge.deactivate()
-            queue?.cancelAutoAdvance()
-            OrientationLockController.shared.setLocked(false, scene: windowScene)
-            controller.close()
-        }
-        .sheet(isPresented: $showingDiagnostics, onDismiss: {
-            keyboardControls = !voiceOver
-            setControls(true)
-        }) {
-            NavigationStack { DiagnosticsDetailView(diagnostic: diagnosticText, notice: model.playbackReportIssue, canSave: true) }
-        }
-        .fileImporter(isPresented: $showingSubtitlePicker, allowedContentTypes: Self.subtitleTypes) { result in
-            Task {
-                do { try await controller.attachSubtitleFile(result.get()) }
-                catch is CancellationError { return }
-                catch { queueIssue = arcMessage(error) }
-            }
-        }
+        model.latestPlaybackDiagnostic = diagnosticText
+        remoteBridge.deactivate()
+        queue?.cancelAutoAdvance()
+        OrientationLockController.shared.setLocked(false, scene: windowScene)
+        controller.close()
+    }
+
+    private func importSubtitle(_ result: Result<URL, any Error>) async {
+        do { try await controller.attachSubtitleFile(result.get()) }
+        catch is CancellationError { return }
+        catch { queueIssue = arcMessage(error) }
     }
 
     private var header: some View {

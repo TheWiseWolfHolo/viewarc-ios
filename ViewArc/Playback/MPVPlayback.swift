@@ -228,7 +228,7 @@ final class MPVPlayback {
         if !closed {
             let client = client
             mpv_set_wakeup_callback(client.handle, nil, nil)
-            wakeSignal.source.cancel()
+            client.wakeSignal.source.cancel()
             DispatchQueue.global(qos: .userInitiated).async { client.destroy() }
         }
     }

@@ -19,7 +19,7 @@ final class ThumbnailStore {
     }
 
     private let disk = ThumbnailDiskCache()
-    private let memoryLimit = Int(min(256 * 1_024 * 1_024, max(96 * 1_024 * 1_024, ProcessInfo.processInfo.physicalMemory / 32)))
+    private let memoryLimit: Int
     private let countLimit = 400
     private let placeholders = NSCache<NSString, UIImage>()
     private var memory: [ThumbnailCacheKey: MemoryEntry] = [:]
@@ -31,6 +31,11 @@ final class ThumbnailStore {
     private var memoryWarnings: AnyCancellable?
 
     init() {
+        let bytesPerMiB: UInt64 = 1_048_576
+        let suggestedLimit = ProcessInfo.processInfo.physicalMemory / 32
+        let lowerLimit = 96 * bytesPerMiB
+        let upperLimit = 256 * bytesPerMiB
+        memoryLimit = Int(min(upperLimit, max(lowerLimit, suggestedLimit)))
         placeholders.countLimit = 100
         memoryWarnings = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in
