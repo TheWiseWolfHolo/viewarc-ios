@@ -34,7 +34,7 @@ public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, Cust
     public let supportsDirectStream: Bool
     public let supportsTranscoding: Bool
     let requiresOpening: Bool
-    let isRemote: Bool
+    public let isRemote: Bool
     let videoType: String?
     let transcodingURL: String?
 

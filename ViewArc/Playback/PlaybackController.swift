@@ -257,7 +257,7 @@ final class PlaybackController {
                 player.defaultRate = rate
                 player.play()
             } catch {
-                fail("系统音频当前不可用，可以稍后重试。")
+                fail(itemReachedReady ? .reading : .opening, error: error)
                 return
             }
         }
