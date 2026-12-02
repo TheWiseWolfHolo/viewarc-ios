@@ -11,6 +11,8 @@ import ViewArcCore
 @MainActor
 @Observable
 final class PlaybackController {
+    private enum PanoramaBuffer: String { case nv12 = "NV12", bgra = "BGRA", extended = "RGBA16F" }
+
     let player = AVPlayer()
     private(set) var status: PlaybackStatus = .idle
     private(set) var errorMessage: String?
@@ -19,6 +21,12 @@ final class PlaybackController {
     private var relayEvidence: String?
     private var systemErrors: [PlaybackSystemErrorCode] = []
     private(set) var panoramaPresentation: PanoramaPresentation = .disabled
+    private(set) var manualVRFormat: VRVideoFormat?
+    private var automaticVRFormat = VRVideoFormat(settings: VRSettings())
+    private var nativeVideoReady = false
+    private var nativeVideoTimedOut = false
+    private var videoTrackCount: Int?
+    private var panoramaDiagnostics: PanoramaSurfaceDiagnostics?
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
     private(set) var bufferedPosition: Double = 0
@@ -42,16 +50,26 @@ final class PlaybackController {
         }
     }
 
+    var showsPanoramaSurface: Bool {
+        if case .failed = panoramaPresentation { return false }
+        return vrSettings.usesMetal
+    }
+
+    var videoFormatLabel: String {
+        let format = VRVideoFormat(settings: vrSettings)
+        if manualVRFormat == nil, vrSettings.usesMetal { return "已识别 \(format.title)" }
+        return format.title
+    }
+
+    var nativePictureIssue: String? {
+        guard !showsPanoramaSurface, nativeVideoTimedOut, !nativeVideoReady else { return nil }
+        return videoTrackCount == 0 ? "收到的媒体没有视频轨。" : "系统播放器还没有收到可显示的视频帧。"
+    }
+
     var awaitingFirstVideoFrame: Bool { panoramaPresentation == .waiting }
     var renderingError: String? {
         guard case let .failed(issue) = panoramaPresentation else { return nil }
         return issue.message
-    }
-
-    var mediaRedirectApprovalHost: String? {
-        guard let failure = primaryRelayFailure,
-              case let .redirectApprovalRequired(host) = failure.reason else { return nil }
-        return host
     }
 
     @ObservationIgnored private var currentInput: PlaybackInput?
@@ -74,6 +92,9 @@ final class PlaybackController {
     @ObservationIgnored private var streamDynamicRange = VideoDynamicRange.unknown
     @ObservationIgnored private var displaySupportsEDR = false
     @ObservationIgnored private var frameDeadline = FirstPanoramaFrameDeadline()
+    @ObservationIgnored private var nativeVideoDeadline = FirstPanoramaFrameDeadline()
+    @ObservationIgnored private var outputBuffer: PanoramaBuffer?
+    @ObservationIgnored private var alternateOutput: PanoramaBuffer?
     @ObservationIgnored private var pendingResume: Double?
     @ObservationIgnored private var seeking = false
     @ObservationIgnored private var seekGeneration = 0
@@ -91,7 +112,11 @@ final class PlaybackController {
     func open(_ input: PlaybackInput) async {
         close()
         currentInput = input
-        vrSettings = input.settings
+        automaticVRFormat = VRVideoFormat(settings: input.settings)
+        manualVRFormat = input.manualVRFormat
+        var settings = input.settings
+        (manualVRFormat ?? automaticVRFormat).apply(to: &settings)
+        vrSettings = settings
         if let report = input.report { reporter = PlaybackReportQueue(report: report) }
         await startTransport(input, from: input.resumeSeconds)
     }
@@ -115,6 +140,11 @@ final class PlaybackController {
         relayFailures = []
         relayEvidence = nil
         systemErrors = []
+        nativeVideoReady = false
+        nativeVideoTimedOut = false
+        nativeVideoDeadline.reset()
+        videoTrackCount = nil
+        panoramaDiagnostics = nil
         itemReachedReady = false
         position = resume.isFinite ? max(0, resume) : 0
         duration = 0
@@ -123,7 +153,7 @@ final class PlaybackController {
         resumeAfterInactive = scenePhase == .inactive
         pendingResume = position
         let relay = MediaRelay(authorization: input.authorization, mode: input.route.mode,
-                               approvedMediaRedirectHosts: input.approvedMediaRedirectHosts) { [weak self] failure in
+                               allowsExternalMediaRedirects: input.allowsExternalMediaRedirects) { [weak self] failure in
             Task { @MainActor in
                 guard let self, generation == self.transportGeneration else { return }
                 self.recordRelayFailure(failure)
@@ -135,6 +165,7 @@ final class PlaybackController {
             try Task.checkCancellation()
             guard generation == transportGeneration else { return }
             let item = AVPlayerItem(url: localURL)
+            if vrSettings.usesMetal { synchronizeVideoOutput(on: item) }
             player.replaceCurrentItem(with: item)
             observe(item, generation: generation)
         } catch is CancellationError {
@@ -176,7 +207,8 @@ final class PlaybackController {
                     self.status = .ended
                     self.isPlaying = false
                     self.updateTiming(self.player.currentTime().seconds)
-                    if self.panoramaPresentation == .waiting { self.panoramaPresentation = .failed(.noFrame) }
+                    if self.panoramaPresentation == .waiting { self.finishPanoramaWithFailure(.noFrame) }
+                    if !self.nativeVideoReady { self.nativeVideoTimedOut = true }
                     if self.didReportStart {
                         self.reporter?.send(.stopped(seconds: self.position, tracks: self.currentTrackSelection()))
                     }
@@ -279,9 +311,14 @@ final class PlaybackController {
         let itemDuration = item.duration.seconds
         if itemDuration.isFinite, itemDuration > 0 { duration = itemDuration }
         if !seeking, seconds.isFinite { position = max(0, seconds) }
-        if panoramaPresentation == .waiting,
-           frameDeadline.reached(playhead: seconds, isPlaying: !seeking && scenePhase == .active && player.timeControlStatus == .playing) {
-            panoramaPresentation = .failed(.noFrame)
+        let clockAdvancing = !seeking && scenePhase == .active && player.timeControlStatus == .playing
+        if panoramaPresentation == .waiting, frameDeadline.reached(playhead: seconds, isPlaying: clockAdvancing) {
+            recoverPanorama(.noFrame)
+        }
+        if !nativeVideoReady, !nativeVideoTimedOut,
+           nativeVideoDeadline.reached(playhead: seconds, isPlaying: clockAdvancing) {
+            nativeVideoTimedOut = true
+            if let relay { captureRelayEvidence(from: relay) }
         }
         let containing = item.loadedTimeRanges.lazy.map(\.timeRangeValue).first {
             $0.start.seconds <= seconds && CMTimeRangeGetEnd($0).seconds >= seconds
@@ -376,6 +413,50 @@ final class PlaybackController {
         resetGeneration += 1
     }
 
+    func selectProjection(_ projection: VRProjection) {
+        var format = VRVideoFormat(settings: vrSettings)
+        format.projection = projection
+        if projection == .flat { format.stereo = .mono; format.packing = .automatic }
+        setManualFormat(format)
+    }
+
+    func selectStereo(_ stereo: VRStereoLayout) {
+        var format = VRVideoFormat(settings: vrSettings)
+        format.stereo = stereo
+        format.packing = .automatic
+        setManualFormat(format)
+    }
+
+    func selectPacking(_ packing: StereoPacking) {
+        var format = VRVideoFormat(settings: vrSettings)
+        format.packing = packing
+        setManualFormat(format)
+    }
+
+    func useAutomaticVRFormat() {
+        manualVRFormat = nil
+        applyVRFormat(automaticVRFormat)
+    }
+
+    private func setManualFormat(_ format: VRVideoFormat) {
+        manualVRFormat = format
+        applyVRFormat(format)
+    }
+
+    private func applyVRFormat(_ format: VRVideoFormat) {
+        let prior = VRVideoFormat(settings: vrSettings)
+        var settings = vrSettings
+        format.apply(to: &settings)
+        let manuallyChangedView = prior.projection != format.projection
+        if manuallyChangedView {
+            settings.yaw = 0
+            settings.pitch = 0
+        }
+        vrSettings = settings
+        if manuallyChangedView { resetGeneration += 1 }
+        if settings.usesMetal, prior != format, case .failed = panoramaPresentation { retryPanorama() }
+    }
+
     func setScenePhase(_ phase: ScenePhase) {
         guard phase != scenePhase else { return }
         let prior = scenePhase
@@ -423,10 +504,7 @@ final class PlaybackController {
         if let throttling = relayFailures.last(where: { $0.stage != .subtitle && $0.reason == .upstreamHTTP(429) }) {
             return throttling
         }
-        return relayFailures.last {
-            if case .redirectApprovalRequired = $0.reason { return true }
-            return false
-        } ?? relayFailures.last { $0.stage == .source || $0.stage == .playlist }
+        return relayFailures.last { $0.stage == .source || $0.stage == .playlist }
             ?? relayFailures.last { $0.stage == .segment || $0.stage == .loopback }
     }
 
@@ -440,7 +518,7 @@ final class PlaybackController {
         }
         if failure.stage != .subtitle {
             switch failure.reason {
-            case .redirectApprovalRequired, .upstreamHTTP(429):
+            case .externalRedirectDisabled, .upstreamHTTP(429):
                 fail(itemReachedReady ? .reading : .opening, error: nil)
             default:
                 break
@@ -467,14 +545,18 @@ final class PlaybackController {
         status = .failed
         if let relay {
             relay.stop()
-            let generation = transportGeneration
-            Task { [weak self] in
-                let evidence = await relay.diagnosticEvidence()
-                guard let self, generation == self.transportGeneration else { return }
-                self.relayEvidence = evidence
-            }
+            captureRelayEvidence(from: relay)
         }
         relay = nil
+    }
+
+    private func captureRelayEvidence(from relay: MediaRelay) {
+        let generation = transportGeneration
+        Task { [weak self] in
+            let evidence = await relay.diagnosticEvidence()
+            guard let self, generation == self.transportGeneration else { return }
+            self.relayEvidence = evidence
+        }
     }
 
     private func releaseTransport() {
@@ -526,7 +608,9 @@ final class PlaybackController {
         case .frameDisplayed:
             panoramaPresentation = .displayed
         case let .issue(issue):
-            if issue == .metalUnavailable || videoOutput != nil { panoramaPresentation = .failed(issue) }
+            if issue == .metalUnavailable || videoOutput != nil { recoverPanorama(issue) }
+        case let .diagnostics(details):
+            panoramaDiagnostics = details
         case let .displaySupportsEDR(supportsEDR):
             guard displaySupportsEDR != supportsEDR else { return }
             displaySupportsEDR = supportsEDR
@@ -534,23 +618,60 @@ final class PlaybackController {
         }
     }
 
+    func nativeVideoLayerReady(_ ready: Bool, generation: Int) {
+        guard generation == transportGeneration else { return }
+        if ready {
+            nativeVideoReady = true
+            nativeVideoTimedOut = false
+        }
+    }
+
+    func retryPanorama() {
+        guard vrSettings.usesMetal, case .failed = panoramaPresentation else { return }
+        panoramaPresentation = .waiting
+        synchronizeVideoOutput()
+    }
+
+    private func recoverPanorama(_ issue: PanoramaRenderIssue) {
+        switch issue {
+        case .noFrame, .unsupportedFrame, .texture:
+            if alternateOutput == nil, let outputBuffer {
+                alternateOutput = outputBuffer == .nv12 ? .bgra : .nv12
+                synchronizeVideoOutput()
+                return
+            }
+        case .metalUnavailable, .drawable, .command:
+            break
+        }
+        finishPanoramaWithFailure(issue)
+    }
+
+    private func finishPanoramaWithFailure(_ issue: PanoramaRenderIssue) {
+        if let item = player.currentItem, let videoOutput { item.remove(videoOutput) }
+        resetVideoOutput()
+        detachSubtitleOutput()
+        panoramaPresentation = .failed(issue)
+    }
+
     private func resetVideoOutput() {
         videoOutput = nil
         videoOutputGeneration += 1
+        outputBuffer = nil
+        alternateOutput = nil
         wantsEDR = false
         panoramaPresentation = .disabled
         frameDeadline.reset()
     }
 
-    private func synchronizeVideoOutput() {
-        guard let item = player.currentItem else { return }
+    private func synchronizeVideoOutput(on suppliedItem: AVPlayerItem? = nil) {
+        guard let item = suppliedItem ?? player.currentItem else { return }
         guard vrSettings.usesMetal else {
             if let videoOutput { item.remove(videoOutput) }
             resetVideoOutput()
             detachSubtitleOutput()
             return
         }
-        guard item.status == .readyToPlay else { return }
+        guard showsPanoramaSurface, item.status != .failed else { return }
         let sourceRange = currentInput?.route.source.videoStream?.videoRange?.lowercased() ?? ""
         let sourceRangeType = currentInput?.route.source.videoStream?.videoRangeType?.lowercased() ?? ""
         let sourceIsHDR = sourceRange == "hdr" || sourceRangeType.contains("hdr") || sourceRangeType.contains("hlg") || sourceRangeType.contains("dovi")
@@ -559,10 +680,11 @@ final class PlaybackController {
             isOriginalHDR: sourceIsHDR,
             canUseOriginalMetadata: currentInput?.route.mode != .transcode
         )
-        if videoOutput == nil || extended != wantsEDR {
+        let requestedBuffer = alternateOutput ?? (extended ? .extended : .nv12)
+        if videoOutput == nil || requestedBuffer != outputBuffer {
             if let videoOutput { item.remove(videoOutput) }
             let output: AVPlayerItemVideoOutput
-            if extended {
+            if requestedBuffer == .extended {
                 let colorProperties = [
                     AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
                     AVVideoTransferFunctionKey: AVVideoTransferFunction_Linear,
@@ -572,28 +694,26 @@ final class PlaybackController {
                     AVVideoAllowWideColorKey: true,
                     AVVideoColorPropertiesKey: colorProperties,
                     kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_64RGBAHalf),
-                    kCVPixelBufferMetalCompatibilityKey as String: true
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: String]()
                 ])
             } else {
-                let colorProperties = [
-                    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                    AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
-                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
-                ]
-                output = AVPlayerItemVideoOutput(outputSettings: [
-                    AVVideoAllowWideColorKey: false,
-                    AVVideoColorPropertiesKey: colorProperties,
-                    kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_32BGRA),
-                    kCVPixelBufferMetalCompatibilityKey as String: true
+                let format = requestedBuffer == .nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+                output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: format),
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: String]()
                 ])
             }
             item.add(output)
             videoOutputGeneration += 1
             videoOutput = output
-            wantsEDR = extended
+            outputBuffer = requestedBuffer
+            wantsEDR = requestedBuffer == .extended
             panoramaPresentation = .waiting
             frameDeadline.reset()
-            if !isPlaying, !seeking, scenePhase == .active, position > 0 || didReportStart {
+            if item === player.currentItem, item.status == .readyToPlay, !isPlaying, !seeking,
+               scenePhase == .active, position > 0 || didReportStart {
                 seekInternal(to: position) {}
             }
         }
@@ -643,12 +763,20 @@ final class PlaybackController {
             async let knownHDR = try? item.asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
             let (video, hdr) = await (knownVideo, knownHDR)
             guard let self, !Task.isCancelled, generation == self.transportGeneration else { return }
+            self.videoTrackCount = video?.count
             if let hdr, !hdr.isEmpty {
                 self.streamDynamicRange = .high
             } else if let hdr, hdr.isEmpty, let video, !video.isEmpty {
                 self.streamDynamicRange = .standard
             }
             self.synchronizeVideoOutput()
+            guard let track = video?.first,
+                  let descriptions = try? await track.load(.formatDescriptions), !Task.isCancelled,
+                  generation == self.transportGeneration else { return }
+            let embedded = EmbeddedVRVideoFormat(descriptions: descriptions)
+            self.automaticVRFormat = embedded.refining(self.automaticVRFormat,
+                nameIndicatesUnsupportedProjection: self.currentInput?.nameIndicatesUnsupportedProjection == true)
+            if self.manualVRFormat == nil { self.applyVRFormat(self.automaticVRFormat) }
         }
     }
 
@@ -723,6 +851,10 @@ final class PlaybackController {
             if access.numberOfDroppedVideoFrames >= 0 { lines.append("丢帧 \(access.numberOfDroppedVideoFrames)") }
         }
         if let renderingError { lines.append("全景画面 \(renderingError)") }
+        lines.append("原生画面 \(nativeVideoReady ? "已就绪" : nativeVideoTimedOut ? "未取得首帧" : "等待")")
+        if let videoTrackCount { lines.append("实际视频轨 \(videoTrackCount)") }
+        if let outputBuffer { lines.append("全景请求像素格式 \(outputBuffer.rawValue)") }
+        if let panoramaDiagnostics { lines.append(panoramaDiagnostics.diagnosticLine) }
         if let trackSelectionNotice { lines.append(trackSelectionNotice) }
         return lines.joined(separator: "\n")
     }

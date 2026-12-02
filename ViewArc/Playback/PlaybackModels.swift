@@ -15,7 +15,9 @@ struct PlaybackInput: Sendable {
     var resumeSeconds: Double = 0
     var settings: VRSettings = .init()
     var waitForRequestedNativeTracks = false
-    var approvedMediaRedirectHosts: Set<String> = []
+    var allowsExternalMediaRedirects = true
+    var manualVRFormat: VRVideoFormat?
+    var nameIndicatesUnsupportedProjection = false
     var report: (@Sendable (PlaybackEvent) async -> Void)? = nil
 }
 

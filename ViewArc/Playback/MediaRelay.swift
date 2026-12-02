@@ -10,7 +10,7 @@ final class MediaRelay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.viewarc.media-relay")
     private let authorization: PlaybackAuthorization
     private let mode: PlaybackMode
-    private let approvedMediaRedirectHosts: Set<String>
+    private let allowsExternalMediaRedirects: Bool
     private let onFailure: @Sendable (RelayPlaybackFailure) -> Void
     private let capability = UUID().uuidString.lowercased()
     private var listener: NWListener?
@@ -28,11 +28,11 @@ final class MediaRelay: @unchecked Sendable {
     private var payloadCount = 0
     private var ignoredRanges = 0
 
-    init(authorization: PlaybackAuthorization, mode: PlaybackMode, approvedMediaRedirectHosts: Set<String> = [],
+    init(authorization: PlaybackAuthorization, mode: PlaybackMode, allowsExternalMediaRedirects: Bool = true,
          onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void) {
         self.authorization = authorization
         self.mode = mode
-        self.approvedMediaRedirectHosts = approvedMediaRedirectHosts
+        self.allowsExternalMediaRedirects = allowsExternalMediaRedirects
         self.onFailure = onFailure
     }
 
@@ -197,11 +197,13 @@ final class MediaRelay: @unchecked Sendable {
                 return (url, self.mode == .directPlay && path == self.entryPath)
             },
             authorizeURL: { [weak self] in self?.authorizedURL($0) },
-            authorizeExternalURL: { [authorization, approvedMediaRedirectHosts] url in
+            authorizeExternalURL: { [authorization, allowsExternalMediaRedirects] url, delegatedHost in
                 guard let host = URLComponents(url: authorization.server.url, resolvingAgainstBaseURL: false)?.percentEncodedHost else {
                     return .rejected
                 }
-                return ExternalMediaRedirect.evaluate(url, jellyfinHost: host, approvedHosts: approvedMediaRedirectHosts,
+                return ExternalMediaRedirect.evaluate(url, jellyfinHost: host,
+                                                      allowsExternalMediaRedirects: allowsExternalMediaRedirects,
+                                                      delegatedHost: delegatedHost,
                                                       containsJellyfinCredential: authorization.containsCredential(in:))
             },
             mapHLSURL: { [weak self] url in

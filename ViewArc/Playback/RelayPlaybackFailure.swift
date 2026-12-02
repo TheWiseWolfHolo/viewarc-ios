@@ -83,7 +83,7 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
         case unexpectedContent(UnexpectedContent)
         case redirectRejected(status: Int)
         case redirectLimit(status: Int)
-        case redirectApprovalRequired(host: String)
+        case externalRedirectDisabled
         case externalPlaylist
         case playlist(PlaylistFailure)
         case bufferLimit
@@ -106,7 +106,7 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
             case let .unexpectedContent(content): "服务器返回\(content.rawValue)（HTTP 200）"
             case let .redirectRejected(status): "拒绝不符合播放策略的重定向（HTTP \(status)）"
             case let .redirectLimit(status): "重定向次数超限（HTTP \(status)）"
-            case .redirectApprovalRequired: "外部媒体地址需要用户授权"
+            case .externalRedirectDisabled: "外部媒体跳转已关闭"
             case .externalPlaylist: "外部地址返回了播放列表"
             case let .playlist(reason): reason.rawValue
             case .bufferLimit: "媒体转发超过缓冲上限"
@@ -127,8 +127,8 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
             "播放器无法通过本机连接读取媒体。"
         case .rejectedInitialSource, .redirectRejected, .redirectLimit:
             "播放地址被安全策略拒绝。"
-        case .redirectApprovalRequired:
-            "媒体服务器要求打开另一个地址，授权后可以重试。"
+        case .externalRedirectDisabled:
+            "此服务器的外部媒体跳转已关闭。可在设置中开启后重试。"
         case .externalPlaylist:
             "外部地址返回了播放列表。外部地址仅用于直接播放媒体文件。"
         case let .upstreamHTTP(status) where status == 401 || status == 403:

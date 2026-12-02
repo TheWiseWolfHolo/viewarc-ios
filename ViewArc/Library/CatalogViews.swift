@@ -1,10 +1,23 @@
 import SwiftUI
 import ViewArcCore
 
+@MainActor
 struct HomeView: View {
     let model: AppModel
     let account: JellyfinAccount
-    @State private var home = HomeContent()
+    @State private var home: HomeContent
+    @State private var loadingRevision: Int?
+
+    init(model: AppModel, account: JellyfinAccount) {
+        self.model = model
+        self.account = account
+        let cache = model.catalogCache
+        _home = State(initialValue: HomeContent(
+            libraries: Shelf(items: cache.shelf(.libraries, for: account.profile)?.value),
+            resume: Shelf(items: cache.shelf(.resume, for: account.profile)?.value),
+            recent: Shelf(items: cache.shelf(.recent, for: account.profile)?.value)
+        ))
+    }
 
     var body: some View {
         ScrollView {
@@ -28,29 +41,23 @@ struct HomeView: View {
         }
         .background(ArcPalette.background)
         .task(id: model.libraryRevision) { await reload() }
-        .refreshable { await reload() }
+        .refreshable { await reload(force: true) }
     }
 
     @ViewBuilder
     private func shelf(_ title: String, content: Shelf, ratio: CGFloat, showProgress: Bool = false) -> some View {
-        if case .loaded(let entries) = content, entries.isEmpty, title != "媒体库" {
+        if content.items?.isEmpty == true, content.issue == nil, title != "媒体库" {
             EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 13) {
                 Text(title).font(.title3.weight(.semibold))
                     .accessibilityAddTraits(.isHeader).padding(.horizontal, 20)
-                switch content {
-                case .loading:
-                    ProgressView().accessibilityLabel("正在载入").padding(.horizontal, 20)
-                case .failed(let message):
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text(message).font(.subheadline).foregroundStyle(.secondary)
-                        Button("重试") { Task { await reload() } }
-                    }.padding(.horizontal, 20)
-                case .loaded(let entries):
+                if let entries = content.items {
                     if entries.isEmpty {
-                        Text("此账号暂无可访问的媒体库").font(.subheadline)
-                            .foregroundStyle(.secondary).padding(.horizontal, 20)
+                        if title == "媒体库" {
+                            Text("此账号暂无可访问的媒体库").font(.subheadline)
+                                .foregroundStyle(.secondary).padding(.horizontal, 20)
+                        }
                     } else {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 13) {
@@ -63,46 +70,84 @@ struct HomeView: View {
                             }.padding(.horizontal, 20)
                         }.scrollIndicators(.hidden)
                     }
+                } else if content.issue == nil {
+                    ProgressView().accessibilityLabel("正在载入").padding(.horizontal, 20)
+                }
+                if let issue = content.issue {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(issue).font(.subheadline).foregroundStyle(.secondary)
+                        Button("重试") { Task { await reload() } }
+                    }.padding(.horizontal, 20)
                 }
             }
         }
     }
 
-    private func reload() async {
-        async let libraries = fetch { try await model.client.libraries(for: account) }
-        async let resume = fetch { try await model.client.resume(for: account) }
-        async let recent = fetch { try await model.client.recent(for: account) }
+    private func reload(force: Bool = false) async {
+        let revision = model.libraryRevision
+        guard loadingRevision != revision, model.isCurrent(account), !Task.isCancelled else { return }
+        loadingRevision = revision
+        defer { if loadingRevision == revision { loadingRevision = nil } }
+        async let libraries = fetch(.libraries, previous: home.libraries, force: force, revision: revision) {
+            try await model.client.libraries(for: account)
+        }
+        async let resume = fetch(.resume, previous: home.resume, force: force, revision: revision) {
+            try await model.client.resume(for: account)
+        }
+        async let recent = fetch(.recent, previous: home.recent, force: force, revision: revision) {
+            try await model.client.recent(for: account)
+        }
         let fresh = await HomeContent(libraries: libraries, resume: resume, recent: recent)
-        if !Task.isCancelled { home = fresh }
+        if !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) { home = fresh }
     }
 
-    private func fetch(_ load: () async throws -> [MediaItem]) async -> Shelf {
+    private func fetch(_ shelf: CatalogSnapshotCache.Shelf, previous: Shelf, force: Bool, revision: Int,
+                       _ load: () async throws -> [MediaItem]) async -> Shelf {
+        let cached = model.catalogCache.shelf(shelf, for: account.profile)
+        if !force, previous.issue == nil, let cached, cached.isFresh { return Shelf(items: cached.value) }
         do {
-            return .loaded(try await load())
+            let entries = try await load()
+            try Task.checkCancellation()
+            guard model.libraryRevision == revision, model.isCurrent(account) else { return previous }
+            model.catalogCache.storeShelf(entries, shelf, for: account.profile)
+            return Shelf(items: entries)
         } catch {
+            guard !Task.isCancelled, model.libraryRevision == revision, model.isCurrent(account) else { return previous }
             model.handle(error, account: account)
-            return .failed(arcMessage(error))
+            return Shelf(items: previous.items ?? cached?.value, issue: arcMessage(error))
         }
     }
 
-    private enum Shelf { case loading, loaded([MediaItem]), failed(String) }
+    private struct Shelf: Sendable {
+        var items: [MediaItem]?
+        var issue: String?
+    }
+
     private struct HomeContent {
-        var libraries = Shelf.loading
-        var resume = Shelf.loading
-        var recent = Shelf.loading
+        var libraries: Shelf
+        var resume: Shelf
+        var recent: Shelf
     }
 }
 
+@MainActor
 struct LibrariesView: View {
     let model: AppModel
     let account: JellyfinAccount
     @State private var libraries: [MediaItem]?
     @State private var issue: String?
+    @State private var loading = false
     @State private var selection: LibraryRoot?
     @State private var detailPath: [MediaItem] = []
     @State private var compactColumn: NavigationSplitViewColumn = .sidebar
 
     private enum LibraryRoot: Hashable { case library(String), search }
+
+    init(model: AppModel, account: JellyfinAccount) {
+        self.model = model
+        self.account = account
+        _libraries = State(initialValue: model.catalogCache.shelf(.libraries, for: account.profile)?.value)
+    }
 
     var body: some View {
         NavigationSplitView(preferredCompactColumn: $compactColumn) {
@@ -119,16 +164,12 @@ struct LibrariesView: View {
             }
         }
         .onChange(of: selection) { _, _ in detailPath.removeAll() }
-        .task {
-            if libraries == nil { await load() }
-        }
+        .task { await load() }
     }
 
     @ViewBuilder private var sidebar: some View {
         Group {
-            if let issue {
-                LoadProblem(message: issue) { Task { await load() } }
-            } else if let libraries {
+            if let libraries {
                 List(selection: $selection) {
                     Section {
                         ForEach(libraries, id: \.id) { item in
@@ -143,7 +184,14 @@ struct LibrariesView: View {
                     if libraries.isEmpty {
                         Text("此账号暂无可访问的媒体库").foregroundStyle(.secondary)
                     }
-                }.listStyle(.sidebar).refreshable { await load() }
+                    if let issue {
+                        Section {
+                            Button("重试") { Task { await load(force: true) } }
+                        } footer: { Text(issue) }
+                    }
+                }.listStyle(.sidebar).refreshable { await load(force: true) }
+            } else if let issue {
+                LoadProblem(message: issue) { Task { await load(force: true) } }
             } else {
                 ProgressView("正在载入媒体库")
             }
@@ -165,13 +213,26 @@ struct LibrariesView: View {
         }
     }
 
-    private func load() async {
+    private func load(force: Bool = false) async {
+        guard !loading, model.isCurrent(account), !Task.isCancelled else { return }
+        if let cached = model.catalogCache.shelf(.libraries, for: account.profile) {
+            libraries = cached.value
+            if cached.isFresh, !force {
+                issue = nil
+                return
+            }
+        }
+        loading = true
+        defer { loading = false }
         issue = nil
         do {
             let entries = try await model.client.libraries(for: account)
             try Task.checkCancellation()
+            guard model.isCurrent(account) else { return }
             libraries = entries
+            model.catalogCache.storeShelf(entries, .libraries, for: account.profile)
         } catch where !Task.isCancelled {
+            guard model.isCurrent(account) else { return }
             model.handle(error, account: account)
             issue = arcMessage(error)
         } catch {}

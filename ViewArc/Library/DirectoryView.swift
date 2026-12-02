@@ -20,8 +20,26 @@ struct DirectoryView: View {
     @State private var initial = true
     @State private var context: LoadContext?
     @State private var loadedContext: LoadContext?
+    @State private var retryFirstPage = false
     @State private var visibleItemID: String?
     @State private var generation = UUID()
+
+    init(model: AppModel, account: JellyfinAccount, folder: MediaItem?) {
+        self.model = model
+        self.account = account
+        self.folder = folder
+        let initialContext = LoadContext(query: "", sort: .nameAscending)
+        if let folder, let cached = model.catalogCache.directory(
+            for: account.profile, parentID: folder.id, query: initialContext.query, sort: initialContext.sort
+        ) {
+            _context = State(initialValue: initialContext)
+            _items = State(initialValue: cached.value.items)
+            _seen = State(initialValue: Set(cached.value.items.map(\.id)))
+            _offset = State(initialValue: cached.value.offset)
+            _invalidItemCount = State(initialValue: cached.value.invalidItemCount)
+            _initial = State(initialValue: false)
+        }
+    }
 
     var body: some View {
         Group {
@@ -30,12 +48,19 @@ struct DirectoryView: View {
             } else if initial || context != currentContext {
                 ProgressView("正在载入…")
             } else if items.isEmpty, let issue {
-                LoadProblem(message: issue) { Task { await reload(currentContext) } }
+                LoadProblem(message: issue) { Task { await reload(currentContext, force: true) } }
             } else if items.isEmpty, offset == nil {
-                ContentUnavailableView(
-                    invalidItemCount > 0 ? "返回的条目无法识别" : (currentContext.query.isEmpty ? "空目录" : "没有匹配结果"),
-                    systemImage: invalidItemCount > 0 ? "exclamationmark.circle" : (currentContext.query.isEmpty ? "folder" : "magnifyingglass")
-                )
+                ContentUnavailableView {
+                    Label(
+                        invalidItemCount > 0 ? "返回的条目无法识别" : (currentContext.query.isEmpty ? "空目录" : "没有匹配结果"),
+                        systemImage: invalidItemCount > 0 ? "exclamationmark.circle" : (currentContext.query.isEmpty ? "folder" : "magnifyingglass")
+                    )
+                } description: {
+                    EmptyView()
+                } actions: {
+                    Button("刷新") { Task { await reload(currentContext, force: true) } }
+                        .disabled(awaiting)
+                }
             } else {
                 collection
             }
@@ -69,7 +94,7 @@ struct DirectoryView: View {
             let requested = currentContext
             guard folder != nil || !requested.query.isEmpty else { return }
             guard loadedContext != requested || context != requested else { return }
-            if !requested.query.isEmpty {
+            if !requested.query.isEmpty, snapshot(for: requested) == nil {
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
             }
             await reload(requested)
@@ -103,7 +128,7 @@ struct DirectoryView: View {
         .contentMargins(.horizontal, 18)
         .safeAreaPadding(.bottom, 16)
         .scrollPosition(id: $visibleItemID, anchor: .top)
-        .refreshable { await reload(currentContext) }
+        .refreshable { await reload(currentContext, force: true) }
     }
 
     private var columns: [GridItem] {
@@ -115,7 +140,9 @@ struct DirectoryView: View {
         if let issue {
             VStack(spacing: 8) {
                 Text(issue).font(.footnote).foregroundStyle(.secondary)
-                Button("重试此页") { Task { await loadPage(generation: generation) } }
+                Button(retryFirstPage ? "重新刷新" : "重试此页") {
+                    Task { await loadPage(generation: generation, replacing: retryFirstPage) }
+                }
             }
             .frame(maxWidth: .infinity).padding(.vertical, 12)
         } else if let offset {
@@ -134,30 +161,43 @@ struct DirectoryView: View {
     }
 
     private var currentContext: LoadContext {
-        LoadContext(query: query.trimmingCharacters(in: .whitespacesAndNewlines), sort: sort)
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LoadContext(query: term, sort: term.isEmpty ? sort : .nameAscending)
     }
 
-    private func reload(_ requested: LoadContext) async {
-        guard requested == currentContext, !Task.isCancelled else { return }
+    private func snapshot(for requested: LoadContext) -> CatalogSnapshot<CatalogSnapshotCache.Directory>? {
+        model.catalogCache.directory(for: account.profile, parentID: folder?.id,
+                                     query: requested.query, sort: requested.sort)
+    }
+
+    private func reload(_ requested: LoadContext, force: Bool = false) async {
+        guard requested == currentContext, model.isCurrent(account), !Task.isCancelled else { return }
+        if context == requested, awaiting, !force { return }
+        let cached = snapshot(for: requested)
         let requestID = UUID()
         generation = requestID
         if context != requested {
-            items = []
+            items = cached?.value.items ?? []
+            seen = Set(items.map(\.id))
+            offset = if let cached { cached.value.offset } else { 0 }
+            invalidItemCount = cached?.value.invalidItemCount ?? 0
             loadedContext = nil
             visibleItemID = nil
         }
         context = requested
-        seen = []
-        invalidItemCount = 0
-        offset = 0
         issue = nil
         awaiting = false
-        await loadPage(generation: requestID)
+        initial = cached == nil && loadedContext == nil
+        if !force, cached?.isFresh == true {
+            loadedContext = requested
+            return
+        }
+        await loadPage(generation: requestID, replacing: true)
     }
 
-    private func loadPage(generation requestID: UUID) async {
+    private func loadPage(generation requestID: UUID, replacing: Bool = false) async {
         guard requestID == generation, let context, context == currentContext,
-              let offset, !awaiting, !Task.isCancelled else { return }
+              let offset = replacing ? 0 : offset, !awaiting, model.isCurrent(account), !Task.isCancelled else { return }
         awaiting = true
         issue = nil
         defer {
@@ -176,17 +216,23 @@ struct DirectoryView: View {
                 limit: 200
             )
             try Task.checkCancellation()
-            guard generation == requestID, context == currentContext else { return }
+            guard generation == requestID, context == currentContext, model.isCurrent(account) else { return }
             if offset == 0 {
                 items = []
+                seen = []
+                invalidItemCount = 0
                 loadedContext = context
             }
             for item in page.items where seen.insert(item.id).inserted { items.append(item) }
             invalidItemCount += page.invalidItemCount
             self.offset = page.nextOffset
+            model.catalogCache.storeDirectory(.init(items: items, offset: page.nextOffset, invalidItemCount: invalidItemCount),
+                                              for: account.profile, parentID: folder?.id,
+                                              query: context.query, sort: context.sort)
         } catch where !Task.isCancelled {
-            guard generation == requestID, context == currentContext else { return }
+            guard generation == requestID, context == currentContext, model.isCurrent(account) else { return }
             model.handle(error, account: account)
+            retryFirstPage = offset == 0
             issue = arcMessage(error)
         } catch {}
     }

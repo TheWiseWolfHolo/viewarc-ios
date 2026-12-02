@@ -3,13 +3,14 @@ import Foundation
 enum ExternalMediaRedirect {
     enum Decision: Equatable {
         case rejected
-        case approvalRequired(String)
-        case allowed(URL)
+        case disabled
+        case allowed(url: URL, host: String)
     }
 
     enum BodyKind: Equatable { case needsMore, media, playlist }
 
-    static func evaluate(_ url: URL, jellyfinHost: String, approvedHosts: Set<String>,
+    static func evaluate(_ url: URL, jellyfinHost: String, allowsExternalMediaRedirects: Bool = true,
+                         delegatedHost: String? = nil,
                          containsJellyfinCredential: (URL) -> Bool) -> Decision {
         let normalizedJellyfinHost = jellyfinHost.hasSuffix(".") ? String(jellyfinHost.dropLast()) : jellyfinHost
         guard url.absoluteString.utf8.count <= 16_384,
@@ -18,6 +19,7 @@ enum ExternalMediaRedirect {
               parts.user == nil, parts.password == nil, parts.fragment == nil,
               let rawHost = parts.percentEncodedHost, let host = publicHost(rawHost),
               host.caseInsensitiveCompare(normalizedJellyfinHost) != .orderedSame,
+              delegatedHost == nil || delegatedHost == host,
               !["m3u8", "m3u"].contains(url.pathExtension.lowercased()),
               !containsJellyfinCredential(url) else { return .rejected }
 
@@ -31,8 +33,9 @@ enum ExternalMediaRedirect {
             return .rejected
         }
 
-        // The URL itself is unchanged so signed paths and query parameters reach the approved origin intact.
-        return approvedHosts.contains(host) ? .allowed(url) : .approvalRequired(host)
+        guard allowsExternalMediaRedirects else { return .disabled }
+        // Keep the URL unchanged so the signed path and query reach the delegated host intact.
+        return .allowed(url: url, host: host)
     }
 
     static func request(to url: URL, method: String, byteRange: String?) -> URLRequest {

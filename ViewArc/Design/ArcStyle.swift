@@ -1,4 +1,3 @@
-import ImageIO
 import SwiftUI
 import UIKit
 import ViewArcCore
@@ -46,41 +45,60 @@ func arcMessage(_ error: JellyfinError) -> String {
 @MainActor
 final class ThumbnailStore {
     private let cache = NSCache<NSString, UIImage>()
+    private let disk = ThumbnailDiskCache()
     private var generation = 0
+    private var pendingClear: Task<Bool, Never>?
 
     init() {
         cache.countLimit = 180
         cache.totalCostLimit = 40 * 1024 * 1024
     }
 
-    func clear() {
+    @discardableResult
+    func clear() -> Task<Bool, Never> {
         generation += 1
         cache.removeAllObjects()
+        let generation = generation
+        let previous = pendingClear
+        let clear = Task { [disk] in
+            _ = await previous?.value
+            return await disk.clear(through: generation)
+        }
+        pendingClear = clear
+        return clear
     }
 
     func image(client: JellyfinClient, account: JellyfinAccount, item: MediaItem, width: Int) async throws -> UIImage {
-        let key = "\(account.profile.id)/\(item.id)/\(width)" as NSString
-        if let image = cache.object(forKey: key) { return image }
+        try Task.checkCancellation()
+        let width = min(max(width, 32), 1_024)
+        let key = ThumbnailCacheKey(accountID: account.profile.id, itemID: item.id, width: width, artworkIdentity: item.primaryImageTag)
+        let memoryKey = key.digest as NSString
+        if let image = cache.object(forKey: memoryKey) { return image }
         let fetchedFor = generation
+        _ = await pendingClear?.value
+        try Task.checkCancellation()
+        guard fetchedFor == generation else { throw CancellationError() }
+        if let image = await disk.image(for: key, width: width, generation: fetchedFor) {
+            try Task.checkCancellation()
+            guard fetchedFor == generation else { throw CancellationError() }
+            return remember(image, for: memoryKey)
+        }
+        try Task.checkCancellation()
+        guard fetchedFor == generation else { throw CancellationError() }
         let data = try await client.thumbnail(for: account, item: item, width: width)
         try Task.checkCancellation()
-        let image = await Self.downsample(data, maxPixelSize: width)
+        guard fetchedFor == generation else { throw CancellationError() }
+        let image = await disk.decodeAndStore(data, for: key, width: width, generation: fetchedFor)
         try Task.checkCancellation()
         guard fetchedFor == generation else { throw CancellationError() }
         guard let image else { throw JellyfinError.invalidResponse }
+        return remember(image, for: memoryKey)
+    }
+
+    private func remember(_ image: CGImage, for key: NSString) -> UIImage {
         let result = UIImage(cgImage: image)
         cache.setObject(result, forKey: key, cost: image.bytesPerRow * image.height)
         return result
-    }
-
-    private nonisolated static func downsample(_ data: Data, maxPixelSize: Int) async -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ] as CFDictionary)
     }
 }
 
@@ -110,7 +128,7 @@ struct MediaArtwork: View {
         .aspectRatio(ratio, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityHidden(true)
-        .task(id: "\(account.profile.id)/\(item.id)/\(width)") {
+        .task(id: ThumbnailCacheKey(accountID: account.profile.id, itemID: item.id, width: width, artworkIdentity: item.primaryImageTag)) {
             image = nil
             guard item.hasPrimaryImage else { return }
             do {

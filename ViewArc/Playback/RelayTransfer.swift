@@ -15,7 +15,7 @@ final class RelayTransfer: @unchecked Sendable {
     private let host: String
     private let resolvePath: (String) -> (url: URL, allowsExternalRedirect: Bool)?
     private let authorizeURL: (URL) -> URL?
-    private let authorizeExternalURL: (URL) -> ExternalMediaRedirect.Decision
+    private let authorizeExternalURL: (URL, String?) -> ExternalMediaRedirect.Decision
     private let mapHLSURL: (URL) throws -> URL
     private let allowHLSVariant: (URL) -> Bool
     private let authorizationHeader: String
@@ -40,7 +40,8 @@ final class RelayTransfer: @unchecked Sendable {
     private var reportedPayload = false
     private var unexpectedContent = false
     private var allowsExternalRedirect = false
-    private var usesAnonymousSession = false
+    private var delegatedMediaHost: String?
+    private var usesAnonymousSession: Bool { delegatedMediaHost != nil }
     private var pendingAnonymousHeader: (status: Int, headers: [String: String])?
     private var anonymousPrefix = Data()
     private let playlistLimit = 8 * 1024 * 1024
@@ -52,7 +53,7 @@ final class RelayTransfer: @unchecked Sendable {
         host: String,
         resolvePath: @escaping (String) -> (url: URL, allowsExternalRedirect: Bool)?,
         authorizeURL: @escaping (URL) -> URL?,
-        authorizeExternalURL: @escaping (URL) -> ExternalMediaRedirect.Decision,
+        authorizeExternalURL: @escaping (URL, String?) -> ExternalMediaRedirect.Decision,
         mapHLSURL: @escaping (URL) throws -> URL,
         allowHLSVariant: @escaping (URL) -> Bool,
         authorizationHeader: String,
@@ -203,14 +204,14 @@ final class RelayTransfer: @unchecked Sendable {
             return .sameOrigin(makeRequest(url))
         }
         guard allowsExternalRedirect else { return rejectRedirect(.redirectRejected(status: status)) }
-        switch authorizeExternalURL(candidate) {
+        switch authorizeExternalURL(candidate, delegatedMediaHost) {
         case .rejected:
             return rejectRedirect(.redirectRejected(status: status))
-        case let .approvalRequired(host):
-            return rejectRedirect(.redirectApprovalRequired(host: host))
-        case let .allowed(url):
+        case .disabled:
+            return rejectRedirect(.externalRedirectDisabled)
+        case let .allowed(url, host):
             redirects += 1
-            usesAnonymousSession = true
+            delegatedMediaHost = host
             return .anonymous(ExternalMediaRedirect.request(to: url, method: method, byteRange: byteRange))
         }
     }
@@ -298,8 +299,8 @@ final class RelayTransfer: @unchecked Sendable {
     }
 
     private func permitsResponse(from url: URL) -> Bool {
-        if usesAnonymousSession {
-            if case .allowed = authorizeExternalURL(url) { return true }
+        if let delegatedMediaHost {
+            if case .allowed = authorizeExternalURL(url, delegatedMediaHost) { return true }
             return false
         }
         return authorizeURL(url) != nil

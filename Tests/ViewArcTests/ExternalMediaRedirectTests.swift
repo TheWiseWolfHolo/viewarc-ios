@@ -5,17 +5,21 @@ import XCTest
 final class ExternalMediaRedirectTests: XCTestCase {
     private let jellyfin = "jellyfin.media.example.net"
 
-    func testExternalRedirectRequiresExactHostAndPreservesTheSignedURL() throws {
+    func testExternalRedirectIsAllowedByDefaultAndPreservesTheSignedURL() throws {
         let signed = try XCTUnwrap(URL(string: "https://Assets.Example.net:443/a%2Fb.mp4?ApiKey=cdn-key&token=a%2Bb%2Fc&sign=%252F"))
-        XCTAssertEqual(decision(for: signed, approved: []), .approvalRequired("assets.example.net"))
-        XCTAssertEqual(decision(for: signed, approved: ["example.net", "*.example.net"]), .approvalRequired("assets.example.net"))
-        guard case let .allowed(allowed) = decision(for: signed, approved: ["assets.example.net"]) else {
-            return XCTFail("Expected the exact-host grant to permit this redirect")
+        guard case let .allowed(allowed, host) = ExternalMediaRedirect.evaluate(signed, jellyfinHost: jellyfin, containsJellyfinCredential: { _ in false }) else {
+            return XCTFail("Expected the configured server to delegate this redirect by default")
         }
         XCTAssertEqual(allowed.absoluteString, signed.absoluteString)
+        XCTAssertEqual(host, "assets.example.net")
     }
 
-    func testApprovedHostCannotOverridePublicHTTPSAndCredentialRequirements() throws {
+    func testServerSettingCanDisableAnOtherwiseEligibleRedirect() throws {
+        let link = try XCTUnwrap(URL(string: "https://assets.example.net/video.mp4?signature=fixture"))
+        XCTAssertEqual(decision(for: link, enabled: false), .disabled)
+    }
+
+    func testRedirectMaintainsHTTPSAndCredentialRequirements() throws {
         let cases = [
             "http://assets.example.net/a.mp4",
             "https://assets.example.net:444/a.mp4",
@@ -33,17 +37,26 @@ final class ExternalMediaRedirectTests: XCTestCase {
         ]
         for value in cases {
             let url = try XCTUnwrap(URL(string: value))
-            XCTAssertEqual(decision(for: url, approved: ["assets.example.net", "files.internal", "files.test", "127.0.0.1"]), .rejected)
+            XCTAssertEqual(decision(for: url), .rejected)
+            XCTAssertEqual(decision(for: url, enabled: false), .rejected)
         }
         let signed = try XCTUnwrap(URL(string: "https://assets.example.net/a.mp4?token=fixture"))
-        XCTAssertEqual(ExternalMediaRedirect.evaluate(signed, jellyfinHost: jellyfin, approvedHosts: ["assets.example.net"]) { _ in true },
+        XCTAssertEqual(ExternalMediaRedirect.evaluate(signed, jellyfinHost: jellyfin) { _ in true },
                        .rejected)
+    }
+
+    func testOnlyTheConfiguredServerCanDelegateADifferentHost() throws {
+        let same = try XCTUnwrap(URL(string: "https://ASSETS.example.net/next.mp4"))
+        let different = try XCTUnwrap(URL(string: "https://other.example.net/next.mp4"))
+        XCTAssertEqual(decision(for: same, delegatedHost: "assets.example.net"), .allowed(url: same, host: "assets.example.net"))
+        XCTAssertEqual(decision(for: different, delegatedHost: "assets.example.net"), .rejected)
+        XCTAssertEqual(decision(for: different), .allowed(url: different, host: "other.example.net"))
     }
 
     func testForeignChainCannotReturnToTheConfiguredJellyfinHost() throws {
         let link = try XCTUnwrap(URL(string: "https://Jellyfin.Media.Example.Net/outside-proxy-prefix/a.mp4"))
-        XCTAssertEqual(decision(for: link, approved: [jellyfin]), .rejected)
-        XCTAssertEqual(ExternalMediaRedirect.evaluate(link, jellyfinHost: jellyfin + ".", approvedHosts: [jellyfin]) { _ in false },
+        XCTAssertEqual(decision(for: link, delegatedHost: "assets.example.net"), .rejected)
+        XCTAssertEqual(ExternalMediaRedirect.evaluate(link, jellyfinHost: jellyfin + ".") { _ in false },
                        .rejected)
     }
 
@@ -71,16 +84,15 @@ final class ExternalMediaRedirectTests: XCTestCase {
         XCTAssertEqual(ExternalMediaRedirect.probeBody(Data([0x00, 0x00, 0x00, 0x20]), isComplete: false), .media)
     }
 
-    func testApprovalDiagnosticDoesNotDiscloseTheRequestedHost() {
-        let host = "private-cdn.example.net"
-        let failure = RelayPlaybackFailure(stage: .source, reason: .redirectApprovalRequired(host: host))
-        XCTAssertFalse(failure.diagnosticLine.contains(host))
-        XCTAssertFalse(failure.message.contains(host))
-        XCTAssertFalse(String(reflecting: failure.reason).contains(host))
+    func testDisabledDiagnosticDoesNotCarryATargetAddress() {
+        let failure = RelayPlaybackFailure(stage: .source, reason: .externalRedirectDisabled)
+        XCTAssertEqual(failure.diagnosticLine, "媒体流 · 外部媒体跳转已关闭")
+        XCTAssertTrue(failure.message.contains("已关闭"))
         XCTAssertEqual(Mirror(reflecting: failure.reason).children.count, 0)
     }
 
-    private func decision(for url: URL, approved: Set<String>) -> ExternalMediaRedirect.Decision {
-        ExternalMediaRedirect.evaluate(url, jellyfinHost: jellyfin, approvedHosts: approved) { _ in false }
+    private func decision(for url: URL, enabled: Bool = true, delegatedHost: String? = nil) -> ExternalMediaRedirect.Decision {
+        ExternalMediaRedirect.evaluate(url, jellyfinHost: jellyfin, allowsExternalMediaRedirects: enabled,
+                                       delegatedHost: delegatedHost) { _ in false }
     }
 }

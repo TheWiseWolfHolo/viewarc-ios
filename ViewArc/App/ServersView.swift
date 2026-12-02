@@ -242,7 +242,8 @@ struct SettingsView: View {
     let addAccount: () -> Void
     @State private var toRemove: AccountProfile?
     @State private var pendingHTTP: AccountProfile?
-    @State private var cacheCleared = false
+    @State private var clearingCache = false
+    @State private var cacheClearResult: Bool?
 
     var body: some View {
         List {
@@ -275,30 +276,32 @@ struct SettingsView: View {
             }
             Section("存储与隐私") {
                 Button("清除图片缓存", systemImage: "photo") {
-                    model.thumbnails.clear()
-                    cacheCleared = true
+                    clearingCache = true
+                    let operation = model.thumbnails.clear()
+                    Task {
+                        cacheClearResult = await operation.value
+                        clearingCache = false
+                    }
                 }
+                .disabled(clearingCache)
                 NavigationLink("隐私") {
                     List {
                         Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
-                        Label("媒体从已配置的服务器或已授权的跳转主机读取", systemImage: "server.rack")
+                        Label("Jellyfin 凭据仅发送给已配置的服务器", systemImage: "server.rack")
                         Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
                     }.navigationTitle("隐私")
                 }
             }
             if let server = model.active?.profile.server {
-                let hosts = model.approvedMediaRedirectHosts(for: server).sorted()
-                if !hosts.isEmpty {
-                    Section("已授权的媒体跳转") {
-                        ForEach(hosts, id: \.self) { host in
-                            LabeledContent {
-                                Button("撤销", role: .destructive) { model.removeMediaRedirectHost(host, for: server) }
-                                    .accessibilityLabel("撤销 \(host) 的媒体跳转授权")
-                            } label: {
-                                Text(host).font(.subheadline.monospaced())
-                            }
-                        }
-                    }
+                Section {
+                    Toggle("允许外部媒体直放", isOn: Binding(
+                        get: { model.allowsExternalMediaRedirects(for: server) },
+                        set: { model.setAllowsExternalMediaRedirects($0, for: server) }
+                    ))
+                } header: {
+                    Text("当前服务器")
+                } footer: {
+                    Text("直放时可跟随 Jellyfin 提供的外部 HTTPS 媒体地址。Jellyfin 凭据只发送给当前服务器。")
                 }
             }
             Section("播放诊断") {
@@ -315,7 +318,9 @@ struct SettingsView: View {
             model.allowHTTP(to: profile.server)
             model.select(profile)
         }
-        .alert("图片缓存已清除", isPresented: $cacheCleared) { Button("好", role: .cancel) {} }
+        .alert(cacheClearResult == false ? "未能清除图片缓存" : "图片缓存已清除", isPresented: Binding(
+            get: { cacheClearResult != nil }, set: { if !$0 { cacheClearResult = nil } }
+        )) { Button("好", role: .cancel) {} }
         .confirmationDialog("移除此账号？", isPresented: .init(
             get: { toRemove != nil }, set: { if !$0 { toRemove = nil } }
         ), titleVisibility: .visible) {

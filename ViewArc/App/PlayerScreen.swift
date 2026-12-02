@@ -16,7 +16,6 @@ struct PlayerScreen: View {
     @State private var controlsRevision = 0
     @State private var options = false
     @State private var draggedPosition: Double?
-    @State private var redirectHostToApprove: String?
     @FocusState private var keyboardControls: Bool
 
     var body: some View {
@@ -35,13 +34,16 @@ struct PlayerScreen: View {
             } else if controller.isPlaying, controller.awaitingFirstVideoFrame {
                 ProgressView().tint(.white).accessibilityLabel("正在准备全景画面")
             }
-            if let error = controller.renderingError, controller.status != .failed {
+            if controller.status != .failed, let error = controller.renderingError ?? controller.nativePictureIssue {
                 VStack(spacing: 10) {
                     Label(error, systemImage: "exclamationmark.circle")
-                    Button("切回普通播放") {
-                        controller.vrSettings.projection = .flat
-                        controller.vrSettings.stereo = .mono
+                    if let issue = controller.nativePictureIssue, controller.renderingError != nil {
+                        Text(issue).font(.footnote)
                     }
+                    if controller.renderingError != nil, controller.status != .ended {
+                        Button("重试全景", action: controller.retryPanorama)
+                    }
+                    ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
                 }
                 .padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
@@ -94,13 +96,19 @@ struct PlayerScreen: View {
         .onChange(of: controller.trackSelectionNotice) { _, notice in
             if notice != nil { setControls(true) }
         }
+        .onChange(of: controller.manualVRFormat) { _, format in
+            VRVideoFormatPreferences.save(format, for: presentation.formatKey)
+        }
         .task(id: controller.vrSettings) {
             let settings = controller.vrSettings
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
             if controller.status != .idle { VRPreferences.save(settings, for: presentation.mediaKey) }
         }
         .onDisappear {
-            if controller.status != .idle { VRPreferences.save(controller.vrSettings, for: presentation.mediaKey) }
+            if controller.status != .idle {
+                VRPreferences.save(controller.vrSettings, for: presentation.mediaKey)
+                VRVideoFormatPreferences.save(controller.manualVRFormat, for: presentation.formatKey)
+            }
             model.latestPlaybackDiagnostic = diagnosticText
             controller.close()
         }
@@ -111,17 +119,6 @@ struct PlayerScreen: View {
             NavigationStack { settings }
                 .presentationDetents([.medium, .large])
         }
-        .alert("允许原片跳转？", isPresented: Binding(
-            get: { redirectHostToApprove != nil }, set: { if !$0 { redirectHostToApprove = nil } }
-        ), presenting: redirectHostToApprove) { host in
-            Button("允许并重试") {
-                model.allowMediaRedirectHost(host, for: presentation.input.authorization.server)
-                retry(from: controller.position)
-            }
-            Button("取消", role: .cancel) {}
-        } message: { host in
-            Text("Jellyfin 请求改从 \(host) 读取原片。允许后只向这个主机发送媒体请求，Jellyfin 的登录凭据留在原服务器。你可以在设置里撤销授权。")
-        }
     }
 
     private var header: some View {
@@ -129,22 +126,29 @@ struct PlayerScreen: View {
             control("关闭播放", symbol: "xmark") { dismiss() }
             VStack(alignment: .leading, spacing: 3) {
                 Text(presentation.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(presentation.input.route.mode.displayName)
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("\(presentation.input.route.mode.displayName) · \(controller.videoFormatLabel)")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 6)
             Menu {
+                Button { controller.useAutomaticVRFormat() } label: {
+                    if controller.manualVRFormat == nil { Label("自动识别", systemImage: "checkmark") }
+                    else { Text("自动识别") }
+                }
+                Divider()
                 ForEach(VRProjection.allCases) { projection in
                     Button {
-                        controller.vrSettings.projection = projection
-                        controller.resetView()
+                        controller.selectProjection(projection)
                     } label: {
-                        if controller.vrSettings.projection == projection {
+                        if controller.manualVRFormat != nil, controller.vrSettings.projection == projection {
                             Label(projection.title, systemImage: "checkmark")
                         } else {
                             Text(projection.title)
                         }
                     }
+                }
+                if controller.vrSettings.projection != .flat {
+                    Button("重置视角", systemImage: "scope") { controller.resetView() }
                 }
             } label: {
                 Label("切换投影", systemImage: "viewfinder").labelStyle(.iconOnly)
@@ -214,13 +218,9 @@ struct PlayerScreen: View {
             if let error = controller.errorMessage {
                 Text(error).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            if let host = controller.mediaRedirectApprovalHost {
-                Button("授权媒体跳转") { redirectHostToApprove = host }.buttonStyle(.borderedProminent)
-            } else {
-                Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
-            }
+            Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
             ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
-            if controller.mediaRedirectApprovalHost == nil, presentation.input.route.mode != .transcode {
+            if presentation.input.route.mode != .transcode {
                 Button("返回查看兼容选项") {
                     onCompatibility(controller.position, controller.currentTrackSelection())
                     dismiss()
@@ -235,14 +235,21 @@ struct PlayerScreen: View {
         @Bindable var controller = controller
         return Form {
             Section("画面") {
-                Picker("投影", selection: $controller.vrSettings.projection) {
-                    ForEach(VRProjection.allCases) { Text($0.title).tag($0) }
+                Picker("投影", selection: Binding(
+                    get: { controller.manualVRFormat?.projection },
+                    set: { value in
+                        if let value { controller.selectProjection(value) }
+                        else { controller.useAutomaticVRFormat() }
+                    }
+                )) {
+                    Text("自动识别").tag(nil as VRProjection?)
+                    ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
                 }
-                Picker("立体布局", selection: $controller.vrSettings.stereo) {
+                Picker("立体布局", selection: Binding(get: { controller.vrSettings.stereo }, set: controller.selectStereo)) {
                     ForEach(VRStereoLayout.allCases) { Text($0.title).tag($0) }
                 }
                 if controller.vrSettings.stereo != .mono {
-                    Picker("编码布局", selection: $controller.vrSettings.packing) {
+                    Picker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: controller.selectPacking)) {
                         Text("自动").tag(StereoPacking.automatic)
                         Text("全分辨率").tag(StereoPacking.full)
                         Text("半分辨率").tag(StereoPacking.half)

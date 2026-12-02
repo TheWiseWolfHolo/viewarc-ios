@@ -49,6 +49,75 @@ final class PlaybackGeometryTests: XCTestCase {
         XCTAssertEqual(VRSettings.inferred(name: "Sample.SBS.mp4").flatAspect(for: 3.5), 1.75)
     }
 
+    func testSourceLabelsSupportCompactAnglesAndExplicitPacking() {
+        let sbs = VRSettings.inferred(name: "私人视频", sourceName: "旅行_180VRFullSBS.mp4")
+        XCTAssertEqual(sbs.projection, .vr180)
+        XCTAssertEqual(sbs.stereo, .sideBySide)
+        XCTAssertEqual(sbs.packing, .full)
+
+        let vertical = VRSettings.inferred(name: "360-VR Half Top and Bottom")
+        XCTAssertEqual(vertical.projection, .vr360)
+        XCTAssertEqual(vertical.stereo, .topBottom)
+        XCTAssertEqual(vertical.packing, .half)
+        XCTAssertEqual(VRSettings.inferred(name: "Boardwalk 360°").projection, .vr360)
+        XCTAssertEqual(VRSettings.inferred(name: "鞍山VR180").projection, .vr180)
+    }
+
+    func testFrameRateResolutionAndOrdinaryNumbersDoNotChooseProjection() {
+        for name in ["Archive.360p", "Sports.180fps", "Travel VR 360 p", "View VR 180 FPS",
+                     "Film 360", "Scene 180 4K", "Oven 180°C", "Family Video"] {
+            let settings = VRSettings.inferred(name: name, width: 3840, height: 1920)
+            XCTAssertFalse(settings.usesMetal, name)
+        }
+    }
+
+    func testEquirectangularAspectNarrowsOnlyUnambiguousCandidates() {
+        XCTAssertEqual(VRSettings.inferred(name: "Equirectangular", width: 3072, height: 3072).projection, .vr180)
+        XCTAssertEqual(VRSettings.inferred(name: "Equirect", width: 4096, height: 2048).projection, .vr360)
+
+        let ambiguous = VRSettings.inferred(name: "Equirectangular SBS", width: 4096, height: 2048)
+        XCTAssertEqual(ambiguous.projection, .flat)
+        XCTAssertEqual(ambiguous.stereo, .sideBySide)
+        let explicit = VRSettings.inferred(name: "Equirectangular Full SBS", width: 4096, height: 2048)
+        XCTAssertEqual(explicit.projection, .vr180)
+        XCTAssertEqual(explicit.packing, .full)
+
+        let conflict = VRSettings.inferred(name: "VR180", sourceName: "Video VR360", width: 4096, height: 2048)
+        XCTAssertEqual(conflict.projection, .flat)
+    }
+
+    func testDirectional3DAliasesNeedCompatibleSphericalDimensions() {
+        let horizontal = VRSettings.inferred(name: "VR180 3DH", width: 3840, height: 1920)
+        XCTAssertEqual(horizontal.stereo, .sideBySide)
+        XCTAssertEqual(horizontal.packing, .full)
+        let vertical = VRSettings.inferred(name: "VR360 3DV", width: 2880, height: 2880)
+        XCTAssertEqual(vertical.stereo, .topBottom)
+        XCTAssertEqual(vertical.packing, .full)
+        XCTAssertEqual(VRSettings.inferred(name: "VR180 3DH", width: 1920, height: 3840).stereo, .mono)
+        XCTAssertEqual(VRSettings.inferred(name: "Movie 3DH", width: 3840, height: 1920).stereo, .mono)
+        XCTAssertEqual(VRSettings.inferred(name: "VR180 3DV").stereo, .mono)
+    }
+
+    func testLayoutMetadataIsAuthoritativeAndUnrelatedPackingWordsAreIgnored() {
+        let known = VRSettings.inferred(name: "Title Full SBS", width: 1920, height: 1080,
+                                        video3DFormat: "HalfTopAndBottom")
+        XCTAssertEqual(known.projection, .flat)
+        XCTAssertEqual(known.stereo, .topBottom)
+        XCTAssertEqual(known.packing, .half)
+        let byName = VRSettings.inferred(name: "Full Moon SBS")
+        XCTAssertEqual(byName.stereo, .sideBySide)
+        XCTAssertEqual(byName.packing, .automatic)
+    }
+
+    func testUnsupportedProjectionHintsLeaveRawPicture() {
+        for name in ["VR180 Dual Fisheye HSBS", "VR180FisheyeSBS", "VR360 Cube Map TB", "VR360 EAC", "双鱼眼VR180"] {
+            let detection = VRSettings.detected(name: name, width: 4096, height: 2048,
+                                                video3DFormat: "FullSideBySide")
+            XCTAssertTrue(detection.unsupportedProjection, name)
+            XCTAssertEqual(detection.settings, VRSettings(), name)
+        }
+    }
+
     private func assertUV(_ actual: SIMD2<Float>, _ u: Float, _ v: Float,
                           file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(actual.x, u, accuracy: 0.0001, file: file, line: line)

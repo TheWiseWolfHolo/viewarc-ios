@@ -13,17 +13,30 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         var eyeSize: SIMD2<Float>
         var eyeOrigin: SIMD2<Float>
         var projection: UInt32
+        var colorFlags: UInt32
+        var ycbcrLevels: SIMD4<Float>
+        var ycbcrWeights: SIMD4<Float>
+    }
+
+    private struct Plane {
+        let metalReference: CVMetalTexture
+        let texture: MTLTexture
     }
 
     private struct Frame: @unchecked Sendable {
         let pixelBuffer: CVPixelBuffer
-        let metalReference: CVMetalTexture
-        let texture: MTLTexture
+        let color: Plane
+        let chroma: Plane?
+        let conversion: PanoramaYCbCrConversion?
+        let linearP3: Bool
+        let generation: Int
     }
 
     private let commandQueue: MTLCommandQueue
     private let sdrPipeline: MTLRenderPipelineState
     private let hdrPipeline: MTLRenderPipelineState?
+    private let sdrPlanarPipeline: MTLRenderPipelineState
+    private let hdrPlanarPipeline: MTLRenderPipelineState?
     private let textureCache: CVMetalTextureCache
     private let onEvent: @MainActor (PanoramaSurfaceEvent, Int) -> Void
     private let inFlight = DispatchSemaphore(value: 2)
@@ -33,12 +46,20 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private var settings = VRSettings()
     private var resetGeneration = 0
     private var outputGeneration = 0
+    private var mediaGeneration: Int?
     private var extendedRange = false
     private var hasConfiguredColor = false
     private var lastDisplaySupportsEDR: Bool?
     private var hasDisplayedFrame = false
     private var reportedIssue: PanoramaRenderIssue?
     private var consecutiveFrameFailures = 0
+    private var consecutiveDrawableFailures = 0
+    private var diagnostics = PanoramaSurfaceDiagnostics()
+    private var reportedDiagnostics: PanoramaSurfaceDiagnostics?
+    private var hostTime: CFTimeInterval = 0
+    private var playerTime = CMTime.invalid
+    private var lastSampledTime = CMTime.invalid
+    private var playerAdvances = false
     private var motionEnabled = false
     private var lastUniforms: Uniforms?
     private var lastSize = CGSize.zero
@@ -47,45 +68,60 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         guard let commandQueue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
               let vertex = library.makeFunction(name: "panoramaVertex"),
-              let fragment = library.makeFunction(name: "panoramaFragment") else { return nil }
-        let description = MTLRenderPipelineDescriptor()
-        description.vertexFunction = vertex
-        description.fragmentFunction = fragment
-        description.colorAttachments[0].pixelFormat = .bgra8Unorm
-        guard let sdrPipeline = try? device.makeRenderPipelineState(descriptor: description) else { return nil }
-        description.colorAttachments[0].pixelFormat = .rgba16Float
-        let hdrPipeline = try? device.makeRenderPipelineState(descriptor: description)
+              let fragment = library.makeFunction(name: "panoramaFragment"),
+              let planar = library.makeFunction(name: "panoramaYCbCrFragment") else { return nil }
+        func makePipeline(_ fragment: MTLFunction, _ format: MTLPixelFormat) -> MTLRenderPipelineState? {
+            let description = MTLRenderPipelineDescriptor()
+            description.vertexFunction = vertex
+            description.fragmentFunction = fragment
+            description.colorAttachments[0].pixelFormat = format
+            return try? device.makeRenderPipelineState(descriptor: description)
+        }
+        guard let sdrPipeline = makePipeline(fragment, .bgra8Unorm),
+              let sdrPlanarPipeline = makePipeline(planar, .bgra8Unorm) else { return nil }
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess,
               let cache else { return nil }
         self.commandQueue = commandQueue
         self.sdrPipeline = sdrPipeline
-        self.hdrPipeline = hdrPipeline
+        self.hdrPipeline = makePipeline(fragment, .rgba16Float)
+        self.sdrPlanarPipeline = sdrPlanarPipeline
+        self.hdrPlanarPipeline = makePipeline(planar, .rgba16Float)
         self.textureCache = cache
         self.onEvent = onEvent
         super.init()
     }
 
     func configure(_ view: MTKView, output: AVPlayerItemVideoOutput?, settings: VRSettings,
-                   extendedRange: Bool, active: Bool, resetGeneration: Int, outputGeneration: Int) {
-        if self.output !== output || self.outputGeneration != outputGeneration {
+                   extendedRange: Bool, active: Bool, resetGeneration: Int, outputGeneration: Int,
+                   mediaGeneration: Int) {
+        let changedMedia = self.mediaGeneration != mediaGeneration
+        if self.output !== output || self.outputGeneration != outputGeneration || changedMedia {
             self.output = output
             self.outputGeneration = outputGeneration
-            frame = nil
+            self.mediaGeneration = mediaGeneration
+            if changedMedia || output == nil {
+                frame = nil
+                CVMetalTextureCacheFlush(textureCache, 0)
+            }
             lastDisplaySupportsEDR = nil
             hasDisplayedFrame = false
             reportedIssue = nil
             consecutiveFrameFailures = 0
+            consecutiveDrawableFailures = 0
+            diagnostics = PanoramaSurfaceDiagnostics()
+            reportedDiagnostics = nil
+            lastSampledTime = .invalid
             lastUniforms = nil
             lastSize = .zero
-            CVMetalTextureCacheFlush(textureCache, 0)
+            reportDiagnosticsIfChanged()
         }
         if self.resetGeneration != resetGeneration {
             self.resetGeneration = resetGeneration
             motion.reset()
         }
         self.settings = settings
-        let useEDR = extendedRange && hdrPipeline != nil
+        let useEDR = extendedRange && hdrPipeline != nil && hdrPlanarPipeline != nil
         if self.extendedRange != useEDR || !hasConfiguredColor {
             self.extendedRange = useEDR
             hasConfiguredColor = true
@@ -107,7 +143,14 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         }
         motion.setActive(active && output != nil && userWantsMotion)
         reportDisplayIfChanged(for: view)
-        view.isPaused = !active
+    }
+
+    func displayTick(in view: MTKView, hostTime: CFTimeInterval, playerTime: CMTime, playerAdvances: Bool) {
+        guard view.window != nil, view.bounds.width > 0, view.bounds.height > 0 else { return }
+        self.hostTime = hostTime
+        self.playerTime = playerTime
+        self.playerAdvances = playerAdvances
+        view.draw()
     }
 
     func stop() {
@@ -124,40 +167,56 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         reportDisplayIfChanged(for: view)
         let size = view.drawableSize
         guard size.width > 0, size.height > 0 else { return }
-        let freshFrame = updateFrame()
+        if !diagnostics.displayTick {
+            diagnostics.displayTick = true
+            reportDiagnosticsIfChanged()
+        }
         guard inFlight.wait(timeout: .now()) == .success else {
-            if freshFrame { lastUniforms = nil }
             return
         }
         var submitted = false
         defer { if !submitted { inFlight.signal() } }
-        let uniforms = frame.map { self.uniforms(for: $0.texture, view: view) }
+        let freshFrame = updateFrame()
+        let uniforms = frame.map { self.uniforms(for: $0, view: view) }
         guard freshFrame || uniforms != lastUniforms || size != lastSize else { return }
         guard let descriptor = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable,
-              let command = commandQueue.makeCommandBuffer(),
-              let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
-            if freshFrame { lastUniforms = nil }
+              let drawable = view.currentDrawable else {
+            lastUniforms = nil
+            consecutiveDrawableFailures += 1
+            if frame != nil, consecutiveDrawableFailures >= 20 { report(.drawable) }
             return
         }
+        guard let command = commandQueue.makeCommandBuffer(),
+              let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
+            lastUniforms = nil
+            report(.command)
+            return
+        }
+        consecutiveDrawableFailures = 0
         if let frame, var uniforms {
-            encoder.setRenderPipelineState(extendedRange ? hdrPipeline ?? sdrPipeline : sdrPipeline)
+            if let chroma = frame.chroma {
+                encoder.setRenderPipelineState(extendedRange ? hdrPlanarPipeline ?? sdrPlanarPipeline : sdrPlanarPipeline)
+                encoder.setFragmentTexture(chroma.texture, index: 1)
+            } else {
+                encoder.setRenderPipelineState(extendedRange ? hdrPipeline ?? sdrPipeline : sdrPipeline)
+            }
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-            encoder.setFragmentTexture(frame.texture, index: 0)
+            encoder.setFragmentTexture(frame.color.texture, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
         encoder.endEncoding()
-        command.present(drawable)
         let generation = outputGeneration
-        let shouldReportSuccess = consecutiveFrameFailures == 0 && (!hasDisplayedFrame || reportedIssue != nil)
+        if frame?.generation == generation, consecutiveFrameFailures == 0, !hasDisplayedFrame || reportedIssue != nil {
+            drawable.addPresentedHandler { [weak self] drawable in
+                let displayed = drawable.presentedTime > 0
+                Task { @MainActor in self?.handlePresentation(displayed: displayed, generation: generation) }
+            }
+        }
+        command.present(drawable)
         command.addCompletedHandler { [weak self, frame, inFlight] command in
             withExtendedLifetime(frame) { inFlight.signal() }
-            guard frame != nil else { return }
-            let succeeded = command.status == .completed
-            guard !succeeded || shouldReportSuccess else { return }
-            Task { @MainActor in
-                self?.handleCommandCompletion(succeeded: succeeded, generation: generation)
-            }
+            guard command.status == .error else { return }
+            Task { @MainActor in self?.handleCommandFailure(generation: generation) }
         }
         submitted = true
         command.commit()
@@ -167,63 +226,128 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
 
     private func updateFrame() -> Bool {
         guard let output else { return false }
-        let time = output.itemTime(forHostTime: CACurrentMediaTime())
-        guard output.hasNewPixelBuffer(forItemTime: time),
-              let pixelBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return false }
+        let time = output.itemTime(forHostTime: hostTime)
+        let acquiringFirst = frame?.generation != outputGeneration
+        let refreshPaused = !playerAdvances && playerTime.isNumeric && CMTimeCompare(playerTime, lastSampledTime) != 0
+        var sampledTime = CMTime.invalid
+        var buffer: CVPixelBuffer?
+        if time.isNumeric, output.hasNewPixelBuffer(forItemTime: time) {
+            buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &sampledTime)
+        }
+        if buffer == nil, playerTime.isNumeric, acquiringFirst || refreshPaused {
+            buffer = output.copyPixelBuffer(forItemTime: playerTime, itemTimeForDisplay: &sampledTime)
+        }
+        guard let pixelBuffer = buffer else { return false }
+        lastSampledTime = playerTime.isNumeric ? playerTime : sampledTime
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let pixelFormat: MTLPixelFormat
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        if diagnostics.pixelFormat != format || diagnostics.width != width || diagnostics.height != height {
+            diagnostics.pixelFormat = format
+            diagnostics.width = width
+            diagnostics.height = height
+            reportDiagnosticsIfChanged()
+        }
+        let generation = outputGeneration
         switch format {
-        case kCVPixelFormatType_32BGRA where !extendedRange: pixelFormat = .bgra8Unorm
-        case kCVPixelFormatType_64RGBAHalf where extendedRange: pixelFormat = .rgba16Float
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf:
+            let linear = format == kCVPixelFormatType_64RGBAHalf
+            guard let color = makeTexture(from: pixelBuffer, format: linear ? .rgba16Float : .bgra8Unorm,
+                                          width: width, height: height, plane: 0) else { return false }
+            frame = Frame(pixelBuffer: pixelBuffer, color: color, chroma: nil, conversion: nil, linearP3: linear, generation: generation)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+            let tenBit = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            let fullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            guard CVPixelBufferGetPlaneCount(pixelBuffer) == 2 else { reportFrameFailure(.unsupportedFrame); return false }
+            guard let luma = makeTexture(from: pixelBuffer, format: tenBit ? .r16Unorm : .r8Unorm,
+                                         width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 0), height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 0), plane: 0),
+                  let chroma = makeTexture(from: pixelBuffer, format: tenBit ? .rg16Unorm : .rg8Unorm,
+                                           width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 1), height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 1), plane: 1) else { return false }
+            let conversion = PanoramaYCbCrConversion(isTenBit: tenBit, videoRange: !fullRange, matrix: ycbcrMatrix(of: pixelBuffer, height: height))
+            frame = Frame(pixelBuffer: pixelBuffer, color: luma, chroma: chroma, conversion: conversion, linearP3: false, generation: generation)
         default:
             reportFrameFailure(.unsupportedFrame)
             return false
         }
-        var reference: CVMetalTexture?
-        let result = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, pixelBuffer, nil,
-                                                              pixelFormat, CVPixelBufferGetWidth(pixelBuffer),
-                                                              CVPixelBufferGetHeight(pixelBuffer), 0, &reference)
-        guard result == kCVReturnSuccess, let reference, let texture = CVMetalTextureGetTexture(reference) else {
-            reportFrameFailure(.texture)
-            return false
-        }
         consecutiveFrameFailures = 0
-        frame = Frame(pixelBuffer: pixelBuffer, metalReference: reference, texture: texture)
+        if diagnostics.textureError != nil {
+            diagnostics.textureError = nil
+            reportDiagnosticsIfChanged()
+        }
         return true
     }
 
-    private func handleCommandCompletion(succeeded: Bool, generation: Int) {
-        guard generation == outputGeneration else { return }
-        if succeeded {
-            if consecutiveFrameFailures == 0 && (!hasDisplayedFrame || reportedIssue != nil) {
-                hasDisplayedFrame = true
-                reportedIssue = nil
-                onEvent(.frameDisplayed, generation)
-            }
-        } else if reportedIssue != .command {
-            lastUniforms = nil
-            reportedIssue = .command
-            onEvent(.issue(.command), generation)
+    private func makeTexture(from pixelBuffer: CVPixelBuffer, format: MTLPixelFormat, width: Int, height: Int, plane: Int) -> Plane? {
+        var reference: CVMetalTexture?
+        let result = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, pixelBuffer, nil,
+                                                              format, width, height, plane, &reference)
+        guard result == kCVReturnSuccess, let reference, let texture = CVMetalTextureGetTexture(reference) else {
+            diagnostics.textureError = result == kCVReturnSuccess ? nil : result
+            reportDiagnosticsIfChanged()
+            reportFrameFailure(.texture)
+            return nil
         }
+        return Plane(metalReference: reference, texture: texture)
+    }
+
+    private func ycbcrMatrix(of buffer: CVPixelBuffer, height: Int) -> PanoramaYCbCrConversion.Matrix {
+        let attachment = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) { return .bt601 }
+        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) { return .bt2020 }
+        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) { return .bt709 }
+        return height <= 576 ? .bt601 : .bt709
+    }
+
+    private func handlePresentation(displayed: Bool, generation: Int) {
+        guard generation == outputGeneration else { return }
+        if !displayed {
+            lastUniforms = nil
+            return
+        }
+        guard consecutiveFrameFailures == 0, !hasDisplayedFrame || reportedIssue != nil else { return }
+        hasDisplayedFrame = true
+        diagnostics.displayed = true
+        reportDiagnosticsIfChanged()
+        reportedIssue = nil
+        onEvent(.frameDisplayed, generation)
+    }
+
+    private func handleCommandFailure(generation: Int) {
+        guard generation == outputGeneration else { return }
+        lastUniforms = nil
+        report(.command)
     }
 
     private func reportFrameFailure(_ issue: PanoramaRenderIssue) {
         consecutiveFrameFailures += 1
-        guard consecutiveFrameFailures >= 3, reportedIssue != issue else { return }
+        if consecutiveFrameFailures >= 3 { report(issue) }
+    }
+
+    private func report(_ issue: PanoramaRenderIssue) {
+        guard reportedIssue != issue else { return }
         reportedIssue = issue
         onEvent(.issue(issue), outputGeneration)
     }
 
+    private func reportDiagnosticsIfChanged() {
+        guard diagnostics != reportedDiagnostics else { return }
+        let snapshot = diagnostics
+        reportedDiagnostics = snapshot
+        let generation = outputGeneration
+        Task { @MainActor [onEvent] in onEvent(.diagnostics(snapshot), generation) }
+    }
+
     private func reportDisplayIfChanged(for view: MTKView) {
         guard let screen = view.window?.windowScene?.screen else { return }
-        let supportsEDR = hdrPipeline != nil && screen.potentialEDRHeadroom > 1
+        let supportsEDR = hdrPipeline != nil && hdrPlanarPipeline != nil && screen.potentialEDRHeadroom > 1
         guard supportsEDR != lastDisplaySupportsEDR else { return }
         lastDisplaySupportsEDR = supportsEDR
         let generation = outputGeneration
         Task { @MainActor [onEvent] in onEvent(.displaySupportsEDR(supportsEDR), generation) }
     }
 
-    private func uniforms(for texture: MTLTexture, view: MTKView) -> Uniforms {
+    private func uniforms(for frame: Frame, view: MTKView) -> Uniforms {
         let manual = ProjectionMath.orientation(yaw: settings.constrainedYaw, pitch: settings.constrainedPitch)
         let interface: UIInterfaceOrientation
         if #available(iOS 26, *), let scene = view.window?.windowScene {
@@ -231,8 +355,9 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         } else {
             interface = view.window?.windowScene?.interfaceOrientation ?? .unknown
         }
-        let rotation = manual * motion.orientation(for: interface)
-        let dimensions = SIMD2(Float(texture.width), Float(texture.height))
+        let rawRotation = manual * motion.orientation(for: interface)
+        let rotation = settings.projection == .vr180 ? PanoramaHemisphere.inFront(rawRotation) : rawRotation
+        let dimensions = SIMD2(Float(frame.color.texture.width), Float(frame.color.texture.height))
         let eye = ProjectionMath.eyeTransform(layout: settings.stereo, eye: settings.eye)
         let eyeSize = (dimensions * eye.scale).rounded(.down)
         let eyeOrigin = (dimensions * eye.offset).rounded(.up)
@@ -248,7 +373,9 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             scale = SIMD2(tangent * aspect, tangent)
             projection = settings.projection == .vr180 ? 1 : 2
         }
+        let colorFlags: UInt32 = (extendedRange ? 1 : 0) | (frame.linearP3 ? 2 : 0)
         return Uniforms(rotation: rotation.vector, viewportScale: scale, eyeSize: simd_max(eyeSize, SIMD2(repeating: 1)),
-                        eyeOrigin: eyeOrigin, projection: projection)
+                        eyeOrigin: eyeOrigin, projection: projection, colorFlags: colorFlags,
+                        ycbcrLevels: frame.conversion?.levels ?? .zero, ycbcrWeights: frame.conversion?.weights ?? .zero)
     }
 }

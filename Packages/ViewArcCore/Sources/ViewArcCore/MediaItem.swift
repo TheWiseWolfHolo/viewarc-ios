@@ -17,6 +17,7 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
     public let isPlayed: Bool
     public let positionTicks: Int64?
     public let hasPrimaryImage: Bool
+    public let primaryImageTag: String?
     public let mediaSources: [MediaSourceInfo]?
 
     private enum CodingKeys: String, CodingKey {
@@ -58,6 +59,7 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
         isPlayable = !isFolder && location != "Virtual" && potentialVideo
         let userData = try fields.decodeIfPresent(UserItemData.self, forKey: .userData)
         let images = try fields.decodeIfPresent([String: String].self, forKey: .imageTags)
+        primaryImageTag = (images?["Primary"]).flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
         isFavorite = userData?.isFavorite ?? false
         isPlayed = userData?.played ?? false
         positionTicks = userData?.positionTicks

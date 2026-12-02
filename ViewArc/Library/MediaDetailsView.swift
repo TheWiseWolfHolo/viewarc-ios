@@ -63,7 +63,7 @@ struct MediaDetailsView: View {
                 if let issue {
                     VStack(alignment: .leading, spacing: 8) {
                         Label(issue, systemImage: "exclamationmark.circle").font(.subheadline)
-                        Button("重新载入详情") { Task { await reload() } }
+                        Button("重新载入详情") { Task { await reload(force: true) } }
                     }
                 }
 
@@ -183,11 +183,17 @@ struct MediaDetailsView: View {
         return "\(ticks / 600_000_000) 分钟"
     }
 
-    private func reload() async {
+    private func reload(force: Bool = false) async {
         issue = nil
+        if let snapshot = model.catalogCache.item(for: account.profile, id: initial.id) {
+            detail = snapshot.value
+            if !force, snapshot.isFresh { return }
+        }
         do {
             let loaded = try await model.client.item(for: account, id: initial.id)
             try Task.checkCancellation()
+            guard model.isCurrent(account) else { return }
+            model.catalogCache.storeItem(loaded, for: account.profile)
             detail = loaded
             if let sourceID, !sourceOptions.contains(where: { $0.id == sourceID }) {
                 self.sourceID = nil
@@ -222,7 +228,7 @@ struct MediaDetailsView: View {
         defer { changingFavorite = false }
         do {
             try await model.client.setFavorite(for: account, itemID: item.id, isFavorite: !item.isFavorite)
-            detail = try await model.client.item(for: account, id: item.id)
+            await reload(force: true)
         } catch {
             model.handle(error, account: account)
             notice = arcMessage(error)
@@ -267,24 +273,25 @@ struct MediaDetailsView: View {
                 allowTranscode: compatibility, excludingModes: excluded
             )
             let key = AppModel.preferenceID(account.profile.id + "/" + media.id)
+            let formatKey = AppModel.preferenceID(key + "/" + route.source.id)
             let video = route.source.videoStream
-            var suggested = VRSettings.inferred(name: media.name, width: video?.width, height: video?.height)
-            if let format = (route.source.video3DFormat ?? media.video3DFormat)?.lowercased() {
-                switch format {
-                case "fullsidebyside", "halfsidebyside": suggested.stereo = .sideBySide
-                case "fulltopandbottom", "halftopandbottom": suggested.stereo = .topBottom
-                default: break
-                }
-                if suggested.stereo != .mono {
-                    if format.hasPrefix("full") { suggested.packing = .full }
-                    if format.hasPrefix("half") { suggested.packing = .half }
-                }
+            let detection = VRSettings.detected(name: media.name, sourceName: route.source.name,
+                                                width: video?.width, height: video?.height,
+                                                video3DFormat: video?.video3DFormat ?? route.source.video3DFormat ?? media.video3DFormat)
+            let automaticFormat = VRVideoFormat(settings: detection.settings)
+            let manualFormat = VRVideoFormatPreferences.load(for: formatKey)
+            var settings = VRPreferences.load(for: key) ?? detection.settings
+            if settings.projection != (manualFormat ?? automaticFormat).projection {
+                settings.yaw = 0
+                settings.pitch = 0
             }
+            automaticFormat.apply(to: &settings)
             let input = PlaybackInput(
                 route: route, authorization: model.client.playbackAuthorization(for: account),
-                resumeSeconds: attempt.position, settings: VRPreferences.load(for: key) ?? suggested,
+                resumeSeconds: attempt.position, settings: settings,
                 waitForRequestedNativeTracks: route.mode == .directPlay && (attempt.audioIndex != nil || attempt.subtitleIndex != nil),
-                approvedMediaRedirectHosts: model.approvedMediaRedirectHosts(for: account.profile.server)
+                allowsExternalMediaRedirects: model.allowsExternalMediaRedirects(for: account.profile.server),
+                manualVRFormat: manualFormat, nameIndicatesUnsupportedProjection: detection.unsupportedProjection
             ) { event in
                 let kind: ViewArcCore.PlaybackEvent
                 let seconds: Double
@@ -299,7 +306,7 @@ struct MediaDetailsView: View {
                     try await model.client.reportPlayback(for: account, itemID: media.id, route: route,
                                                           event: kind, positionTicks: PlaybackAttempt.ticks(seconds),
                                                           isPaused: paused, actualTracks: tracks)
-                    if kind == .stop { await model.refreshAfterPlayback(account: account) }
+                    if kind == .stop { await model.refreshAfterPlayback(account: account, itemID: media.id) }
                 } catch let error as JellyfinError {
                     await model.recordReportFailure(error, account: account)
                 } catch {
@@ -310,7 +317,7 @@ struct MediaDetailsView: View {
             compatibilityAttempt = nil
             let started = PlaybackAttempt(sourceID: route.source.id, audioIndex: attempt.audioIndex,
                                           subtitleIndex: attempt.subtitleIndex, position: attempt.position, mode: route.mode)
-            playing = PlayerPresentation(title: media.name, mediaKey: key, input: input, attempt: started)
+            playing = PlayerPresentation(title: media.name, mediaKey: key, formatKey: formatKey, input: input, attempt: started)
         } catch JellyfinError.transcodingRequired where !compatibility && !Task.isCancelled {
             compatibilityAttempt = attempt
             if attempt.mode == .remux {
@@ -347,6 +354,7 @@ struct PlayerPresentation: Identifiable {
     let id = UUID()
     let title: String
     let mediaKey: String
+    let formatKey: String
     let input: PlaybackInput
     let attempt: PlaybackAttempt
 }
