@@ -37,6 +37,7 @@ final class PlaybackController {
     private var mpvUsesHardware = false
     private var mpvDroppedFrames: Int64?
     private var mpvHardwareFormat: String?
+    private var mpvProjectingVideoPlanes = false
     private var mpvSurfaceSize: CGSize?
     private var mpvDecodedSize: String?
     private var mpvPaused = true
@@ -190,6 +191,7 @@ final class PlaybackController {
         mpvUsesHardware = false
         mpvDroppedFrames = nil
         mpvHardwareFormat = nil
+        mpvProjectingVideoPlanes = false
         mpvSurfaceSize = nil
         lastMPVTimelineUpdate = 0
         mpvDecodedSize = nil
@@ -455,7 +457,7 @@ final class PlaybackController {
         }
         do {
             let playback = try MPVPlayback(localURL: localMediaURL, resume: resume, rate: rate,
-                                           remote: currentInput?.route.source.isRemote == true, layer: layer,
+                                           stream: currentInput?.route.source.videoStream, layer: layer,
                                            shader: shader, projection: projection)
             mpvPlayback = playback
             playback.startEvents { [weak self] playback in
@@ -530,6 +532,7 @@ final class PlaybackController {
         mpvUsesHardware = snapshot.hardwareDecode
         mpvDroppedFrames = snapshot.droppedFrames
         mpvHardwareFormat = snapshot.hardwareFormat
+        mpvProjectingVideoPlanes = snapshot.projectingVideoPlanes
         if let width = snapshot.decodedWidth, let height = snapshot.decodedHeight, width > 0, height > 0 {
             mpvDecodedSize = "\(width) × \(height)"
         }
@@ -1160,6 +1163,7 @@ final class PlaybackController {
             if let format = mpvHardwareFormat, ["nv12", "p010", "p010le", "p010be"].contains(format) {
                 lines.append("硬解表面格式 \(format.uppercased())")
             }
+            if mpvProjectingVideoPlanes, vrSettings.projection != .flat { lines.append("mpv 投影 已配置视口尺寸分平面路径") }
             if let mpvDroppedFrames, mpvDroppedFrames >= 0 { lines.append("mpv 视频输出累计丢帧 \(mpvDroppedFrames)") }
             if let mpvSeekError { lines.append("mpv 跳转错误 \(mpvSeekError)") }
             if let mpvErrorCode { lines.append("mpv 错误 \(mpvErrorCode)") }

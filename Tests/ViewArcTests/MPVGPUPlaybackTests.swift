@@ -4,19 +4,22 @@ import XCTest
 @testable import ViewArc
 
 final class MPVGPUPlaybackTests: XCTestCase {
-    func testRemoteUHDUsesKeyframesAndLocalVideoKeepsPreciseSeeking() {
-        XCTAssertEqual(MPVSeekState.flags(remote: true, width: 8_192, height: 4_096), "absolute+keyframes")
-        XCTAssertEqual(MPVSeekState.flags(remote: true, width: 1_920, height: 1_080), "absolute+exact")
-        XCTAssertEqual(MPVSeekState.flags(remote: false, width: 8_192, height: 4_096), "absolute+exact")
+    func testUHDUsesKeyframesAndHDKeepsPreciseSeeking() {
+        XCTAssertEqual(MPVSeekState.flags(width: 8_192, height: 4_096), "absolute+keyframes")
+        XCTAssertEqual(MPVSeekState.flags(width: 4_096, height: 2_048), "absolute+keyframes")
+        XCTAssertEqual(MPVSeekState.flags(width: 1_920, height: 1_080), "absolute+exact")
     }
 
-    func testSeekAndRestartCanArriveBeforeCommandReply() {
+    func testSeekAndRestartBeforeLatestCommandReplyBelongToOlderSeek() {
         var seek = MPVSeekState()
         seek.begin(2)
         seek.seekStarted()
         seek.playbackRestarted()
         XCTAssertNil(seek.takeOutcome(engineSeeking: false))
         seek.reply(id: 2, code: 0)
+        XCTAssertNil(seek.takeOutcome(engineSeeking: false))
+        seek.seekStarted()
+        seek.playbackRestarted()
         XCTAssertEqual(seek.takeOutcome(engineSeeking: false), .completed)
         XCTAssertFalse(seek.pending)
     }
@@ -24,13 +27,14 @@ final class MPVGPUPlaybackTests: XCTestCase {
     func testLatestRequestIgnoresOlderReplyAndWaitsForPlaybackToResume() {
         var seek = MPVSeekState()
         seek.begin(2)
+        seek.reply(id: 2, code: 0)
         seek.seekStarted()
         seek.begin(3)
         seek.reply(id: 2, code: -12)
-        seek.playbackRestarted()
         seek.reply(id: 3, code: 0)
+        seek.playbackRestarted()
         XCTAssertNil(seek.takeOutcome(engineSeeking: false))
-        seek.seekActivityObserved()
+        seek.seekStarted()
         seek.playbackRestarted()
         XCTAssertNil(seek.takeOutcome(engineSeeking: true))
         XCTAssertEqual(seek.takeOutcome(engineSeeking: false), .completed)

@@ -15,9 +15,12 @@ struct MPVSeekState {
 
     var pending: Bool { requestID != nil }
 
-    static func flags(remote: Bool, width: Int64?, height: Int64?) -> String {
-        let highResolution = (width ?? 0) >= 3_840 || (height ?? 0) >= 2_160
-        return remote && highResolution ? "absolute+keyframes" : "absolute+exact"
+    static func usesKeyframes(width: Int64?, height: Int64?) -> Bool {
+        (width ?? 0) >= 3_840 || (height ?? 0) >= 2_160
+    }
+
+    static func flags(width: Int64?, height: Int64?) -> String {
+        usesKeyframes(width: width, height: height) ? "absolute+keyframes" : "absolute+exact"
     }
 
     mutating func begin(_ id: UInt64) {
@@ -32,17 +35,15 @@ struct MPVSeekState {
     }
 
     mutating func seekStarted() {
-        guard pending else { return }
+        // mpv queues an absolute seek, replies, then emits SEEK from the playloop.
+        // Events before this request's reply can still belong to the previous seek.
+        guard acknowledged else { return }
         observedSeek = true
         restarted = false
     }
 
     mutating func playbackRestarted() {
         if observedSeek { restarted = true }
-    }
-
-    mutating func seekActivityObserved() {
-        if pending { observedSeek = true }
     }
 
     mutating func takeOutcome(engineSeeking: Bool) -> Outcome? {
@@ -96,6 +97,7 @@ final class MPVPlayback {
         var hardwareDecode = false
         var hardwareFormat: String?
         var videoConfigured = false
+        var projectingVideoPlanes = false
         var droppedFrames: Int64?
     }
 
@@ -149,23 +151,30 @@ final class MPVPlayback {
     }
     private let client: Client
     private let wakeSignal = WakeSignal()
-    private let remote: Bool
+    private let sourceWidth: Int64?
+    private let sourceHeight: Int64?
     private var closed = false
     private var state = Snapshot()
     private var tracksChanged = false
     private var seekState = MPVSeekState()
     private var commandID: UInt64 = 1
     private var engineSeeking = false
+    private var projection: String
     private var lastProjection: String
+    private var fullSizeVideoPlanes = false
+    private var submittedPlaneMode = false
+    private var planeModeReplyID: UInt64?
 
     private var handle: OpaquePointer { client.handle }
 
-    init(localURL: URL, resume: Double, rate: Float, remote: Bool, layer: CAMetalLayer,
+    init(localURL: URL, resume: Double, rate: Float, stream: MediaStreamInfo?, layer: CAMetalLayer,
          shader: URL, projection: String) throws {
         guard let handle = mpv_create() else { throw Failure(code: -1) }
         client = Client(handle: handle, layer: layer)
-        self.remote = remote
-        lastProjection = projection
+        sourceWidth = stream?.width.map { Int64($0) }
+        sourceHeight = stream?.height.map { Int64($0) }
+        self.projection = projection
+        lastProjection = projection + ",viewarc_plane_mode=0"
         do {
             var window = Int64(UInt(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
             try Self.check(mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &window))
@@ -174,10 +183,11 @@ final class MPVPlayback {
                 ("autoload-files", "no"), ("access-references", "no"), ("demuxer", "lavf"),
                 ("vo", "gpu-next"), ("gpu-api", "vulkan"), ("gpu-context", "moltenvk"),
                 ("hwdec", "videotoolbox"), ("hwdec-software-fallback", "no"), ("osd-level", "0"),
-                ("glsl-shaders", shader.path), ("glsl-shader-opts", projection),
+                ("glsl-shaders", shader.path), ("glsl-shader-opts", lastProjection),
                 ("keepaspect", "no"), ("video-rotate", "no"),
                 ("target-colorspace-hint", "yes"), ("target-colorspace-hint-mode", "source"),
                 ("pause", "yes"), ("speed", String(rate)), ("start", String(resume)),
+                ("hr-seek", MPVSeekState.usesKeyframes(width: sourceWidth, height: sourceHeight) ? "no" : "default"),
                 ("cache", "yes"), ("cache-secs", "20"), ("demuxer-max-bytes", "128MiB"),
                 ("demuxer-max-back-bytes", "16MiB"), ("sub-visibility", "no")
             ]
@@ -227,13 +237,29 @@ final class MPVPlayback {
         mpv_set_wakeup_callback(handle, Self.wakeup, Unmanaged.passUnretained(wakeSignal).toOpaque())
     }
 
-    func updateProjection(_ parameters: String) {
+    func updateProjection(_ projection: String) {
+        self.projection = projection
+        applyProjection()
+    }
+
+    private func applyProjection() {
+        let parameters = projection + ",viewarc_plane_mode=\(fullSizeVideoPlanes ? 1 : 0)"
         guard parameters != lastProjection else { return }
+        let changesMode = fullSizeVideoPlanes != submittedPlaneMode
+        let reply = changesMode ? commandID + 1 : 0
         let result = parameters.withCString { value in
             var value: UnsafePointer<CChar>? = value
-            return mpv_set_property_async(handle, 0, "glsl-shader-opts", MPV_FORMAT_STRING, &value)
+            return mpv_set_property_async(handle, reply, "glsl-shader-opts", MPV_FORMAT_STRING, &value)
         }
-        if result >= 0 { lastProjection = parameters }
+        if result >= 0 {
+            lastProjection = parameters
+            if changesMode {
+                commandID = reply
+                submittedPlaneMode = fullSizeVideoPlanes
+                planeModeReplyID = reply
+                state.projectingVideoPlanes = false
+            }
+        }
     }
 
     func setPaused(_ paused: Bool) { mpv_set_property_string(handle, "pause", paused ? "yes" : "no") }
@@ -241,7 +267,7 @@ final class MPVPlayback {
 
     func seek(to seconds: Double) -> Int32 {
         commandID += 1
-        let flags = MPVSeekState.flags(remote: remote, width: state.decodedWidth, height: state.decodedHeight)
+        let flags = MPVSeekState.flags(width: state.decodedWidth ?? sourceWidth, height: state.decodedHeight ?? sourceHeight)
         let result = command(["seek", String(seconds), flags], reply: commandID)
         if result >= 0 { seekState.begin(commandID) }
         return result
@@ -279,6 +305,7 @@ final class MPVPlayback {
     func sample() -> Snapshot {
         state.seekCompleted = false
         state.seekError = nil
+        var videoReconfigured = false
         while let pointer = mpv_wait_event(handle, 0) {
             let event = pointer.pointee
             if event.event_id == MPV_EVENT_NONE { break }
@@ -286,6 +313,9 @@ final class MPVPlayback {
             case MPV_EVENT_FILE_LOADED:
                 state.loaded = true
                 tracksChanged = true
+                videoReconfigured = true
+            case MPV_EVENT_VIDEO_RECONFIG:
+                videoReconfigured = true
             case MPV_EVENT_PROPERTY_CHANGE:
                 if let property = Property(rawValue: event.reply_userdata),
                    let value = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee {
@@ -294,6 +324,11 @@ final class MPVPlayback {
             case MPV_EVENT_COMMAND_REPLY:
                 if event.reply_userdata == 1, event.error < 0 { state.errorCode = event.error }
                 seekState.reply(id: event.reply_userdata, code: event.error)
+            case MPV_EVENT_SET_PROPERTY_REPLY:
+                if event.reply_userdata == planeModeReplyID {
+                    if event.error >= 0 { state.projectingVideoPlanes = submittedPlaneMode }
+                    planeModeReplyID = nil
+                }
             case MPV_EVENT_SEEK:
                 seekState.seekStarted()
             case MPV_EVENT_PLAYBACK_RESTART:
@@ -308,6 +343,10 @@ final class MPVPlayback {
             }
         }
         guard state.loaded, !state.ended, state.errorCode == nil else { return state }
+        if videoReconfigured {
+            fullSizeVideoPlanes = supportsFullSizePlanes()
+            applyProjection()
+        }
         switch seekState.takeOutcome(engineSeeking: engineSeeking) {
         case .completed: state.seekCompleted = true
         case let .rejected(code): state.seekError = code
@@ -341,7 +380,6 @@ final class MPVPlayback {
         case .buffering: state.buffering = flag
         case .seeking:
             engineSeeking = flag
-            if flag { seekState.seekActivityObserved() }
         case .paused: state.paused = flag
         case .seekable: state.canSeek = flag
         case .audio: state.selectedAudio = integer.map { String($0) }
@@ -360,6 +398,33 @@ final class MPVPlayback {
         case .hardwareFormat: state.hardwareFormat = string
         case .videoConfigured: state.videoConfigured = flag
         }
+    }
+
+    private func supportsFullSizePlanes() -> Bool {
+        var node = mpv_node()
+        guard mpv_get_property(handle, "video-out-params", MPV_FORMAT_NODE, &node) >= 0 else { return false }
+        defer { mpv_free_node_contents(&node) }
+        guard node.format == MPV_FORMAT_NODE_MAP, let map = node.u.list?.pointee,
+              let keys = map.keys, let values = map.values else { return false }
+        var integers: [String: Int64] = [:]
+        var pixelFormat: String?
+        for index in 0..<Int(map.num) {
+            guard let key = keys[index] else { continue }
+            let name = String(cString: key)
+            let value = values[index]
+            if value.format == MPV_FORMAT_INT64 {
+                integers[name] = value.u.int64
+            } else if name == "hw-pixelformat", value.format == MPV_FORMAT_STRING, let string = value.u.string {
+                pixelFormat = String(cString: string)
+            }
+        }
+        guard let pixelFormat, ["nv12", "p010", "p010le", "p010be"].contains(pixelFormat),
+              let width = integers["w"], let height = integers["h"],
+              MPVSeekState.usesKeyframes(width: width, height: height), width > 0, height > 0,
+              width.isMultiple(of: 4), height.isMultiple(of: 4), integers["rotate"] == 0 else { return false }
+        if integers["crop-w"] == nil, integers["crop-h"] == nil { return true }
+        return integers["crop-x"] == 0 && integers["crop-y"] == 0
+            && integers["crop-w"] == width && integers["crop-h"] == height
     }
 
     private func loadTracks() {
