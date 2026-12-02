@@ -82,25 +82,32 @@ extension VRSettings {
     }
 
     static func inferred(name: String, sourceName: String? = nil, width: Int? = nil, height: Int? = nil,
-                         video3DFormat: String? = nil) -> Self {
+                         video3DFormat: String? = nil, tags: [String] = []) -> Self {
         detected(name: name, sourceName: sourceName, width: width, height: height,
-                 video3DFormat: video3DFormat).settings
+                 video3DFormat: video3DFormat, tags: tags).settings
     }
 
     static func detected(name: String, sourceName: String? = nil, width: Int? = nil, height: Int? = nil,
-                         video3DFormat: String? = nil) -> Detection {
-        let hints = VRNameHints(names: [name, sourceName].compactMap { $0 })
-        guard !hints.unsupportedProjection else { return Detection(settings: Self(), unsupportedProjection: true) }
+                         video3DFormat: String? = nil, tags: [String] = []) -> Detection {
+        let names = VRNameHints(names: [name, sourceName].compactMap { $0 })
+        let labels = VRNameHints(names: tags)
+        let taggedAngles = labels.explicitAngles
+        guard taggedAngles.contains(.vr180) || (!names.unsupportedProjection && !labels.unsupportedProjection) else {
+            return Detection(settings: Self(), unsupportedProjection: true)
+        }
         let aspect: Double? = if let width, let height, width > 0, height > 0 {
             Double(width) / Double(height)
         } else { nil }
-        let angles = hints.explicitAngles
+        let angles = taggedAngles.contains(.vr180) ? [.vr180] : (taggedAngles.isEmpty ? names.explicitAngles : taggedAngles)
+        let equirectangular = labels.equirectangular || names.equirectangular
+        let layoutConflict = labels.conflictingLayouts || names.conflictingLayouts
         let spherical: [VRProjection] = if !angles.isEmpty { angles }
-            else if hints.equirectangular { [.vr180, .vr360] }
+            else if equirectangular { [.vr180, .vr360] }
             else { [] }
-        let format = StereoHint.jellyfin(video3DFormat)
-        var stereo = format ?? hints.explicitStereo
-        if stereo == nil, !hints.conflictingLayouts, let aspect, !spherical.isEmpty {
+        let jellyfinStereo = StereoHint.jellyfin(video3DFormat)
+        var stereo = jellyfinStereo ?? labels.explicitStereo ?? names.explicitStereo
+        let hints = labels.hasWeakStereoEvidence ? labels : names
+        if stereo == nil, !layoutConflict, let aspect, !spherical.isEmpty {
             let layoutCandidates = hints.weakStereoLayouts
             let matching = layoutCandidates.filter { layout in
                 spherical.contains { projection in
@@ -120,8 +127,11 @@ extension VRSettings {
         settings.packing = stereo?.packing ?? .automatic
         if angles.count == 1 {
             settings.projection = angles[0]
-        } else if angles.isEmpty, hints.equirectangular, let aspect,
-                  !hints.conflictingLayouts || format != nil,
+        } else if angles.isEmpty, labels.hasPanoramaHint || names.hasPanoramaHint,
+                  let jellyfinStereo, let aspect, let projection = jellyfinStereo.fullPanoramaProjection(for: aspect) {
+            settings.projection = projection
+        } else if angles.isEmpty, equirectangular, let aspect,
+                  !layoutConflict || stereo != nil,
                   !hints.hasWeakStereoEvidence || stereo != nil {
             let candidates = spherical.filter { projection in
                 StereoPacking.packedAspects(projection: projection, layout: settings.stereo, packing: settings.packing)
@@ -142,6 +152,12 @@ extension VRSettings {
 private struct StereoHint {
     let layout: VRStereoLayout
     let packing: StereoPacking
+
+    func fullPanoramaProjection(for aspect: Double) -> VRProjection? {
+        guard packing == .full, layout != .mono else { return nil }
+        let projection: VRProjection = layout == .sideBySide ? .vr180 : .vr360
+        return StereoPacking.matches(aspect, StereoPacking.fullAspect(for: projection, layout: layout)) ? projection : nil
+    }
 
     static func jellyfin(_ value: String?) -> Self? {
         let key = value?.lowercased().filter { $0.isLetter || $0.isNumber }
@@ -213,10 +229,12 @@ private struct VRNameHints {
 
     var equirectangular: Bool { !terms.isDisjoint(with: Self.equirect) }
 
+    var hasPanoramaHint: Bool { hasChinesePanorama || !terms.isDisjoint(with: Self.panorama) }
+
     var explicitAngles: [VRProjection] {
         Self.angles.compactMap { angle in
             let marked = Self.panorama.contains { terms.contains($0 + angle) || terms.contains(angle + $0) }
-            let separate = terms.contains(angle) && (hasChinesePanorama || !terms.isDisjoint(with: Self.panorama))
+            let separate = terms.contains(angle) && hasPanoramaHint
             let degrees = ["deg", "degree", "degrees"].contains { terms.contains(angle + $0) }
             guard marked || separate || degrees else { return nil }
             return angle == "180" ? .vr180 : .vr360

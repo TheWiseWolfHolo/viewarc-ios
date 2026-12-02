@@ -160,7 +160,7 @@ public struct JellyfinClient: Sendable {
         return try JellyfinAccount(profile: profile, accessToken: result.accessToken)
     }
 
-    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio"
+    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio,Tags"
 
     private static let itemFields: [URLQueryItem] = [
         .init(name: "fields", value: itemFieldNames),

@@ -109,6 +109,51 @@ final class PlaybackGeometryTests: XCTestCase {
         XCTAssertEqual(byName.packing, .automatic)
     }
 
+    func testVR180TagOutranksExplicitVR360AndFullTopBottomGeometry() {
+        let result = VRSettings.inferred(name: "Labelled VR360", width: 4096, height: 4096,
+                                         video3DFormat: "FullTopAndBottom", tags: ["VR360", "VR180", "VR全景", "真8K"])
+        XCTAssertEqual(result.projection, .vr180)
+        XCTAssertEqual(result.stereo, .topBottom)
+        XCTAssertEqual(result.packing, .full)
+    }
+
+    func testPanoramaHintAndFullStereoGeometryResolveSupportedAngles() {
+        let sideBySide = VRSettings.inferred(name: "Sample", width: 3840, height: 1984,
+                                             video3DFormat: "FullSideBySide", tags: ["VR全景", "真8K"])
+        XCTAssertEqual(sideBySide.projection, .vr180)
+        XCTAssertEqual(sideBySide.stereo, .sideBySide)
+        XCTAssertEqual(sideBySide.packing, .full)
+
+        let topBottom = VRSettings.inferred(name: "山谷全景", width: 3000, height: 3072,
+                                            video3DFormat: "FullTopAndBottom")
+        XCTAssertEqual(topBottom.projection, .vr360)
+        XCTAssertEqual(topBottom.stereo, .topBottom)
+        XCTAssertEqual(topBottom.packing, .full)
+
+        let explicit = VRSettings.inferred(name: "VR360", width: 3840, height: 1920,
+                                           video3DFormat: "FullSideBySide", tags: ["VR全景"])
+        XCTAssertEqual(explicit.projection, .vr360)
+    }
+
+    func testPlain3DAndResolutionLabelsPreserveFlatProjection() {
+        let sideBySide = VRSettings.inferred(name: "Film 3D", width: 3840, height: 1920,
+                                             video3DFormat: "FullSideBySide", tags: ["真8K"])
+        XCTAssertEqual(sideBySide.projection, .flat)
+        XCTAssertEqual(sideBySide.stereo, .sideBySide)
+        XCTAssertEqual(sideBySide.packing, .full)
+        let topBottom = VRSettings.inferred(name: "Film 3D", width: 2048, height: 2048,
+                                            video3DFormat: "FullTopAndBottom")
+        XCTAssertEqual(topBottom.projection, .flat)
+        XCTAssertEqual(topBottom.stereo, .topBottom)
+
+        let half = VRSettings.inferred(name: "Sample", width: 3840, height: 1920,
+                                       video3DFormat: "HalfSideBySide", tags: ["VR全景"])
+        XCTAssertEqual(half.projection, .flat)
+        let mismatch = VRSettings.inferred(name: "Sample VR", width: 3840, height: 2160,
+                                           video3DFormat: "FullSideBySide")
+        XCTAssertEqual(mismatch.projection, .flat)
+    }
+
     func testUnsupportedProjectionHintsLeaveRawPicture() {
         for name in ["VR180 Dual Fisheye HSBS", "VR180FisheyeSBS", "VR360 Cube Map TB", "VR360 EAC", "双鱼眼VR180"] {
             let detection = VRSettings.detected(name: name, width: 4096, height: 2048,

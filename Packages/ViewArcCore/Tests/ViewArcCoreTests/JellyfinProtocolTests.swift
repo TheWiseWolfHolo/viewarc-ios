@@ -80,12 +80,14 @@ final class JellyfinProtocolTests: XCTestCase {
             guard values["parentId"] == "nested-folder", values["recursive"] == "false",
                   values["startIndex"] == "200", values["limit"] == "200",
                   values["includeItemTypes"] == nil, values["mediaTypes"] == nil,
-                  values["fields"]?.contains("MediaSources") == false else { return Fixture(400) }
-            return Fixture(200, #"{"Items":[{"Id":"private-video","Name":"Trip","ParentId":"nested-folder"}],"TotalRecordCount":201}"#)
+                  values["fields"]?.contains("MediaSources") == false,
+                  values["fields"]?.split(separator: ",").contains("Tags") == true else { return Fixture(400) }
+            return Fixture(200, #"{"Items":[{"Id":"private-video","Name":"Trip","ParentId":"nested-folder","Tags":["VR180"]}],"TotalRecordCount":201}"#)
         }
         defer { unregister(server) }
         let page = try await client.items(for: account(server), parentID: "nested-folder", offset: 200)
         XCTAssertEqual(page.items.map(\.id), ["private-video"])
+        XCTAssertEqual(page.items.first?.tags, ["VR180"])
         XCTAssertNil(page.nextOffset)
     }
 
@@ -95,11 +97,13 @@ final class JellyfinProtocolTests: XCTestCase {
             guard let url = request.url,
                   let requestedFields = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                     .queryItems?.first(where: { $0.name == "fields" })?.value,
-                  requestedFields.split(separator: ",").contains("MediaSources") else { return Fixture(400) }
+                  requestedFields.split(separator: ",").contains("MediaSources"),
+                  requestedFields.split(separator: ",").contains("Tags") else { return Fixture(400) }
             switch url.path {
             case "/proxy/Items/video":
                 return Fixture(200, """
-                    {"Id":"video","Overview":"Details","MediaSources":[{"Id":"source-a","DefaultAudioStreamIndex":3,
+                    {"Id":"video","Overview":"Details","Tags":["VR180","VR全景","真8K"],
+                     "MediaSources":[{"Id":"source-a","DefaultAudioStreamIndex":3,
                      "MediaStreams":[{"Index":3,"Type":"Audio","Codec":"aac","Language":"eng"}]},
                      {"Id":"source-b"}]}
                     """)
@@ -118,10 +122,12 @@ final class JellyfinProtocolTests: XCTestCase {
         let partial = try await client.item(for: signedIn, id: "partial")
         XCTAssertEqual(playable.mediaSources?.map(\.id), ["source-a", "source-b"])
         XCTAssertEqual(playable.overview, "Details")
+        XCTAssertEqual(playable.tags, ["VR180", "VR全景", "真8K"])
         XCTAssertEqual(playable.mediaSources?.first?.defaultAudioStreamIndex, 3)
         XCTAssertEqual(playable.mediaSources?.first?.audioStreams.first?.language, "eng")
         XCTAssertEqual(empty.mediaSources, [])
         XCTAssertNil(partial.mediaSources)
+        XCTAssertNil(partial.tags)
     }
 
     @MainActor

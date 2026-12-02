@@ -8,6 +8,7 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
     public let productionYear: Int?
     public let runtimeTicks: Int64?
     public let video3DFormat: String?
+    public let tags: [String]?
     public let primaryImageAspectRatio: Double?
     public let subtitle: String?
     public let kind: String
@@ -22,7 +23,7 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", parentID = "ParentId", overview = "Overview"
-        case productionYear = "ProductionYear", runtimeTicks = "RunTimeTicks", video3DFormat = "Video3DFormat"
+        case productionYear = "ProductionYear", runtimeTicks = "RunTimeTicks", video3DFormat = "Video3DFormat", tags = "Tags"
         case primaryImageAspectRatio = "PrimaryImageAspectRatio", seriesName = "SeriesName"
         case type = "Type", mediaType = "MediaType", locationType = "LocationType", isFolder = "IsFolder"
         case imageTags = "ImageTags", userData = "UserData", mediaSources = "MediaSources"
@@ -39,6 +40,7 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
         productionYear = try fields.decodeIfPresent(Int.self, forKey: .productionYear)
         runtimeTicks = try fields.decodeIfPresent(Int64.self, forKey: .runtimeTicks)
         video3DFormat = try fields.decodeIfPresent(String.self, forKey: .video3DFormat)
+        tags = try fields.decodeIfPresent([String].self, forKey: .tags)
         primaryImageAspectRatio = try fields.decodeIfPresent(Double.self, forKey: .primaryImageAspectRatio)
         subtitle = try fields.decodeIfPresent(String.self, forKey: .seriesName)
         kind = try fields.decodeIfPresent(String.self, forKey: .type) ?? "Unknown"

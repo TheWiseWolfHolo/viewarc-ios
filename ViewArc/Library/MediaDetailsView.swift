@@ -277,7 +277,8 @@ struct MediaDetailsView: View {
             let video = route.source.videoStream
             let detection = VRSettings.detected(name: media.name, sourceName: route.source.name,
                                                 width: video?.width, height: video?.height,
-                                                video3DFormat: video?.video3DFormat ?? route.source.video3DFormat ?? media.video3DFormat)
+                                                video3DFormat: video?.video3DFormat ?? route.source.video3DFormat ?? media.video3DFormat,
+                                                tags: media.tags ?? [])
             let automaticFormat = VRVideoFormat(settings: detection.settings)
             let manualFormat = VRVideoFormatPreferences.load(for: formatKey)
             var settings = VRPreferences.load(for: key) ?? detection.settings
