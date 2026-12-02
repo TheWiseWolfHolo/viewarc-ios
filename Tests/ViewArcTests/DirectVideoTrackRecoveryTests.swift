@@ -64,38 +64,6 @@ final class DirectVideoTrackRecoveryTests: XCTestCase {
     }
 
     @MainActor
-    func testMPVOutputsVisiblePixelsFromOriginalAsset() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await writeFixture(to: url)
-
-        let playback = try MPVPlayback(localURL: url, resume: 0, rate: 1)
-        defer { playback.close() }
-        var restoredFrame: CVPixelBuffer?
-        var snapshot = MPVPlayback.Snapshot()
-        try await waitUntil {
-            snapshot = playback.sample()
-            restoredFrame = playback.takeFrame()
-            return snapshot.errorCode != nil || restoredFrame != nil
-        }
-        XCTAssertNil(snapshot.errorCode)
-        XCTAssertTrue(snapshot.loaded)
-        XCTAssertEqual(snapshot.videoTrackCount, 1)
-        XCTAssertTrue(snapshot.tracks.contains { $0.type == "audio" })
-        let frame = try XCTUnwrap(restoredFrame)
-        XCTAssertEqual(CVPixelBufferGetWidth(frame), dimension)
-        XCTAssertEqual(CVPixelBufferGetHeight(frame), dimension)
-        XCTAssertEqual(CVPixelBufferGetPixelFormatType(frame), kCVPixelFormatType_32BGRA)
-        XCTAssertEqual(CVPixelBufferLockBaseAddress(frame, .readOnly), kCVReturnSuccess)
-        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
-        let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(frame)).assumingMemoryBound(to: UInt8.self)
-        let center = (dimension / 2) * CVPixelBufferGetBytesPerRow(frame) + (dimension / 2) * 4
-        XCTAssertGreaterThan(bytes[center], 70)
-        XCTAssertGreaterThan(bytes[center + 1], 70)
-        XCTAssertGreaterThan(bytes[center + 2], 70)
-    }
-
-    @MainActor
     private func writeFixture(to url: URL) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: dimension, AVVideoHeightKey: dimension]

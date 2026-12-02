@@ -4,9 +4,11 @@
 
 仓库包含完整的 `.xcodeproj`、共享方案、资源与本地 SwiftPM 包。应用链接本地 `Packages/ViewArcCore` 和 `MPVKit` 1.0.0。Xcode 首次解析时需要访问 GitHub 仓库及该版本的发布资产。共享 `Package.resolved` 固定源码提交，SwiftPM 按上游清单的校验和验证下载的 XCFramework。首次解析可以更新锁文件格式，须保留原有版本和提交。无需安装 XcodeGen、CocoaPods 或 Homebrew 包。 [依赖与校验和](THIRD-PARTY.md)
 
-## 无签名构建与测试
+交付签名 IPA 时，直接执行下文的签名、归档与导出。测试由用户安排。真实片源的播放验收由用户在自己的设备上进行。
 
-在仓库根目录、选定 Xcode 后执行：
+## 按需运行无签名构建与自动测试
+
+此节用于单独安排的构建与测试。选定 Xcode 后，在仓库根目录运行脚本：
 
 ```bash
 xcodebuild -version
@@ -15,7 +17,7 @@ xcodebuild -showsdks
 bash scripts/check-macos.sh
 ```
 
-脚本先解析 SwiftPM 包，核对解析前后的 MPVKit 提交。随后运行核心包测试，在同时具备 iPhone 和 iPad 的最新已安装 iOS 18+ runtime 中各运行一次 App 宿主测试，最后编译无签名 Release 真机产物并检查 App 的 arm64 架构。若其中一台模拟器测试失败，脚本仍会尝试另一台和真机构建。宿主测试、应用架构、签名和播放体验分别记录。
+脚本先解析 SwiftPM 包，再运行核心包测试及 iPhone、iPad 模拟器上的 App 宿主测试，最后编译无签名 Release 真机产物。若其中一台模拟器测试失败，脚本仍会尝试另一台和真机构建。
 
 ```bash
 xcrun simctl list runtimes
@@ -38,10 +40,8 @@ xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -list
 xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -resolvePackageDependencies
 xcrun swift test --package-path Packages/ViewArcCore
 xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Debug \
-  -disableAutomaticPackageResolution \
   -destination 'platform=iOS Simulator,id=<UDID>' CODE_SIGNING_ALLOWED=NO test
 xcodebuild -project ViewArc.xcodeproj -scheme ViewArc -configuration Release \
-  -disableAutomaticPackageResolution \
   -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData \
   CODE_SIGNING_ALLOWED=NO build
 ```
@@ -72,4 +72,4 @@ xcodebuild -exportArchive -archivePath "$PWD/build/ViewArc.xcarchive" \
 
 构建 5 的源码、构建记录和签名测试产物在私有仓库和获准的签名环境内交接。交接时附固定依赖清单和实际导出记录。 [第三方组件与许可证](THIRD-PARTY.md)
 
-`.github/workflows/macos.yml` 使用 `macos-26`，在 Actions 页手动启动 **Xcode unsigned build and tests**。它执行同一脚本，在 runner 自带的 runtime 中跑 iPhone 和 iPad，使用只读仓库权限。工作流无需 Jellyfin 账号和 Apple 凭据。runner 镜像清单截至 2026-12-02 列有 26.x iPhone 与 iPad 模拟器，18.x 的最低版本覆盖另用具备该 runtime 的 Mac 或签名真机验证。交接时记录提交哈希、实际 Xcode／Swift／SDK 版本、两台模拟器的机型与 runtime、各自测试结果和无签名编译结果。签名、安装与人工验收分别记录。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
+`.github/workflows/macos.yml` 使用 `macos-26`。需要单独运行自动测试时，可在 Actions 页手动启动 **Xcode unsigned build and tests**。它运行上述脚本，使用 runner 自带的 iPhone 与 iPad 模拟器和只读仓库权限。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
