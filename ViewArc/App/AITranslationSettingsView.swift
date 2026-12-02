@@ -25,85 +25,90 @@ struct AITranslationSettingsView: View {
     @State private var profileStatus: String?
 
     var body: some View {
-        Form {
-            Section {
-                Picker("模式", selection: $preferences.mode) {
-                    ForEach(AITranslationPreferences.Mode.allCases) { Text($0.title).tag($0) }
-                }
-                if preferences.mode == .direct {
-                    Picker("协议", selection: $preferences.directProtocol) {
-                        ForEach(AITranslationPreferences.DirectProtocol.allCases) { Text($0.title).tag($0) }
-                    }
-                }
+        observedForm
+            .safeAreaInset(edge: .bottom) { saveIssueBanner }
+            .confirmationDialog("清理已译字幕？", isPresented: $confirmingClear, titleVisibility: .visible) {
+                Button("清理", role: .destructive) { Task { await clearCache() } }
             }
+    }
+
+    private var observedForm: some View {
+        settingsForm
+            .task { await refreshCacheSize() }
+            .onAppear { settingsDidAppear() }
+            .onChange(of: preferences) { _, draft in preferencesDidChange(draft) }
+            .onChange(of: focusedField) { _, selected in focusDidChange(selected) }
+            .onChange(of: sync.appliedVersion) { _, _ in preferences = AITranslationPreferences.load() }
+            .onDisappear { settingsDidDisappear() }
+    }
+
+    private var settingsForm: some View {
+        Form {
+            modeSection
             ForEach(preferences.slots) { endpointSection(for: $0) }
             subtitleSection
             if preferences.mode == .live {
                 dubbingSection
             }
-            Section("接口连接") {
-                Button("测试连接", action: testConnection).disabled(connectionTask != nil)
-                if connectionTask != nil { ProgressView().accessibilityLabel("正在测试连接") }
-                if let connectionStatus { Text(connectionStatus).font(.footnote).foregroundStyle(.secondary) }
-            }
-            Section("字幕缓存") {
-                if let cacheSize {
-                    LabeledContent("缓存大小", value: ByteCountFormatter.string(fromByteCount: cacheSize, countStyle: .file))
-                }
-                Button("清理已译字幕", role: .destructive) { confirmingClear = true }.disabled(clearing)
-                if let cacheIssue { Text(cacheIssue).font(.footnote).foregroundStyle(ArcTheme.warning) }
-            }
+            connectionSection
+            cacheSection
             profileSection
             AITranslationSyncSettingsView()
         }
         .navigationTitle("AI 实时翻译")
         .scrollDismissesKeyboard(.interactively)
         .onSubmit { focusedField = nil }
-        .task { await refreshCacheSize() }
-        .onAppear {
-            visible = true
-            if saveIssue == nil, focusedField == nil { preferences = AITranslationPreferences.load() }
-            sync.setPendingPreferences(focusedField != nil || saveIssue != nil, editor: editor)
-        }
-        .onChange(of: preferences) { _, draft in
-            if visible, focusedField == nil { persist(draft) }
-            connectionTask?.cancel()
-            connectionTask = nil
-            connectionStatus = nil
-        }
-        .onChange(of: focusedField) { _, selected in
-            guard visible else { return }
-            if selected == nil { persist(preferences) }
-            else { sync.setPendingPreferences(true, editor: editor) }
-        }
-        .onChange(of: sync.appliedVersion) { _, _ in preferences = AITranslationPreferences.load() }
-        .onDisappear {
-            visible = false
-            if focusedField != nil { persist(preferences) }
-            focusedField = nil
-            sync.setPendingPreferences(false, editor: editor)
-            connectionTask?.cancel()
-            connectionTask = nil
-        }
-        .safeAreaInset(edge: .bottom) {
-            if let saveIssue, focusedField == nil {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(saveIssue, systemImage: "exclamationmark.triangle")
-                        .font(.footnote)
-                        .foregroundStyle(ArcTheme.warning)
-                    Button("撤销修改") {
-                        preferences = AITranslationPreferences.load()
-                        saveIssue = nil
-                        sync.setPendingPreferences(false, editor: editor)
-                    }
+    }
+
+    private var modeSection: some View {
+        Section {
+            Picker("模式", selection: $preferences.mode) {
+                ForEach(AITranslationPreferences.Mode.allCases) { Text($0.title).tag($0) }
+            }
+            if preferences.mode == .direct {
+                Picker("协议", selection: $preferences.directProtocol) {
+                    ForEach(AITranslationPreferences.DirectProtocol.allCases) { Text($0.title).tag($0) }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(.regularMaterial)
             }
         }
-        .confirmationDialog("清理已译字幕？", isPresented: $confirmingClear, titleVisibility: .visible) {
-            Button("清理", role: .destructive) { Task { await clearCache() } }
+    }
+
+    private var connectionSection: some View {
+        Section("接口连接") {
+            Button("测试连接", action: testConnection).disabled(connectionTask != nil)
+            if connectionTask != nil {
+                ProgressView().accessibilityLabel("正在测试连接")
+            }
+            if let connectionStatus {
+                Text(connectionStatus).font(.footnote).foregroundStyle(HierarchicalShapeStyle.secondary)
+            }
+        }
+    }
+
+    private var cacheSection: some View {
+        Section("字幕缓存") {
+            if let cacheSize {
+                let size = ByteCountFormatter.string(fromByteCount: cacheSize, countStyle: .file)
+                LabeledContent("缓存大小", value: size)
+            }
+            Button("清理已译字幕", role: .destructive) { confirmingClear = true }.disabled(clearing)
+            if let cacheIssue {
+                Text(cacheIssue).font(.footnote).foregroundStyle(ArcTheme.warning)
+            }
+        }
+    }
+
+    @ViewBuilder private var saveIssueBanner: some View {
+        if let saveIssue, focusedField == nil {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(saveIssue, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(ArcTheme.warning)
+                Button("撤销修改", action: discardDraft)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+            .background(.regularMaterial)
         }
     }
 
@@ -149,6 +154,40 @@ struct AITranslationSettingsView: View {
             .multilineTextAlignment(.trailing)
             .focused($focusedField, equals: AITranslationSettingsField.voice)
             .submitLabel(.done)
+    }
+
+    private func settingsDidAppear() {
+        visible = true
+        if saveIssue == nil, focusedField == nil { preferences = AITranslationPreferences.load() }
+        sync.setPendingPreferences(focusedField != nil || saveIssue != nil, editor: editor)
+    }
+
+    private func settingsDidDisappear() {
+        visible = false
+        if focusedField != nil { persist(preferences) }
+        focusedField = nil
+        sync.setPendingPreferences(false, editor: editor)
+        connectionTask?.cancel()
+        connectionTask = nil
+    }
+
+    private func preferencesDidChange(_ draft: AITranslationPreferences) {
+        if visible, focusedField == nil { persist(draft) }
+        connectionTask?.cancel()
+        connectionTask = nil
+        connectionStatus = nil
+    }
+
+    private func focusDidChange(_ selected: AITranslationSettingsField?) {
+        guard visible else { return }
+        if selected == nil { persist(preferences) }
+        else { sync.setPendingPreferences(true, editor: editor) }
+    }
+
+    private func discardDraft() {
+        preferences = AITranslationPreferences.load()
+        saveIssue = nil
+        sync.setPendingPreferences(false, editor: editor)
     }
 
     private func persist(_ draft: AITranslationPreferences) {

@@ -7,7 +7,7 @@
 | 交付环节 | 状态 |
 | --- | --- |
 | Windows 源码核对 | 已核对播放器、AI 翻译、配置同步、媒体浏览的调用路径和 Git 差异。界面依据 SwiftUI 源码审阅。 |
-| Xcode 设备版编译 | Devin 打包 `3551455` 时，`AITranslationSettingsView.swift` 的目标语言输入框类型检查超时。源码已拆分字幕和同传设置的视图表达式，待重新编译，暂无本轮 unsigned IPA。 |
+| Xcode 设备版编译 | Devin 打包 `3551455` 时，AI 翻译设置页在目标语言输入框类型检查超时。`219ad21` 重打包时，超时移到接口连接区。现已拆开各表单区块、页面修饰器和状态回调，待重新编译，暂无本轮 unsigned IPA。 |
 | 自动化测试 | 本轮未运行或修改测试。`testGyroscopeReversesImmediatelyAtVR180Boundary` 仍断言旧的边界回正行为。 |
 | 真机签名、安装与验收 | 待用户在 iPhone 16 Pro 和 iPad 验收。陀螺仪方向、旋屏画幅、同一原片在播放和暂停时的流畅度，以及翻译时序与多设备同步均无本轮实测结果。 |
 
