@@ -149,18 +149,17 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         reportDisplayIfChanged(for: view)
     }
 
-    func displayTick(in view: MTKView, hostTime: CFTimeInterval, frameInterval: CFTimeInterval,
-                     playerTime: CMTime, playerAdvances: Bool) {
+    func displayTick(in view: MTKView, hostTime: CFTimeInterval, frameInterval: CFTimeInterval, player: AVPlayer) {
         let size = view.drawableSize
         guard active, let scene = view.window?.windowScene, size.width > 0, size.height > 0 else { return }
         self.hostTime = hostTime
-        self.playerTime = playerTime
-        self.playerAdvances = playerAdvances
+        playerAdvances = player.timeControlStatus == .playing
+        playerTime = !playerAdvances || frame?.generation != outputGeneration ? player.currentTime() : .invalid
         let orientation: UIInterfaceOrientation
         if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
         else { orientation = scene.interfaceOrientation }
         viewportFrame = VRStateController.shared.frame(settings: settings, interface: orientation, owner: self,
-                                                       resetGeneration: resetGeneration, viewportAspect: Double(size.width / size.height),
+                                                       resetGeneration: resetGeneration,
                                                        targetTimestamp: hostTime, frameInterval: frameInterval)
         view.draw()
     }

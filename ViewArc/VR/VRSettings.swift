@@ -104,7 +104,7 @@ struct VRSettings: Codable, Hashable, Sendable {
     var projection: VRProjection = .flat
     var stereo: VRStereoLayout = .mono
     var eye: VREye = .left
-    var motionEnabled = false
+    var motionEnabled = true
     var fieldOfView: Double = 80
     var sensitivity: Double = 1
     var packing: StereoPacking = .automatic
@@ -235,7 +235,7 @@ enum VRPreferences {
 }
 
 struct GlobalVRPreferences: Codable, Hashable, Sendable {
-    var motionEnabled = false
+    var motionEnabled = true
     var horizonLock = true
     var fieldOfView: Double = 80
     var sensitivity: Double = 1
@@ -284,6 +284,8 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
     let stereo: VRStereoLayout
     let packing: StereoPacking
     let eye: VREye?
+    let motionEnabled: Bool?
+    let horizonLock: Bool?
     let eyeSwap: Bool
     let horizontalFlip: Bool
     let verticalFlip: Bool
@@ -296,6 +298,8 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         stereo = settings.stereo
         packing = settings.packing
         eye = settings.eye == global.eye ? nil : settings.eye
+        motionEnabled = settings.motionEnabled == global.motionEnabled ? nil : settings.motionEnabled
+        horizonLock = settings.horizonLock == global.horizonLock ? nil : settings.horizonLock
         eyeSwap = settings.eyeSwap
         horizontalFlip = settings.horizontalFlip
         verticalFlip = settings.verticalFlip
@@ -309,6 +313,8 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         settings.stereo = stereo
         settings.packing = packing
         if let eye { settings.eye = eye }
+        if let motionEnabled { settings.motionEnabled = motionEnabled }
+        if let horizonLock { settings.horizonLock = horizonLock }
         settings.eyeSwap = eyeSwap
         settings.horizontalFlip = horizontalFlip
         settings.verticalFlip = verticalFlip

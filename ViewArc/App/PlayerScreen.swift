@@ -40,7 +40,8 @@ struct PlayerScreen: View {
     @State private var segments: [MediaSegment] = []
     @State private var skippedSegments: Set<String> = []
     @State private var showingSubtitlePicker = false
-    @State private var lockedOrientation = false
+    @State private var screenOrientation: PlaybackScreenOrientation = .automatic
+    @State private var showOrientationIssue = false
     @State private var temporaryRate: Float?
     @State private var previousRate: Float?
     @State private var adjustment: PlayerGestureAdjustment?
@@ -221,7 +222,9 @@ struct PlayerScreen: View {
 
     private var keyboardStage: some View {
         stage
-            .background(PlayerWindowReader { windowScene = $0 }.allowsHitTesting(false))
+            .background(PlayerWindowReader { scene in
+                if let scene { windowScene = scene }
+            }.allowsHitTesting(false))
             .focusable(!voiceOver)
             .focused($keyboardControls)
             .focusEffectDisabled()
@@ -259,8 +262,13 @@ struct PlayerScreen: View {
                 controller.player.allowsExternalPlayback = flat
                 if !flat { pictureInPicture.attach(nil) }
             }
-            .onChange(of: windowScene) { _, scene in
-                if autoLandscape { OrientationLockController.shared.preferLandscape(in: scene) }
+            .onChange(of: windowScene) { previous, scene in
+                OrientationLockController.shared.finishPlayback(in: previous, restorePortrait: false)
+                if let scene, screenOrientation != .automatic {
+                    applyScreenOrientation(screenOrientation, in: scene, restoring: .automatic)
+                } else if autoLandscape {
+                    OrientationLockController.shared.preferLandscape(in: scene)
+                }
             }
     }
 
@@ -312,6 +320,9 @@ struct PlayerScreen: View {
             .fileImporter(isPresented: $showingSubtitlePicker, allowedContentTypes: Self.subtitleTypes) { result in
                 Task { await importSubtitle(result) }
             }
+            .alert("当前窗口无法旋转", isPresented: $showOrientationIssue) {
+                Button("好", role: .cancel) {}
+            }
     }
 
     private func openCurrentPresentation() async {
@@ -320,7 +331,6 @@ struct PlayerScreen: View {
         autoAdvanceCancelled = false
         controller.backgroundAudioEnabled = backgroundAudio
         pictureInPicture.onActiveChanged = { [weak controller] in controller?.isPictureInPictureActive = $0 }
-        if autoLandscape { OrientationLockController.shared.preferLandscape(in: windowScene) }
         configureRemoteControls()
         await controller.open(presentation.input, preserveViewport: preserveViewport)
     }
@@ -404,6 +414,7 @@ struct PlayerScreen: View {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 }
             }
+            screenOrientationMenu
             Menu {
                 Button(showingStats ? "隐藏实时统计" : "显示实时统计", systemImage: "waveform.path.ecg") { showingStats.toggle() }
                 Button("播放诊断", systemImage: "doc.text.magnifyingglass") { showingDiagnostics = true }
@@ -412,10 +423,6 @@ struct PlayerScreen: View {
                     screenLocked = true
                     showUnlock = true
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                }
-                Button(lockedOrientation ? "解除方向锁定" : "锁定方向", systemImage: "lock.rotation") {
-                    lockedOrientation.toggle()
-                    OrientationLockController.shared.setLocked(lockedOrientation, scene: windowScene)
                 }
                 if flatNative {
                     Button("画中画", systemImage: "pip.enter") { pictureInPicture.toggle() }
@@ -434,6 +441,37 @@ struct PlayerScreen: View {
         .foregroundStyle(.white)
         .buttonStyle(.plain)
         .controlSize(.large)
+    }
+
+    private var screenOrientationMenu: some View {
+        Menu {
+            Picker("屏幕方向", selection: Binding(get: { screenOrientation }, set: selectScreenOrientation)) {
+                ForEach(PlaybackScreenOrientation.allCases) { option in
+                    if option != .portraitUpsideDown || UIDevice.current.userInterfaceIdiom == .pad {
+                        Text(option.title).tag(option)
+                    }
+                }
+            }
+        } label: {
+            Label("屏幕方向", systemImage: "rotate.right").labelStyle(.iconOnly)
+                .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle()).contentShape(Rectangle())
+        }
+        .accessibilityValue(screenOrientation.title)
+        .disabled(windowScene == nil)
+    }
+
+    private func selectScreenOrientation(_ next: PlaybackScreenOrientation) {
+        guard let windowScene, screenOrientation != next else { return }
+        applyScreenOrientation(next, in: windowScene, restoring: screenOrientation)
+    }
+
+    private func applyScreenOrientation(_ next: PlaybackScreenOrientation, in scene: UIWindowScene,
+                                        restoring previous: PlaybackScreenOrientation) {
+        screenOrientation = next
+        OrientationLockController.shared.setMode(next, in: scene) {
+            screenOrientation = previous
+            showOrientationIssue = true
+        }
     }
 
     private var transport: some View {
@@ -479,6 +517,7 @@ struct PlayerScreen: View {
                     ArcFilterPill(title: "\(controller.rate.formatted())×") { openDrawer(.playback) }
                     ArcFilterPill(title: "音轨与字幕", symbol: "captions.bubble") { openDrawer(.tracks) }
                     ArcFilterPill(title: controller.vrSettings.projection.title, symbol: "viewfinder") { openDrawer(.picture) }
+                    if controller.vrSettings.projection != .flat { gyroscopeControl }
                     if queue?.items.isEmpty == false {
                         ArcFilterPill(title: "分段与章节", symbol: "list.bullet") { openDrawer(.playback) }
                     }
@@ -492,6 +531,14 @@ struct PlayerScreen: View {
         }
         .frame(maxWidth: 1_080)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { transportHeight = $0 }
+    }
+
+    private var gyroscopeControl: some View {
+        let enabled = controller.vrSettings.motionEnabled
+        return ArcFilterPill(title: "陀螺仪", symbol: "gyroscope", selected: enabled) {
+            controller.vrSettings.motionEnabled.toggle()
+        }
+        .accessibilityValue(enabled ? "开启" : "关闭")
     }
 
     private var centerControls: some View {

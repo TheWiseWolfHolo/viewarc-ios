@@ -168,6 +168,7 @@ final class PlaybackController {
     @ObservationIgnored private var relayResumeTask: Task<Void, Never>?
     @ObservationIgnored private var localMediaURL: URL?
     @ObservationIgnored private var mpvPlayback: MPVPlayback?
+    @ObservationIgnored private var lastMPVSnapshot: MPVPlayback.Snapshot?
     @ObservationIgnored private var lastMPVTimelineUpdate: TimeInterval = 0
     @ObservationIgnored private var lastMPVMetricsUpdate: TimeInterval = 0
     @ObservationIgnored private var mpvTracks: [MPVPlayback.Track] = []
@@ -576,9 +577,9 @@ final class PlaybackController {
         }
     }
 
-    func updateMPVProjection(_ projection: MPVProjection, generation: Int) {
+    func updateMPVProjection(_ projection: MPVProjection, generation: Int, timestamp: CFTimeInterval) {
         guard generation == transportGeneration else { return }
-        mpvPlayback?.updateProjection(projection, settings: vrSettings)
+        mpvPlayback?.updateProjection(projection, settings: vrSettings, timestamp: timestamp)
     }
 
     func updateMPVRefreshRate(_ fps: Int, generation: Int) {
@@ -592,23 +593,29 @@ final class PlaybackController {
         mpvPlayback?.setDisplay(extended: extended, wideGamut: wideGamut)
     }
 
-    private func sampleMPV(_ playback: MPVPlayback) {
+    private func sampleMPV(_ playback: MPVPlayback, force: Bool = false) {
         let snapshot = playback.sample()
+        let previous = lastMPVSnapshot
+        guard force || previous != snapshot || snapshot.seekCompleted || snapshot.seekError != nil
+                || snapshot.subtitleError != nil else { return }
+        lastMPVSnapshot = snapshot
         if let code = snapshot.errorCode {
             mpvErrorCode = code
             fail(itemReachedReady ? .reading : .externalOpening, error: nil)
             return
         }
-        if let seconds = snapshot.duration, seconds > 0 { duration = seconds }
+        if let seconds = snapshot.duration, seconds > 0, duration != seconds { duration = seconds }
         let now = ProcessInfo.processInfo.systemUptime
+        let previousPosition = position
         if let seconds = snapshot.position, !snapshot.seeking || snapshot.seekCompleted,
-           snapshot.seekCompleted || snapshot.seekError != nil || now - lastMPVTimelineUpdate >= 0.1 {
-            position = max(0, seconds)
+           snapshot.seekCompleted || snapshot.seekError != nil || previous?.paused != snapshot.paused
+               || now - lastMPVTimelineUpdate >= 0.1 {
+            if position != max(0, seconds) { position = max(0, seconds) }
             lastMPVTimelineUpdate = now
         }
-        mpvPaused = snapshot.paused
-        mpvBuffering = snapshot.buffering
-        mpvCanSeek = snapshot.canSeek
+        if mpvPaused != snapshot.paused { mpvPaused = snapshot.paused }
+        if mpvBuffering != snapshot.buffering { mpvBuffering = snapshot.buffering }
+        if mpvCanSeek != snapshot.canSeek { mpvCanSeek = snapshot.canSeek }
         let seeking = snapshot.loaded && snapshot.seeking && !mpvSeekTimedOut
         let seekChanged = isSeekingMPV != seeking || snapshot.seekCompleted || snapshot.seekError != nil
         if seekChanged || now - lastMPVMetricsUpdate >= 0.25 {
@@ -667,22 +674,30 @@ final class PlaybackController {
                 + externalSubtitleOptions
             canDisableSubtitle = !subtitleOptions.isEmpty
         }
-        selectedAudioID = snapshot.selectedAudio
-        let activeSidecar = mpvTracks.first { $0.type == "sub" && $0.id == snapshot.selectedSubtitle && $0.externalPath != nil }
-        activeExternalSubtitleIndex = activeSidecar?.streamIndex
-        selectedSubtitleID = activeExternalSubtitleIndex.map { "jellyfin-subtitle:\($0)" } ?? snapshot.selectedSubtitle
-        updateMPVSubtitle(snapshot.subtitleText)
+        if selectedAudioID != snapshot.selectedAudio { selectedAudioID = snapshot.selectedAudio }
+        let subtitleChanged = tracksChanged || previous?.selectedSubtitle != snapshot.selectedSubtitle
+        if subtitleChanged {
+            let activeSidecar = mpvTracks.first { $0.type == "sub" && $0.id == snapshot.selectedSubtitle && $0.externalPath != nil }
+            activeExternalSubtitleIndex = activeSidecar?.streamIndex
+            selectedSubtitleID = activeExternalSubtitleIndex.map { "jellyfin-subtitle:\($0)" } ?? snapshot.selectedSubtitle
+        }
+        if becameReady || subtitleChanged || position != previousPosition || previous?.subtitleText != snapshot.subtitleText {
+            updateMPVSubtitle(snapshot.subtitleText)
+        }
         if snapshot.subtitleError != nil { trackSelectionNotice = "当前字幕未能加载。" }
-        videoTrackCount = snapshot.videoTrackCount
-        mpvUsesHardware = snapshot.hardwareDecode
+        if videoTrackCount != snapshot.videoTrackCount { videoTrackCount = snapshot.videoTrackCount }
+        if mpvUsesHardware != snapshot.hardwareDecode { mpvUsesHardware = snapshot.hardwareDecode }
         if mpvDroppedFrames != snapshot.droppedFrames { mpvDroppedFrames = snapshot.droppedFrames }
-        mpvHardwareFormat = snapshot.hardwareFormat
-        mpvProjectingVideoPlanes = snapshot.projectingVideoPlanes
-        mpvHDRTransfer = snapshot.hdrTransfer
-        if snapshot.decoderWarnings + snapshot.audioWarnings + snapshot.videoWarnings > 0 {
+        if mpvHardwareFormat != snapshot.hardwareFormat { mpvHardwareFormat = snapshot.hardwareFormat }
+        if mpvProjectingVideoPlanes != snapshot.projectingVideoPlanes { mpvProjectingVideoPlanes = snapshot.projectingVideoPlanes }
+        if mpvHDRTransfer != snapshot.hdrTransfer { mpvHDRTransfer = snapshot.hdrTransfer }
+        if snapshot.decoderWarnings + snapshot.audioWarnings + snapshot.videoWarnings > 0,
+           previous?.decoderWarnings != snapshot.decoderWarnings || previous?.audioWarnings != snapshot.audioWarnings
+            || previous?.videoWarnings != snapshot.videoWarnings {
             mpvWarningCounts = "mpv 警告 · 解码 \(snapshot.decoderWarnings) · 音频 \(snapshot.audioWarnings) · 视频输出 \(snapshot.videoWarnings)"
         }
-        if let width = snapshot.decodedWidth, let height = snapshot.decodedHeight, width > 0, height > 0 {
+        if let width = snapshot.decodedWidth, let height = snapshot.decodedHeight, width > 0, height > 0,
+           previous?.decodedWidth != width || previous?.decodedHeight != height {
             mpvDecodedSize = "\(width) × \(height)"
         }
         if let stereo = snapshot.stereo, automaticVRFormat.packing == .automatic,
@@ -695,7 +710,8 @@ final class PlaybackController {
         if becameReady { activatePlayback() }
         if becameReady || tracksChanged { synchronizeTranslationSource() }
         guard status != .failed else { return }
-        status = isPlaying && snapshot.buffering ? .buffering : .ready
+        let playbackStatus: PlaybackStatus = isPlaying && snapshot.buffering ? .buffering : .ready
+        if status != playbackStatus { status = playbackStatus }
 #if targetEnvironment(simulator)
         if snapshot.videoConfigured, snapshot.videoTrackCount > 0 { panoramaPresentation = .displayed }
 #endif
@@ -717,6 +733,7 @@ final class PlaybackController {
 
     private func stopMPV() {
         mpvPlayback?.close()
+        lastMPVSnapshot = nil
         mpvPlayback = nil
         mpvSeekTarget = nil
         isSeekingMPV = false
@@ -829,7 +846,7 @@ final class PlaybackController {
             do { try await Task.sleep(for: .seconds(15)) }
             catch { return }
             guard let self, let playback, self.mpvPlayback === playback else { return }
-            self.sampleMPV(playback)
+            self.sampleMPV(playback, force: true)
             guard !Task.isCancelled, self.mpvPlayback === playback, playback.expireSeek(id: id) else { return }
             self.mpvSeekDeadline = nil
             self.mpvSeekTimedOut = true
@@ -1238,6 +1255,7 @@ final class PlaybackController {
                 kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [String: String]()
             ])
+            output.suppressesPlayerRendering = true
             item.add(output)
             videoOutputGeneration += 1
             videoOutput = output
@@ -1399,8 +1417,12 @@ final class PlaybackController {
         activeExternalSubtitleIndex = nil
         explicitlyDisabledSubtitles = id == nil
         if let mpvPlayback {
-            mpvPlayback.selectSubtitle(id)
-            subtitleText = ""
+            if id == mpvPlayback.selectedSubtitleTrackID {
+                refreshSubtitleAppearance()
+            } else {
+                mpvPlayback.selectSubtitle(id)
+                subtitleText = ""
+            }
             return
         }
         guard let item = player.currentItem else { return }

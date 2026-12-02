@@ -234,6 +234,7 @@ vec4 hook() {
     // only when sampling the source, after computing the common viewport ray.
     position -= HOOKED_off / HOOKED_size;
 #endif
+    // The MoltenVK swapchain and mpv's destination rectangle may resize on different frames.
     float aspect = viewarc_viewport_aspect > 0.0 ? viewarc_viewport_aspect : abs(target_size.x / target_size.y);
     ArcView view = arcView(position, aspect, int(viewarc_eye), viewarc_display > 0.5,
                            viewarc_eye_swap > 0.5, vec3(viewarc_ipd, viewarc_k1, viewarc_k2));

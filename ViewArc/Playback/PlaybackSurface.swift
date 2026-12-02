@@ -125,10 +125,10 @@ private struct MetalPlaybackView: UIViewRepresentable {
     func makeUIView(context: Context) -> MTKView {
         let device = MTLCreateSystemDefaultDevice()
         let view = MTKView(frame: .zero, device: device)
-        view.clearColor = MTLClearColorMake(0, 0, 0, 0)
-        view.backgroundColor = .clear
-        view.isOpaque = false
-        view.layer.isOpaque = false
+        view.clearColor = MTLClearColorMake(0, 0, 0, 1)
+        view.backgroundColor = .black
+        view.isOpaque = true
+        view.layer.isOpaque = true
         view.enableSetNeedsDisplay = false
         view.isPaused = true
         if let device, let renderer = PanoramaRenderer(device: device, onEvent: { [weak controller] event, generation in
@@ -195,9 +195,7 @@ private struct MetalPlaybackView: UIViewRepresentable {
             let player = controller.player
             let frameInterval = previousTimestamp.map { link.timestamp - $0 } ?? (link.targetTimestamp - link.timestamp)
             previousTimestamp = link.timestamp
-            renderer.displayTick(in: view, hostTime: link.targetTimestamp, frameInterval: frameInterval,
-                                 playerTime: player.currentTime(),
-                                 playerAdvances: player.timeControlStatus == .playing)
+            renderer.displayTick(in: view, hostTime: link.targetTimestamp, frameInterval: frameInterval, player: player)
         }
 
         func reportUnavailable(generation: Int) {

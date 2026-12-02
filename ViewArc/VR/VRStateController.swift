@@ -3,6 +3,7 @@ import simd
 
 struct VRViewportMotion {
     private(set) var manualAngles = SIMD2<Double>.zero
+    private var appliedManualAngles = SIMD2<Double>.zero
     private var velocity = SIMD2<Double>.zero
     private var baseFieldOfView: Double?
     private var zoomFieldOfView: Double?
@@ -45,21 +46,39 @@ struct VRViewportMotion {
     }
 
     mutating func angles(device: SIMD2<Double>, tilt: Double, yawLimit: Double?) -> SIMD2<Double> {
-        let desiredYaw = manualAngles.x + device.x
-        let yaw = if let yawLimit {
-            min(max(desiredYaw, -yawLimit), yawLimit)
+        let yaw: Double
+        if let yawLimit {
+            let result = Self.boundedAngle(manual: manualAngles.x, applied: appliedManualAngles.x, input: device.x, limit: yawLimit)
+            yaw = result.angle
+            manualAngles.x = result.manual
         } else {
-            desiredYaw.remainder(dividingBy: 2 * .pi)
+            yaw = (manualAngles.x + device.x).remainder(dividingBy: 2 * .pi)
+            manualAngles.x = yaw - device.x
         }
-        let pitchLimit = 85 * Double.pi / 180
-        let pitch = min(max(manualAngles.y + device.y + tilt, -pitchLimit), pitchLimit)
-        // Absorb input outside the limits. Reversing direction moves the viewport on the next frame.
-        manualAngles = SIMD2(yaw - device.x, pitch - device.y - tilt)
-        return SIMD2(yaw, pitch)
+        let pitch = Self.boundedAngle(manual: manualAngles.y, applied: appliedManualAngles.y,
+                                      input: device.y + tilt, limit: 85 * .pi / 180)
+        manualAngles.y = pitch.manual
+        appliedManualAngles = manualAngles
+        return SIMD2(yaw, pitch.angle)
+    }
+
+    private static func boundedAngle(manual: Double, applied: Double, input: Double, limit: Double)
+        -> (angle: Double, manual: Double) {
+        let previous = min(max(applied + input, -limit), limit)
+        let angle = min(max(previous + (manual - applied), -limit), limit)
+        // Only a deliberate drag changes the offset. Device rotation past an edge cannot move the center.
+        return (angle, angle == previous ? applied : angle - input)
+    }
+
+    mutating func preserveView(at angles: SIMD2<Double>, tilt: Double) {
+        let pending = manualAngles - appliedManualAngles
+        appliedManualAngles = SIMD2(angles.x, angles.y - tilt)
+        manualAngles = appliedManualAngles + pending
     }
 
     mutating func recenter() {
         manualAngles = .zero
+        appliedManualAngles = .zero
         stopInertia()
     }
 
@@ -127,8 +146,7 @@ final class VRStateController {
     private var previousDeviceYaw: Double?
 
     func frame(settings: VRSettings, interface: UIInterfaceOrientation, owner: AnyObject,
-               resetGeneration: Int, viewportAspect: Double,
-               targetTimestamp: TimeInterval, frameInterval: TimeInterval) -> Frame {
+               resetGeneration: Int, targetTimestamp: TimeInterval, frameInterval: TimeInterval) -> Frame {
         if resetGeneration != self.resetGeneration {
             self.resetGeneration = resetGeneration
             recenter()
@@ -140,23 +158,32 @@ final class VRStateController {
         else { sensorOwners.remove(identifier) }
         motion.setActive(!sensorOwners.isEmpty)
         let fieldOfView = viewport.fieldOfView(base: settings.constrainedFieldOfView)
+        let tilt = settings.constrainedTiltOffset * .pi / 180
+        if !motionEnabled, previousDeviceYaw != nil {
+            let view = VRViewportMotion.deviceAngles(current.rotation, previousYaw: nil, horizonLock: true)
+            viewport.preserveView(at: SIMD2(view.x, view.y), tilt: tilt)
+            previousDeviceYaw = nil
+            motion.reset()
+        }
         if settings.projection == .flat {
             return publish(Frame(rotation: ProjectionMath.orientation(yaw: 0, pitch: 0), fieldOfView: fieldOfView,
                                  subtitleAnchorYaw: subtitleAnchorYaw))
         }
-        let device: SIMD3<Double>
+        var device = SIMD3<Double>.zero
         if motionEnabled {
             let attitude = motion.orientation(for: interface, targetTimestamp: targetTimestamp)
             device = VRViewportMotion.deviceAngles(attitude, previousYaw: previousDeviceYaw, horizonLock: settings.horizonLock)
+            if settings.projection == .vr180, abs(device.x) > .pi / 2, let previousDeviceYaw {
+                // Keep the same edge while the phone is aimed behind the captured hemisphere.
+                let turn = (device.x - previousDeviceYaw).remainder(dividingBy: 2 * .pi)
+                device.x = previousDeviceYaw + turn
+            }
             previousDeviceYaw = device.x
-        } else {
-            device = .zero
-            previousDeviceYaw = nil
         }
         viewport.advanceInertia(interval: frameInterval)
-        let eyeAspect = settings.display == .headset ? viewportAspect * 0.5 : viewportAspect
-        let limit = settings.projection == .vr180 ? ProjectionMath.yawLimit(verticalFOV: fieldOfView, viewportAspect: eyeAspect) : nil
-        let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: settings.constrainedTiltOffset * .pi / 180, yawLimit: limit)
+        // View directions may reach the edge of the captured hemisphere. Both renderers mask rays beyond it.
+        let limit = settings.projection == .vr180 ? Double.pi / 2 : nil
+        let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: tilt, yawLimit: limit)
         var rotation = ProjectionMath.orientation(yaw: angles.x, pitch: angles.y)
         if !settings.horizonLock { rotation = rotation * simd_quatf(angle: Float(device.z), axis: SIMD3(0, 0, 1)) }
         return publish(Frame(rotation: rotation, fieldOfView: fieldOfView, subtitleAnchorYaw: subtitleAnchorYaw))

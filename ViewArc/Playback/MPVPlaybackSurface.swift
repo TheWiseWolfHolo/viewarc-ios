@@ -27,9 +27,18 @@ struct MPVProjection {
         return [String(aspect), String(Float(fieldOfView * .pi / 180)), String(q.x), String(q.y), String(q.z), String(q.w)]
     }
 
-    func isDifferent(from other: MPVProjection) -> Bool {
-        settings != other.settings || abs(aspect - other.aspect) >= 0.0001 || abs(fieldOfView - other.fieldOfView) >= 0.001
-            || VRViewportMotion.rotationChanged(rotation, other.rotation)
+    func layoutChanged(from other: MPVProjection) -> Bool {
+        settings != other.settings || abs(aspect - other.aspect) >= 0.0001
+    }
+
+    func poseChanged(from other: MPVProjection, playing: Bool) -> Bool {
+        if abs(fieldOfView - other.fieldOfView) >= (playing ? 0.12 : 0.001) { return true }
+        guard playing else { return VRViewportMotion.rotationChanged(rotation, other.rotation) }
+        // Coalesce subpixel gyro motion without losing the eventual accumulated pose.
+        let current = simd_normalize(SIMD4<Double>(rotation.vector))
+        let prior = simd_normalize(SIMD4<Double>(other.rotation.vector))
+        let halfAngle = 0.12 * Double.pi / 360
+        return abs(simd_dot(current, prior)) < cos(halfAngle)
     }
 }
 
@@ -98,6 +107,7 @@ final class MPVMetalLayer: CAMetalLayer {
 #if !targetEnvironment(simulator)
         if presentationLock.withLock({ onPresented != nil }) {
             let size = CGSize(width: CGFloat(drawable.texture.width), height: CGFloat(drawable.texture.height))
+            if size.width <= 1 || size.height <= 1 { return drawable }
             drawable.addPresentedHandler { [weak self] presented in
                 guard presented.presentedTime > 0, let self else { return }
                 let handler = self.presentationLock.withLock {
@@ -110,14 +120,6 @@ final class MPVMetalLayer: CAMetalLayer {
         }
 #endif
         return drawable
-    }
-
-    override var drawableSize: CGSize {
-        get { super.drawableSize }
-        set {
-            // The swapchain uses a temporary 1×1 drawable while draining. Keep the drawable sized to the view.
-            if newValue.width > 1, newValue.height > 1 { super.drawableSize = newValue }
-        }
     }
 
     override var wantsExtendedDynamicRangeContent: Bool {
@@ -163,16 +165,29 @@ struct MPVPlaybackSurface: UIViewRepresentable {
         var supportsEDR: Bool { (window?.windowScene?.screen.potentialEDRHeadroom ?? 1) > 1 }
         var supportsWideGamut: Bool { traitCollection.displayGamut == .P3 }
         var onLayoutChanged: (() -> Void)?
+        private(set) var viewportSize = CGSize.zero
         private var previousEDR: Bool?
         private var previousWideGamut: Bool?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            setNeedsLayout()
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
             guard let screen = window?.windowScene?.screen, bounds.width > 0, bounds.height > 0 else { return }
-            metalLayer.contentsScale = screen.scale
             let size = CGSize(width: (bounds.width * screen.scale).rounded(), height: (bounds.height * screen.scale).rounded())
-            let sizeChanged = metalLayer.drawableSize != size
-            if sizeChanged { metalLayer.drawableSize = size }
+            let sizeChanged = viewportSize != size
+            if sizeChanged || metalLayer.contentsScale != screen.scale {
+                viewportSize = size
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                metalLayer.contentsScale = screen.scale
+                // MoltenVK may temporarily use a 1×1 drawable while draining a retiring swapchain.
+                metalLayer.drawableSize = size
+                CATransaction.commit()
+            }
             let displayChanged = previousEDR != supportsEDR || previousWideGamut != supportsWideGamut
             if displayChanged {
                 previousEDR = supportsEDR
@@ -241,7 +256,7 @@ struct MPVPlaybackSurface: UIViewRepresentable {
 
         @objc private func updateProjection(_ link: CADisplayLink) {
             guard let view, let scene = view.window?.windowScene else { return }
-            let size = view.metalLayer.drawableSize
+            let size = view.viewportSize
             guard size.width > 1, size.height > 1 else { return }
             let orientation: UIInterfaceOrientation
             if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
@@ -258,7 +273,7 @@ struct MPVPlaybackSurface: UIViewRepresentable {
             }
             let aspect = Float(size.width / size.height)
             let frame = VRStateController.shared.frame(settings: settings, interface: orientation, owner: self,
-                                                        resetGeneration: resetGeneration, viewportAspect: Double(aspect),
+                                                        resetGeneration: resetGeneration,
                                                         targetTimestamp: link.targetTimestamp, frameInterval: observedInterval)
             let parameters = MPVProjection(settings: settings, rotation: frame.rotation, aspect: aspect, fieldOfView: frame.fieldOfView)
             let extended = view.supportsEDR
@@ -273,7 +288,7 @@ struct MPVPlaybackSurface: UIViewRepresentable {
                     lastReportedRefreshRate = displayFPS
                     controller.updateMPVRefreshRate(displayFPS, generation: generation)
                 }
-                controller.updateMPVProjection(parameters, generation: generation)
+                controller.updateMPVProjection(parameters, generation: generation, timestamp: link.targetTimestamp)
             }
             if lastExtendedDisplay != extended || lastWideDisplay != wide {
                 lastExtendedDisplay = extended

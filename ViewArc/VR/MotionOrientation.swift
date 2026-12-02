@@ -12,7 +12,7 @@ enum MotionPrediction {
         let angle = Float(speed * min(lead, maximumLead))
         guard angle.isFinite else { return orientation }
         let delta = simd_quatf(angle: -angle, axis: SIMD3<Float>(angularVelocity / speed))
-        // Core Motion's attitude maps reference to device. Angular velocity is in device axes.
+        // A reference-to-device transform receives the inverse of the rotation in device axes.
         return simd_normalize(delta * orientation)
     }
 
@@ -33,6 +33,7 @@ final class MotionOrientation {
     private var renderTimestamp: TimeInterval?
     private var lastStoppedTimestamp: TimeInterval?
     private var priorInterfaceOrientation: UIInterfaceOrientation?
+    private var reversesAttitude: Bool?
     private var anchor = MotionOrientation.identity
     private static let identity = simd_quatf(angle: 0, axis: SIMD3(0, 1, 0))
 
@@ -68,16 +69,34 @@ final class MotionOrientation {
         let interface = interfaceOrientation == .unknown ? priorInterfaceOrientation ?? .portrait : interfaceOrientation
         if renderTimestamp == targetTimestamp, priorInterfaceOrientation == interface, let filtered { return filtered }
         let quaternion = motion.attitude.quaternion
-        let deviceFromReference = simd_quatf(ix: Float(quaternion.x), iy: Float(quaternion.y),
-                                             iz: Float(quaternion.z), r: Float(quaternion.w))
+        let attitude = simd_quatf(ix: Float(quaternion.x), iy: Float(quaternion.y),
+                                 iz: Float(quaternion.z), r: Float(quaternion.w))
+        let wasReversed = reversesAttitude ?? false
+        if reversesAttitude == nil {
+            reversesAttitude = Self.attitudeNeedsInverse(attitude, gravity: motion.gravity)
+        }
+        let referenceFromDevice = reversesAttitude == true ? attitude.inverse : attitude
         let screenToDevice = Self.screenToDevice(interface)
-        if reference == nil { reference = deviceFromReference.inverse * screenToDevice }
-        guard let reference else { return anchor }
         let rate = motion.rotationRate
         let angularVelocity = SIMD3<Double>(rate.x, rate.y, rate.z)
-        let predicted = MotionPrediction.deviceFromReference(deviceFromReference, angularVelocity: angularVelocity,
+        let predicted = MotionPrediction.deviceFromReference(referenceFromDevice.inverse, angularVelocity: angularVelocity,
                                                               lead: targetTimestamp - motion.timestamp)
         let referenceFromScreen = predicted.inverse * screenToDevice
+        if reference == nil {
+            reference = referenceFromScreen
+        } else if wasReversed != (reversesAttitude ?? false) || priorInterfaceOrientation != interface {
+            if let filtered {
+                if priorInterfaceOrientation == interface {
+                    anchor = filtered
+                } else {
+                    // Keep looking at the same point when UIKit changes the screen's up direction.
+                    let angles = ProjectionMath.yawPitchRoll(filtered)
+                    anchor = ProjectionMath.orientation(yaw: Double(angles.x), pitch: Double(angles.y))
+                }
+            }
+            reference = referenceFromScreen
+        }
+        guard let reference else { return anchor }
         let panorama = anchor * ProjectionMath.relativeDeviceOrientation(reference: reference, current: referenceFromScreen)
         if let previous = filtered, let renderTimestamp, priorInterfaceOrientation == interface {
             let weight = MotionPrediction.filterWeight(angularSpeed: simd_length(angularVelocity), elapsed: targetTimestamp - renderTimestamp)
@@ -90,6 +109,17 @@ final class MotionOrientation {
         renderTimestamp = targetTimestamp
         priorInterfaceOrientation = interface
         return filtered ?? anchor
+    }
+
+    private static func attitudeNeedsInverse(_ attitude: simd_quatf, gravity: CMAcceleration) -> Bool? {
+        let deviceDown = SIMD3<Float>(Float(gravity.x), Float(gravity.y), Float(gravity.z))
+        let referenceDown = SIMD3<Float>(0, 0, -1)
+        // A pose maps measured device gravity onto -Z in the vertical reference frame.
+        let direct = simd_dot(attitude.act(deviceDown), referenceDown)
+        let reversed = simd_dot(attitude.inverse.act(deviceDown), referenceDown)
+        // A flat phone can agree in both directions. Keep sampling until the pose distinguishes them.
+        guard max(direct, reversed) > 0.9, abs(direct - reversed) > 0.2 else { return nil }
+        return reversed > direct
     }
 
     private static func screenToDevice(_ orientation: UIInterfaceOrientation) -> simd_quatf {

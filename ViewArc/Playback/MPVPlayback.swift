@@ -88,7 +88,7 @@ final class MPVPlayback {
         var option: PlaybackTrack { PlaybackTrack(id: id, title: title) }
     }
 
-    struct Snapshot {
+    struct Snapshot: Equatable {
         var loaded = false
         var ended = false
         var errorCode: Int32?
@@ -189,16 +189,13 @@ final class MPVPlayback {
     private var engineSeeking = false
     private let shaderOptionMap = MPVShaderOptionMap()
     private var lastProjection: MPVProjection?
+    private var lastProjectionTime: CFTimeInterval?
     private var fullSizeVideoPlanes = false
     private var submittedPlaneMode = false
     private var projectionReplyID: UInt64?
     private let shader: URL
     private var projectionEnabled: Bool
-    private var panoramicSync: Bool
-    private var displaySyncFallback = false
     private var displayFPS: Int
-    private var dropWindow: (started: TimeInterval, count: Int64)?
-    private var overloadedWindows = 0
     private var planeAlignment: PlaneAlignment
     private var extendedDisplay: Bool
     private var wideDisplay: Bool
@@ -220,7 +217,6 @@ final class MPVPlayback {
         self.shader = shader
         let projectionEnabled = settings.usesMetal
         self.projectionEnabled = projectionEnabled
-        panoramicSync = settings.projection != .flat
         displayFPS = startingDisplayFPS
         planeAlignment = PlaneAlignment(settings: settings)
         self.extendedDisplay = extendedDisplay
@@ -232,6 +228,7 @@ final class MPVPlayback {
         do {
             var window = Int64(UInt(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
             try Self.check(mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &window))
+            let shaderCache = URL.cachesDirectory.appending(path: "ViewArc-MPVShaders", directoryHint: .isDirectory)
             let options = [
                 ("config", "no"), ("terminal", "no"), ("input-default-bindings", "no"),
                 ("autoload-files", "no"), ("access-references", "no"), ("demuxer", "lavf"),
@@ -241,11 +238,13 @@ final class MPVPlayback {
                 ("keepaspect", projectionEnabled ? "no" : "yes"), ("video-rotate", projectionEnabled ? "no" : "0"),
                 ("scale", "bilinear"), ("cscale", "bilinear"), ("dscale", "bilinear"), ("dither-depth", "no"),
                 ("deband", "no"), ("correct-downscaling", "no"), ("sigmoid-upscaling", "no"),
-                ("video-sync", panoramicSync ? "display-vdrop" : "audio"), ("framedrop", "vo"),
+                ("video-sync", "audio"), ("framedrop", "vo"),
+                // The measured display rate bounds paused redraws. Media playback uses the audio clock on ProMotion.
                 ("display-fps-override", String(displayFPS)), ("interpolation", "no"), ("swapchain-depth", "2"),
                 ("target-colorspace-hint", extendedDisplay ? "yes" : "no"), ("target-colorspace-hint-mode", "source"),
                 ("tone-mapping", "spline"), ("target-prim", extendedDisplay ? "auto" : (wideDisplay ? "display-p3" : "bt.709")),
                 ("target-trc", extendedDisplay ? "auto" : "srgb"),
+                ("gpu-shader-cache-dir", shaderCache.path),
                 ("pause", "yes"), ("speed", String(rate)), ("start", String(resume)),
                 ("hr-seek", MPVSeekState.usesKeyframes(width: sourceWidth, height: sourceHeight) ? "no" : "default"),
                 ("cache", "yes"), ("cache-secs", largerMemory ? "30" : "20"),
@@ -307,7 +306,7 @@ final class MPVPlayback {
         mpv_set_wakeup_callback(handle, Self.wakeup, Unmanaged.passUnretained(wakeSignal).toOpaque())
     }
 
-    func updateProjection(_ projection: MPVProjection, settings: VRSettings) {
+    func updateProjection(_ projection: MPVProjection, settings: VRSettings, timestamp: CFTimeInterval) {
         let enabled = settings.usesMetal
         let alignment = PlaneAlignment(settings: settings)
         if planeAlignment != alignment {
@@ -322,20 +321,12 @@ final class MPVPlayback {
             lastProjection = nil
             if !enabled { state.projectingVideoPlanes = false }
         }
-        let panoramic = settings.projection != .flat
-        if panoramicSync != panoramic {
-            panoramicSync = panoramic
-            displaySyncFallback = false
-            clearDisplayDropWindow()
-            setProperty("video-sync", panoramic ? "display-vdrop" : "audio")
-        }
-        applyProjection(projection)
+        applyProjection(projection, timestamp: timestamp)
     }
 
     func setDisplayRefreshRate(_ fps: Int) {
         guard fps != displayFPS else { return }
         displayFPS = fps
-        clearDisplayDropWindow()
         setProperty("display-fps-override", String(fps))
     }
 
@@ -348,47 +339,30 @@ final class MPVPlayback {
         setProperty("target-trc", enabled ? "auto" : "srgb")
     }
 
-    private func applyProjection(_ projection: MPVProjection) {
+    private func applyProjection(_ projection: MPVProjection, timestamp: CFTimeInterval) {
         guard projectionEnabled, projectionReplyID == nil else { return }
         let changesMode = fullSizeVideoPlanes != submittedPlaneMode
-        if !changesMode, let lastProjection, !projection.isDifferent(from: lastProjection) { return }
+        if !changesMode, let lastProjection, !projection.layoutChanged(from: lastProjection) {
+            let playing = state.loaded && !state.paused && !state.buffering && !state.seeking
+            guard projection.poseChanged(from: lastProjection, playing: playing) else { return }
+            if playing, let lastProjectionTime {
+                // mpv 0.41 flushes the gpu-next render state when shader options change. Never
+                // request these redraws on every 120 Hz pose sample while video is advancing.
+                let updatesPerSecond = min(45, max(24, state.framesPerSecond ?? 30))
+                if timestamp - lastProjectionTime < 1 / updatesPerSecond - 0.001 { return }
+            }
+        }
         let reply = commandID + 1
         let result = shaderOptionMap.withMap(projection, planeMode: fullSizeVideoPlanes) {
             mpv_set_property_async(handle, reply, "glsl-shader-opts", MPV_FORMAT_NODE, $0)
         }
         if result >= 0 {
             lastProjection = projection
+            lastProjectionTime = timestamp
             commandID = reply
             submittedPlaneMode = fullSizeVideoPlanes
             projectionReplyID = reply
             if changesMode { state.projectingVideoPlanes = false }
-        }
-    }
-
-    private func clearDisplayDropWindow() {
-        dropWindow = nil
-        overloadedWindows = 0
-    }
-
-    private func monitorDisplayDrops() {
-        guard panoramicSync, !displaySyncFallback, !state.paused, !state.buffering, !state.seeking,
-              let drops = state.droppedFrames else { clearDisplayDropWindow(); return }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard let window = dropWindow, drops >= window.count else {
-            dropWindow = (now, drops)
-            overloadedWindows = 0
-            return
-        }
-        let elapsed = now - window.started
-        guard elapsed >= 2 else { return }
-        let sourceFPS = min(max(state.framesPerSecond ?? 60, 1), 120)
-        let threshold = max(8, min(sourceFPS * elapsed * 0.12, Double(Int32.max)))
-        overloadedWindows = Double(drops - window.count) >= threshold ? overloadedWindows + 1 : 0
-        dropWindow = (now, drops)
-        if overloadedWindows >= 3 {
-            displaySyncFallback = true
-            setProperty("video-sync", "audio")
-            clearDisplayDropWindow()
         }
     }
 
@@ -469,6 +443,7 @@ final class MPVPlayback {
     func sample() -> Snapshot {
         state.seekCompleted = false
         state.seekError = nil
+        state.subtitleError = nil
         var videoReconfigured = false
         while let pointer = mpv_wait_event(handle, 0) {
             let event = pointer.pointee
@@ -537,7 +512,6 @@ final class MPVPlayback {
         }
         if tracksChanged { loadTracks() }
         state.seeking = engineSeeking || seekState.pending
-        monitorDisplayDrops()
         return state
     }
 
@@ -612,45 +586,56 @@ final class MPVPlayback {
 
     private func loadTracks() {
         tracksChanged = false
-        let count = min(1_024, max(0, integer("track-list/count") ?? 0))
+        var node = mpv_node()
+        guard mpv_get_property(handle, "track-list", MPV_FORMAT_NODE, &node) >= 0 else { return }
+        defer { mpv_free_node_contents(&node) }
+        guard node.format == MPV_FORMAT_NODE_ARRAY, let list = node.u.list?.pointee else { return }
         var tracks: [Track] = []
-        state.videoTrackCount = 0
-        for index in 0..<count {
-            let key = "track-list/\(index)"
-            guard let type = string("\(key)/type") else { continue }
-            if type == "video" {
-                if !flag("\(key)/albumart") { state.videoTrackCount += 1 }
-                continue
+        var videos = 0
+        var audio: String?
+        var subtitle: String?
+        if let values = list.values {
+            for index in 0..<min(1_024, max(0, Int(list.num))) {
+                let entry = values[index]
+                guard entry.format == MPV_FORMAT_NODE_MAP, let fields = entry.u.list?.pointee,
+                      let keys = fields.keys, let values = fields.values else { continue }
+                var attributes: [String: mpv_node] = [:]
+                for field in 0..<max(0, Int(fields.num)) {
+                    if let key = keys[field] { attributes[String(cString: key)] = values[field] }
+                }
+                func string(_ key: String) -> String? {
+                    guard let attribute = attributes[key], attribute.format == MPV_FORMAT_STRING,
+                          let pointer = attribute.u.string else { return nil }
+                    return String(validatingCString: pointer)
+                }
+                func integer(_ key: String) -> Int64? {
+                    guard let attribute = attributes[key], attribute.format == MPV_FORMAT_INT64 else { return nil }
+                    return attribute.u.int64
+                }
+                guard let type = string("type") else { continue }
+                if type == "video" {
+                    if attributes["albumart"]?.u.flag != 1 { videos += 1 }
+                    continue
+                }
+                guard (type == "audio" || type == "sub"), let id = integer("id") else { continue }
+                let identifier = String(id)
+                if integer("main-selection") == 0 {
+                    if type == "audio" { audio = identifier }
+                    else { subtitle = identifier }
+                }
+                let title = string("title") ?? string("lang") ?? "\(type == "audio" ? "音轨" : "字幕") \(identifier)"
+                let path = type == "sub" ? string("external-filename") : nil
+                let streamIndex: Int?
+                if let path { streamIndex = sidecarStreamIDs[path] }
+                else { streamIndex = integer("ff-index").flatMap { $0 >= 0 ? Int(exactly: $0) : nil } }
+                tracks.append(.init(type: type, id: identifier, streamIndex: streamIndex,
+                                    title: String(title.prefix(150)), codec: string("codec") ?? "", externalPath: path))
             }
-            guard (type == "audio" || type == "sub"), let id = integer("\(key)/id") else { continue }
-            let title = string("\(key)/title") ?? string("\(key)/lang") ?? "\(type == "audio" ? "音轨" : "字幕") \(id)"
-            let externalPath = type == "sub" ? string("\(key)/external-filename") : nil
-            let streamIndex: Int?
-            if let externalPath { streamIndex = sidecarStreamIDs[externalPath] }
-            else { streamIndex = integer("\(key)/ff-index").flatMap { $0 >= 0 ? Int(exactly: $0) : nil } }
-            let codec = string("\(key)/codec") ?? ""
-            tracks.append(.init(type: type, id: String(id), streamIndex: streamIndex,
-                                title: String(title.prefix(150)), codec: codec, externalPath: externalPath))
         }
         state.tracks = tracks
-        state.selectedAudio = integer("aid").map { String($0) }
-        state.selectedSubtitle = integer("sid").map { String($0) }
-    }
-
-    private func integer(_ property: String) -> Int64? {
-        var value: Int64 = 0
-        return mpv_get_property(handle, property, MPV_FORMAT_INT64, &value) >= 0 ? value : nil
-    }
-
-    private func flag(_ property: String) -> Bool {
-        var value: Int32 = 0
-        return mpv_get_property(handle, property, MPV_FORMAT_FLAG, &value) >= 0 && value != 0
-    }
-
-    private func string(_ property: String) -> String? {
-        guard let value = mpv_get_property_string(handle, property) else { return nil }
-        defer { mpv_free(value) }
-        return String(validatingCString: value)
+        state.videoTrackCount = videos
+        state.selectedAudio = audio
+        state.selectedSubtitle = subtitle
     }
 
     @discardableResult
