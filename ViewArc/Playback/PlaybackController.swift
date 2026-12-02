@@ -579,7 +579,12 @@ final class PlaybackController {
 
     func updateMPVProjection(_ projection: MPVProjection, generation: Int, timestamp: CFTimeInterval) {
         guard generation == transportGeneration else { return }
-        mpvPlayback?.updateProjection(projection, timestamp: timestamp)
+        mpvPlayback?.updateProjection(projection, playing: isPlaying, timestamp: timestamp)
+    }
+
+    func resizeMPVSurface(to size: CGSize, generation: Int) {
+        guard generation == transportGeneration else { return }
+        mpvPlayback?.resizeSurface(to: size)
     }
 
     func updateMPVRefreshRate(_ fps: Int, generation: Int) {

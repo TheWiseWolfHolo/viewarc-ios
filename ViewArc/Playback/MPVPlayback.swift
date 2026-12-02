@@ -170,7 +170,7 @@ final class MPVPlayback {
     // gpu-next owns the swapchain and can touch the layer until mpv_terminate_destroy returns.
     private struct Client: @unchecked Sendable {
         let handle: OpaquePointer
-        let layer: CAMetalLayer
+        let layer: MPVMetalLayer
         let wakeSignal: WakeSignal
 
         func destroy() {
@@ -190,9 +190,15 @@ final class MPVPlayback {
     private let shaderOptionMap = MPVShaderOptionMap()
     private var lastProjection: MPVProjection?
     private var lastProjectionTime: CFTimeInterval?
+    private var motionDropWindow: (started: CFTimeInterval, count: Int64)?
+    private var prioritizeVideoUntil: CFTimeInterval = 0
     private var fullSizeVideoPlanes = false
     private var submittedPlaneMode = false
     private var projectionReplyID: UInt64?
+    private var surfaceSize: CGSize
+    private var pendingSurfaceSize: CGSize?
+    private var usesLabeledVideoOutput = false
+    private var resizeRequest: (reply: UInt64, size: CGSize)?
     private let shader: URL
     private var projectionEnabled: Bool
     private var displayFPS: Int
@@ -207,7 +213,7 @@ final class MPVPlayback {
     var selectedSubtitleTrackID: String? { state.selectedSubtitle }
     var currentSubtitleText: String { state.subtitleText }
 
-    init(localURL: URL, resume: Double, rate: Float, stream: MediaStreamInfo?, layer: CAMetalLayer,
+    init(localURL: URL, resume: Double, rate: Float, stream: MediaStreamInfo?, layer: MPVMetalLayer,
          shader: URL, projection: MPVProjection, startingDisplayFPS: Int,
          extendedDisplay: Bool = true, wideDisplay: Bool = true) throws {
         guard let handle = mpv_create() else { throw Failure(code: -1) }
@@ -219,6 +225,7 @@ final class MPVPlayback {
         self.projectionEnabled = projectionEnabled
         displayFPS = startingDisplayFPS
         planeAlignment = PlaneAlignment(settings: projection.settings)
+        surfaceSize = layer.drawableSize
         self.extendedDisplay = extendedDisplay
         self.wideDisplay = wideDisplay
         lastProjection = projection
@@ -306,7 +313,7 @@ final class MPVPlayback {
         mpv_set_wakeup_callback(handle, Self.wakeup, Unmanaged.passUnretained(wakeSignal).toOpaque())
     }
 
-    func updateProjection(_ projection: MPVProjection, timestamp: CFTimeInterval) {
+    func updateProjection(_ projection: MPVProjection, playing: Bool, timestamp: CFTimeInterval) {
         let enabled = projection.settings.usesMetal
         let alignment = PlaneAlignment(settings: projection.settings)
         if planeAlignment != alignment {
@@ -321,7 +328,39 @@ final class MPVPlayback {
             lastProjection = nil
             if !enabled { state.projectingVideoPlanes = false }
         }
-        applyProjection(projection, timestamp: timestamp)
+        let aspect = Float(surfaceSize.width / surfaceSize.height)
+        let outputProjection = MPVProjection(settings: projection.settings, rotation: projection.rotation,
+                                             aspect: aspect, fieldOfView: projection.fieldOfView)
+        applyProjection(outputProjection, playing: playing, timestamp: timestamp)
+    }
+
+    func resizeSurface(to size: CGSize) {
+        pendingSurfaceSize = size
+        resizeSurfaceWhenReady()
+    }
+
+    private func resizeSurfaceWhenReady() {
+        guard !closed, resizeRequest == nil, let size = pendingSurfaceSize else { return }
+        if size == surfaceSize {
+            pendingSurfaceSize = nil
+            return
+        }
+        // UPDATE_VO seeks back to the current position. Keep it separate from a user seek.
+        guard state.loaded, !state.ended, state.errorCode == nil,
+              state.videoConfigured, state.canSeek, !engineSeeking, !seekState.pending else { return }
+        pendingSurfaceSize = nil
+        client.layer.setViewportDrawableSize(size)
+        // MPVKit's MoltenVK context reads drawableSize during VO reconfiguration. An
+        // object label changes the option while selecting the same gpu-next backend.
+        let output = usesLabeledVideoOutput ? "gpu-next" : "@viewarc-resize:gpu-next"
+        let reply = commandID + 1
+        if setProperty("options/vo", output, reply: reply) >= 0 {
+            commandID = reply
+            resizeRequest = (reply, size)
+        } else {
+            client.layer.setViewportDrawableSize(surfaceSize)
+            state.videoWarnings += 1
+        }
     }
 
     func setDisplayRefreshRate(_ fps: Int) {
@@ -339,16 +378,13 @@ final class MPVPlayback {
         setProperty("target-trc", enabled ? "auto" : "srgb")
     }
 
-    private func applyProjection(_ projection: MPVProjection, timestamp: CFTimeInterval) {
-        guard projectionEnabled, projectionReplyID == nil else { return }
+    private func applyProjection(_ projection: MPVProjection, playing: Bool, timestamp: CFTimeInterval) {
+        guard projectionEnabled, projectionReplyID == nil, resizeRequest == nil else { return }
         let changesMode = fullSizeVideoPlanes != submittedPlaneMode
         if !changesMode, let lastProjection, !projection.layoutChanged(from: lastProjection) {
-            let playing = state.loaded && !state.paused && !state.buffering && !state.seeking
             guard projection.poseChanged(from: lastProjection, playing: playing) else { return }
             if playing, let lastProjectionTime {
-                // mpv 0.41 flushes the gpu-next render state when shader options change. Never
-                // request these redraws on every 120 Hz pose sample while video is advancing.
-                let updatesPerSecond = min(45, max(24, state.framesPerSecond ?? 30))
+                let updatesPerSecond = projectionUpdatesPerSecond(at: timestamp, since: lastProjectionTime)
                 if timestamp - lastProjectionTime < 1 / updatesPerSecond - 0.001 { return }
             }
         }
@@ -366,13 +402,41 @@ final class MPVPlayback {
         }
     }
 
-    func setPaused(_ paused: Bool) { setProperty("pause", paused ? "yes" : "no") }
+    private func projectionUpdatesPerSecond(at timestamp: CFTimeInterval, since lastUpdate: CFTimeInterval) -> Double {
+        let normalRate = min(45, max(24, state.framesPerSecond ?? 30))
+        // mpv 0.41 resets the frame queue per pose change. Give video a little more
+        // time only when repeated VO drops accompany continuous viewport updates.
+        guard normalRate > 30, !state.buffering, !state.seeking,
+              timestamp - lastUpdate <= 0.1, let count = state.droppedFrames else {
+            motionDropWindow = nil
+            prioritizeVideoUntil = 0
+            return normalRate
+        }
+        if let window = motionDropWindow, timestamp - window.started < 0.25, count >= window.count {
+            if count - window.count >= 2 {
+                prioritizeVideoUntil = timestamp + 0.5
+                motionDropWindow = (timestamp, count)
+            }
+        } else {
+            motionDropWindow = (timestamp, count)
+        }
+        return timestamp < prioritizeVideoUntil ? 30 : normalRate
+    }
+
+    func setPaused(_ paused: Bool) {
+        if paused {
+            motionDropWindow = nil
+            prioritizeVideoUntil = 0
+        }
+        setProperty("pause", paused ? "yes" : "no")
+    }
     func setRate(_ rate: Float) { setProperty("speed", String(rate)) }
 
-    func setProperty(_ name: String, _ value: String) {
+    @discardableResult
+    func setProperty(_ name: String, _ value: String, reply: UInt64 = 0) -> Int32 {
         value.withCString { pointer in
             var pointer: UnsafePointer<CChar>? = pointer
-            _ = mpv_set_property_async(handle, 0, name, MPV_FORMAT_STRING, &pointer)
+            return mpv_set_property_async(handle, reply, name, MPV_FORMAT_STRING, &pointer)
         }
     }
 
@@ -395,7 +459,11 @@ final class MPVPlayback {
         return (commandID, result)
     }
 
-    func expireSeek(id: UInt64) -> Bool { seekState.expire(id: id) }
+    func expireSeek(id: UInt64) -> Bool {
+        guard seekState.expire(id: id) else { return false }
+        resizeSurfaceWhenReady()
+        return true
+    }
 
     func selectAudio(_ id: String) {
         setProperty("aid", id)
@@ -480,6 +548,15 @@ final class MPVPlayback {
                     if event.error >= 0 { state.projectingVideoPlanes = projectionEnabled && submittedPlaneMode }
                     else { state.videoWarnings += 1 }
                     projectionReplyID = nil
+                } else if let resizeRequest, event.reply_userdata == resizeRequest.reply {
+                    self.resizeRequest = nil
+                    if event.error >= 0 {
+                        surfaceSize = resizeRequest.size
+                        usesLabeledVideoOutput.toggle()
+                    } else {
+                        client.layer.setViewportDrawableSize(surfaceSize)
+                        state.videoWarnings += 1
+                    }
                 }
             case MPV_EVENT_SEEK:
                 seekState.seekStarted()
@@ -512,6 +589,7 @@ final class MPVPlayback {
         }
         if tracksChanged { loadTracks() }
         state.seeking = engineSeeking || seekState.pending
+        resizeSurfaceWhenReady()
         return state
     }
 

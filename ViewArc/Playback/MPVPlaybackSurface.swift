@@ -85,7 +85,29 @@ final class MPVMetalLayer: CAMetalLayer {
     private let presentationLock = NSLock()
     private var onPresented: (@Sendable (CGSize) -> Void)?
     private var applicationIsActive = false
+    private var viewportDrawableSize = CGSize.zero
     private var observers: [any NSObjectProtocol] = []
+
+    @MainActor
+    func setViewportDrawableSize(_ size: CGSize) {
+        presentationLock.withLock { viewportDrawableSize = size }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        super.drawableSize = size
+        CATransaction.commit()
+    }
+
+    override var drawableSize: CGSize {
+        get {
+            let size = super.drawableSize
+            guard size.width == 1, size.height == 1 else { return size }
+            // MoltenVK uses a 1×1 drawable to drain a retiring swapchain.
+            // MPVKit re-reads the layer size when the video output is rebuilt.
+            let viewport = presentationLock.withLock { viewportDrawableSize }
+            return viewport == .zero ? size : viewport
+        }
+        set { super.drawableSize = newValue }
+    }
 
     @MainActor
     func observeApplicationState() {
@@ -194,8 +216,6 @@ struct MPVPlaybackSurface: UIViewRepresentable {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 metalLayer.contentsScale = screen.scale
-                // MoltenVK may temporarily use a 1×1 drawable while draining a retiring swapchain.
-                metalLayer.drawableSize = size
                 CATransaction.commit()
             }
             let displayChanged = previousEDR != supportsEDR || previousWideGamut != supportsWideGamut
@@ -218,6 +238,8 @@ struct MPVPlaybackSurface: UIViewRepresentable {
         private var displayLink: CADisplayLink?
         private var generation = 0
         private var attachedGeneration: Int?
+        private var attachedViewportSize = CGSize.zero
+        private var pendingResize: (size: CGSize, firstTimestamp: CFTimeInterval)?
         private var settings = VRSettings()
         private var resetGeneration = 0
         private var active = false
@@ -250,6 +272,7 @@ struct MPVPlaybackSurface: UIViewRepresentable {
             } else {
                 displayLink?.isPaused = true
                 previousTimestamp = nil
+                pendingResize = nil
                 VRStateController.shared.stop(owner: self)
             }
         }
@@ -268,6 +291,21 @@ struct MPVPlaybackSurface: UIViewRepresentable {
             guard let view, let scene = view.window?.windowScene else { return }
             let size = view.viewportSize
             guard size.width > 1, size.height > 1 else { return }
+            if attachedGeneration != generation {
+                view.metalLayer.setViewportDrawableSize(size)
+            } else if attachedViewportSize != size {
+                if pendingResize?.size != size {
+                    pendingResize = (size, link.timestamp)
+                }
+                // Rotation and iPad window resizing can publish several intermediate sizes.
+                guard let pendingResize, link.timestamp - pendingResize.firstTimestamp >= 0.12 else {
+                    previousTimestamp = nil
+                    return
+                }
+                controller.resizeMPVSurface(to: size, generation: generation)
+            }
+            pendingResize = nil
+            attachedViewportSize = size
             let orientation: UIInterfaceOrientation
             if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
             else { orientation = scene.interfaceOrientation }

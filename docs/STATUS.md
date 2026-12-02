@@ -7,7 +7,7 @@
 | 交付环节 | 状态 |
 | --- | --- |
 | Windows 源码核对 | 已核对播放器、AI 翻译、配置同步、媒体浏览的调用路径和 Git 差异。界面依据 SwiftUI 源码审阅。 |
-| Xcode 设备版编译 | Devin 打包 `3551455` 时，AI 翻译设置页在目标语言输入框类型检查超时。`219ad21` 重打包时，超时移到接口连接区。现已拆开各表单区块、页面修饰器和状态回调，待重新编译，暂无本轮 unsigned IPA。 |
+| Xcode 设备版编译 | Devin 打包 `3551455` 和 `219ad21` 时，AI 翻译设置页先后在目标语言输入框和接口连接区类型检查超时。`3984af7` 拆开表单与状态回调后，用户反馈已能播放。以下旋屏与视角更新改动仍待编译。 |
 | 自动化测试 | 本轮未运行或修改测试。`testGyroscopeReversesImmediatelyAtVR180Boundary` 仍断言旧的边界回正行为。 |
 | 真机签名、安装与验收 | 待用户在 iPhone 16 Pro 和 iPad 验收。陀螺仪方向、旋屏画幅、同一原片在播放和暂停时的流畅度，以及翻译时序与多设备同步均无本轮实测结果。 |
 
@@ -15,6 +15,12 @@
 - 同传输出跟随主音量与静音，使用字幕缓存时仍可在 1× 播放中生成配音。REST 预读在请求队列满时等待容量，当前支持单文件直放。HLS 独立音频路径尚未接入。
 - 同步保留待处理冲突，编辑中的配置先在本机校验，再提交给同步。iCloud Drive、WebDAV、R2 与 AWS S3 的实际文件和服务行为仍待验证。
 - 首页续播卡显示季集和剩余时间，搜索分页重试保留已加载的结果，目录刷新重新统计无法解析的条目。
+
+### 旋屏与视角更新复查
+
+- 用户反馈播放中转动和拖动仍有卡顿，横屏切竖屏后画面被挤压。mpv 0.41 会在视角参数更新后清掉渲染缓存和帧队列。常态沿用每秒最高 45 次的视角提交频率。只有持续提交视角的四分之一秒内，视频输出累计丢帧增加至少两帧，才把上限降为每秒 30 次，半秒后恢复。暂停时继续快速重绘，缓冲和跳转阶段按播放意图合并视角更新。 [mpv 0.41 渲染源码](https://github.com/mpv-player/mpv/blob/v0.41.0/video/out/vo_gpu_next.c)
+- MPVKit 的 MoltenVK 后端在视频输出重新配置时读取图层尺寸。窗口尺寸稳定且片源支持跳转时，应用等正在进行的跳转结束，再以最新尺寸重新配置一次视频输出，收到成功回执后切换投影比例。mpv 会请求定位回当前进度，旋屏时可能短暂停顿。 [MPVKit MoltenVK 补丁](https://github.com/mpvkit/MPVKit/blob/288527dffbc6d3e63cce147fc7b520c64a791603/Sources/BuildScripts/patch/libmpv/0001-player-add-moltenvk-context.patch)
+- mpv 0.42 已将常规渲染参数更新与帧队列重置分开。已核对的 MPVKit 1.0.0 和 1.1.0-n9.0.2 预览版都仍使用 mpv 0.41。让视角按屏幕刷新重绘同一视频帧，还需要独立的投影渲染路径。原生 Metal 渲染器已有复用视频帧、单独更新视角参数的实现。 [mpv 上游改动](https://github.com/mpv-player/mpv/commit/44ceaa64980020b815a9fec1b97cd1410c2d065b) [mpv 播放循环](https://github.com/mpv-player/mpv/blob/v0.42.0/player/playloop.c#L631-L652) [现有 Metal 渲染器](../ViewArc/VR/PanoramaRenderer.swift)
 
 ## ViewArc 0.1.0（构建 9）
 
