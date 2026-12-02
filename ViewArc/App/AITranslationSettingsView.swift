@@ -37,32 +37,9 @@ struct AITranslationSettingsView: View {
                 }
             }
             ForEach(preferences.slots) { endpointSection(for: $0) }
-            Section("字幕") {
-                LabeledContent("目标语言") {
-                    TextField("目标语言", text: $preferences.targetLanguage, prompt: Text("zh-CN"))
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .multilineTextAlignment(.trailing)
-                        .focused($focusedField, equals: .language).submitLabel(.done)
-                }
-                Toggle("默认显示双语", isOn: $preferences.bilingual)
-                Toggle("跳过静音", isOn: $preferences.skipSilence)
-                Toggle("发送影片词表", isOn: $preferences.includeMediaVocabulary)
-            }
+            subtitleSection
             if preferences.mode == .live {
-                Section("同传配音") {
-                    Toggle("默认开启配音", isOn: $preferences.dubbing)
-                    ArcLabeledSlider("保留原声", value: $preferences.originalAudioGain, in: 0...1) {
-                        $0.formatted(.percent.precision(.fractionLength(0)))
-                    }
-                    LabeledContent("声线") {
-                        TextField("声线名称", text: Binding(
-                            get: { preferences.liveVoiceName ?? "" }, set: { preferences.liveVoiceName = $0.isEmpty ? nil : $0 }
-                        ), prompt: Text("沿用原声"))
-                            .autocorrectionDisabled().textInputAutocapitalization(.never)
-                            .multilineTextAlignment(.trailing)
-                            .focused($focusedField, equals: .voice).submitLabel(.done)
-                    }
-                }
+                dubbingSection
             }
             Section("接口连接") {
                 Button("测试连接", action: testConnection).disabled(connectionTask != nil)
@@ -128,6 +105,50 @@ struct AITranslationSettingsView: View {
         .confirmationDialog("清理已译字幕？", isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("清理", role: .destructive) { Task { await clearCache() } }
         }
+    }
+
+    private var subtitleSection: some View {
+        Section("字幕") {
+            LabeledContent("目标语言") { targetLanguageField }
+            Toggle("默认显示双语", isOn: $preferences.bilingual)
+            Toggle("跳过静音", isOn: $preferences.skipSilence)
+            Toggle("发送影片词表", isOn: $preferences.includeMediaVocabulary)
+        }
+    }
+
+    private var targetLanguageField: some View {
+        let language: Binding<String> = $preferences.targetLanguage
+        let field = TextField(text: language, prompt: Text("zh-CN")) { Text("目标语言") }
+        return field
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .multilineTextAlignment(.trailing)
+            .focused($focusedField, equals: AITranslationSettingsField.language)
+            .submitLabel(.done)
+    }
+
+    private var dubbingSection: some View {
+        Section("同传配音") {
+            Toggle("默认开启配音", isOn: $preferences.dubbing)
+            ArcLabeledSlider("保留原声", value: $preferences.originalAudioGain, in: 0...1) {
+                $0.formatted(.percent.precision(.fractionLength(0)))
+            }
+            LabeledContent("声线") { voiceField }
+        }
+    }
+
+    private var voiceField: some View {
+        let voice = Binding<String>(
+            get: { preferences.liveVoiceName ?? "" },
+            set: { preferences.liveVoiceName = $0.isEmpty ? nil : $0 }
+        )
+        let field = TextField(text: voice, prompt: Text("沿用原声")) { Text("声线名称") }
+        return field
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .multilineTextAlignment(.trailing)
+            .focused($focusedField, equals: AITranslationSettingsField.voice)
+            .submitLabel(.done)
     }
 
     private func persist(_ draft: AITranslationPreferences) {
