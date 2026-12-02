@@ -564,7 +564,10 @@ final class RelayTransfer: @unchecked Sendable {
     }
 
     private func record(_ reason: RelayPlaybackFailure.Reason, stage: RelayPlaybackFailure.Stage? = nil) {
-        onFailure(RelayPlaybackFailure(stage: stage ?? self.stage, reason: reason))
+        let origin: RelayPlaybackFailure.Upstream? = if case .upstreamHTTP = reason {
+            usesAnonymousSession ? .delegatedMedia : .jellyfin
+        } else { nil }
+        onFailure(RelayPlaybackFailure(stage: stage ?? self.stage, reason: reason, upstream: origin))
     }
 
     private func rejectLocal(_ status: Int) {

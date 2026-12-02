@@ -74,7 +74,7 @@ struct GlobalSearchView: View {
     }
 
     private var matchingLabels: [String] {
-        let names = items.flatMap { ($0.tags ?? []) + $0.genres }
+        let names = items.flatMap { visibleMediaTags($0.tags ?? []) + $0.genres }
         return Array(Set(names.filter { $0.localizedCaseInsensitiveContains(query) }).sorted().prefix(12))
     }
 

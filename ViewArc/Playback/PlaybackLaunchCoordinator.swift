@@ -7,7 +7,8 @@ struct PlaybackLaunchCoordinator {
     let account: JellyfinAccount
 
     func prepare(_ item: MediaItem, attempt: PlaybackAttempt, inheritedSettings: VRSettings? = nil,
-                 inheritedTracks: (source: MediaSourceInfo, selection: PlaybackTrackSelection)? = nil) async throws -> PlayerPresentation {
+                 inheritedTracks: (source: MediaSourceInfo, selection: PlaybackTrackSelection)? = nil,
+                 displayTitle: String? = nil) async throws -> PlayerPresentation {
         let compatibility = attempt.mode == .transcode
         let client = model.client
         let info = try await client.playbackInfo(
@@ -66,7 +67,7 @@ struct PlaybackLaunchCoordinator {
         }
         let started = PlaybackAttempt(sourceID: route.source.id, audioIndex: audio, subtitleIndex: subtitle,
                                       position: attempt.position, mode: route.mode)
-        return PlayerPresentation(title: item.name, mediaKey: mediaKey, formatKey: formatKey, input: input,
+        return PlayerPresentation(title: displayTitle ?? item.name, mediaKey: mediaKey, formatKey: formatKey, input: input,
                                   attempt: started, item: item)
     }
 

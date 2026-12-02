@@ -26,7 +26,7 @@ struct MediaDetailsView: View {
     @State private var playOperation: Task<Void, Never>?
     @State private var changingFavorite = false
     @State private var playing: PlayerPresentation?
-    @State private var additionalParts: [MediaItem] = []
+    @State private var loadedParts: (itemID: String, items: [MediaItem])?
     @State private var discoveredEpisodes: [MediaItem] = []
     @State private var related: [MediaItem] = []
     @State private var specials: [MediaItem] = []
@@ -42,11 +42,25 @@ struct MediaDetailsView: View {
     private var preparingPlayback: Bool { playOperation != nil }
     private var favorite: Bool { model.userData.value(.favorite, item: item, account: account) }
     private var watched: Bool { model.userData.value(.watched, item: item, account: account) }
+    private var partsItemID: String? {
+        guard detail != nil else { return nil }
+        if let sourceID, sourceID != item.id { return sourceID }
+        return (item.partCount ?? 1) > 1 ? item.id : nil
+    }
+
+    private var partEntries: [PlaybackQueueItem] {
+        guard let loadedParts, loadedParts.itemID == partsItemID, !loadedParts.items.isEmpty else { return [] }
+        return PlaybackQueueItem.parts(main: item, sourceID: sourceID, additional: loadedParts.items)
+    }
+
     private var queueItems: [PlaybackQueueItem] {
         let episodes = discoveredEpisodes.isEmpty ? siblingEpisodes : discoveredEpisodes
-        if !episodes.isEmpty { return PlaybackQueueItem.episodes(episodes) }
-        if !additionalParts.isEmpty { return PlaybackQueueItem.parts(main: item, additional: additionalParts) }
-        return []
+        var queue = PlaybackQueueItem.episodes(episodes)
+        let parts = partEntries
+        guard !parts.isEmpty else { return queue }
+        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return parts }
+        queue.replaceSubrange(index...index, with: parts)
+        return queue
     }
 
     var body: some View {
@@ -100,7 +114,12 @@ struct MediaDetailsView: View {
             if !autoplay { loadSourceOptions() }
         }
         .task(id: detail?.id) { if detail != nil { await loadSupplemental() } }
-        .refreshable { await reload(force: true); await loadSupplemental() }
+        .task(id: partsItemID) { await loadAdditionalParts(for: partsItemID) }
+        .refreshable {
+            await reload(force: true)
+            await loadAdditionalParts(for: partsItemID)
+            await loadSupplemental()
+        }
         .onDisappear {
             playOperation?.cancel()
             sourceOptionsTask?.cancel()
@@ -174,10 +193,11 @@ struct MediaDetailsView: View {
                     }
                 }.scrollIndicators(.hidden)
             }
-            if !item.genres.isEmpty || !(item.tags ?? []).isEmpty {
+            let labels = Set(item.genres + visibleMediaTags(item.tags ?? [])).sorted()
+            if !labels.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
-                        ForEach(Array(Set(item.genres + (item.tags ?? []))).sorted().prefix(12), id: \.self) { label in
+                        ForEach(labels.prefix(12), id: \.self) { label in
                             ArcFilterPill(title: label) { model.requestedSearch = label; model.requestedTab = "search" }
                         }
                     }
@@ -213,14 +233,17 @@ struct MediaDetailsView: View {
     }
 
     @ViewBuilder private var partsShelf: some View {
-        if !additionalParts.isEmpty {
+        let entries = partEntries
+        if !entries.isEmpty {
             ArcSectionHeader(title: "分段影片")
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 12) {
-                    ForEach(PlaybackQueueItem.parts(main: item, additional: additionalParts)) { entry in
+                    ForEach(entries) { entry in
                         Button {
                             let seconds = Double(entry.item.positionTicks ?? 0) / 10_000_000
-                            beginPlayback(PlaybackAttempt(sourceID: nil, audioIndex: nil, subtitleIndex: nil, position: seconds, mode: nil), media: entry.item)
+                            let attempt = entry.id == item.id ? initialAttempt(at: seconds)
+                                : PlaybackAttempt(sourceID: nil, audioIndex: nil, subtitleIndex: nil, position: seconds, mode: nil)
+                            beginPlayback(attempt, media: entry.item)
                         } label: {
                             ArcContinueCard(title: entry.subtitle ?? entry.title,
                                             remaining: entry.item.runtimeTicks.map { "\($0 / 600_000_000) 分钟" },
@@ -449,10 +472,6 @@ struct MediaDetailsView: View {
 
     private func loadSupplemental() async {
         let subject = item
-        async let parts = supplement {
-            guard (subject.partCount ?? 1) > 1 else { return [] }
-            return try await model.client.additionalParts(for: account, itemID: subject.id)
-        }
         async let episodes = supplement {
             guard let series = subject.seriesID else { return [] }
             return try await model.client.episodes(for: account, seriesID: series, seasonID: nil)
@@ -464,12 +483,18 @@ struct MediaDetailsView: View {
             guard (subject.specialFeatureCount ?? 0) > 0 else { return [] }
             return try await model.client.specialFeatures(for: account, itemID: subject.id)
         }
-        let (newParts, newEpisodes, neighbors, extras) = await (parts, episodes, similar, features)
+        let (newEpisodes, neighbors, extras) = await (episodes, similar, features)
         guard !Task.isCancelled, model.isCurrent(account) else { return }
-        additionalParts = newParts
         discoveredEpisodes = newEpisodes
         related = neighbors
         specials = extras
+    }
+
+    private func loadAdditionalParts(for id: String?) async {
+        guard let id else { return }
+        let items = await supplement { try await model.client.additionalParts(for: account, itemID: id) }
+        guard !Task.isCancelled, model.isCurrent(account), id == partsItemID else { return }
+        loadedParts = (id, items)
     }
 
     private func supplement(_ load: () async throws -> [MediaItem]) async -> [MediaItem] {
@@ -503,7 +528,10 @@ struct MediaDetailsView: View {
     private func play(_ attempt: PlaybackAttempt, media: MediaItem) async {
         let compatibility = attempt.mode == .transcode
         do {
-            let prepared = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(media, attempt: attempt)
+            let title = partEntries.first { $0.id == media.id }?.title
+            let prepared = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
+                media, attempt: attempt, displayTitle: title
+            )
             model.clearReportIssue()
             compatibilityAttempt = nil
             compatibilityItem = nil

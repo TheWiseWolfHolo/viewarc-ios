@@ -163,7 +163,7 @@ struct DirectoryView: View {
                         }
                         Picker("标签", selection: Binding(get: { filter.tags.first }, set: { filter.tags = $0.map { [$0] } ?? [] })) {
                             Text("不限").tag(nil as String?)
-                            ForEach(serverFilters.tags, id: \.self) { Text($0).tag(Optional($0)) }
+                            ForEach(visibleMediaTags(serverFilters.tags), id: \.self) { Text($0).tag(Optional($0)) }
                         }
                     } else if let filterIssue { Text(filterIssue) }
                     Picker("按首字母开始", selection: $filter.nameStartsWithOrGreater) {

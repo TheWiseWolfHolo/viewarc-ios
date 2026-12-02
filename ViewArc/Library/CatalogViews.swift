@@ -1,6 +1,14 @@
 import SwiftUI
 import ViewArcCore
 
+func visibleMediaTags(_ tags: [String]) -> [String] {
+    tags.filter { tag in
+        let prefix = tag.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || ":：_-=＝|｜.·[]【】".contains($0) }).first
+        guard let prefix else { return false }
+        return !["py", "pinyin"].contains(prefix.lowercased())
+    }
+}
+
 @MainActor
 struct HomeView: View {
     let model: AppModel

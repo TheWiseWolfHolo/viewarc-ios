@@ -3,6 +3,11 @@ import ViewArcPlaybackCore
 import Network
 
 struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
+    enum Upstream: String, Equatable, Sendable {
+        case jellyfin = "Jellyfin 连接端"
+        case delegatedMedia = "外部媒体节点"
+    }
+
     enum Stage: String, Equatable, Sendable {
         case loopback = "本机中继"
         case source = "媒体流"
@@ -119,10 +124,22 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
 
     let stage: Stage
     let reason: Reason
+    let upstream: Upstream?
+
+    init(stage: Stage, reason: Reason, upstream: Upstream? = nil) {
+        self.stage = stage
+        self.reason = reason
+        self.upstream = upstream
+    }
 
     var description: String { diagnosticLine }
 
-    var diagnosticLine: String { "\(stage.rawValue) · \(reason.description)" }
+    var diagnosticLine: String {
+        if let upstream, case let .upstreamHTTP(status) = reason {
+            return "\(stage.rawValue) · \(upstream.rawValue)返回 HTTP \(status)"
+        }
+        return "\(stage.rawValue) · \(reason.description)"
+    }
 
     var message: String {
         switch reason {
@@ -142,6 +159,8 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
             "服务器找不到当前媒体流。"
         case let .upstreamHTTP(status) where status == 429:
             "服务器报告请求过于频繁，请稍后再试。"
+        case .upstreamHTTP(502):
+            "媒体请求收到 HTTP 502。Jellyfin 或媒体网关未能提供这段视频。"
         case let .upstreamHTTP(status):
             "服务器未返回可播放的媒体（HTTP \(status)）。"
         case let .upstreamNetwork(urlErrorCode, _) where urlErrorCode == URLError.Code.timedOut.rawValue:

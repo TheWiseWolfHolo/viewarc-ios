@@ -3,15 +3,27 @@ import Observation
 import ViewArcCore
 
 struct PlaybackQueueItem: Identifiable, Hashable, Sendable {
-    enum Kind: Hashable, Sendable { case part(index: Int, total: Int), episode }
+    enum Kind: Hashable, Sendable {
+        case part(index: Int, total: Int, movieTitle: String, sourceID: String?)
+        case episode
+    }
     let item: MediaItem
     let kind: Kind
     var id: String { item.id }
 
-    var title: String { item.name }
+    var title: String {
+        if case let .part(_, _, title, _) = kind { return title }
+        return item.name
+    }
+
+    var sourceID: String? {
+        if case let .part(_, _, _, sourceID) = kind { return sourceID }
+        return nil
+    }
+
     var subtitle: String? {
         switch kind {
-        case let .part(index, total): "CD \(index) / \(total)"
+        case let .part(index, total, _, _): "第 \(index) 段 / 共 \(total) 段"
         case .episode:
             if let season = item.parentIndexNumber, let episode = item.indexNumber {
                 String(format: "S%02dE%02d", season, episode)
@@ -20,11 +32,12 @@ struct PlaybackQueueItem: Identifiable, Hashable, Sendable {
         }
     }
 
-    static func parts(main: MediaItem, additional: [MediaItem]) -> [Self] {
+    static func parts(main: MediaItem, sourceID: String?, additional: [MediaItem]) -> [Self] {
         var identifiers = Set<String>()
         let items = ([main] + additional).filter { identifiers.insert($0.id).inserted }
         return items.enumerated().map { offset, item in
-            Self(item: item, kind: .part(index: offset + 1, total: items.count))
+            Self(item: item, kind: .part(index: offset + 1, total: items.count, movieTitle: main.name,
+                                         sourceID: offset == 0 ? sourceID : nil))
         }
     }
 

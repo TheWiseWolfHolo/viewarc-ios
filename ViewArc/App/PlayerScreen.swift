@@ -646,8 +646,12 @@ struct PlayerScreen: View {
                         MediaArtwork(model: model, account: account, item: entry.item, width: 240, ratio: 16 / 9,
                                      preferred: [.thumb, .backdrop, .primary]).frame(width: 78)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.title).lineLimit(1)
-                            if let subtitle = entry.subtitle { Text(subtitle).font(.caption).monospacedDigit() }
+                            if case .part = entry.kind {
+                                Text(entry.subtitle ?? entry.title).lineLimit(1)
+                            } else {
+                                Text(entry.title).lineLimit(1)
+                                if let subtitle = entry.subtitle { Text(subtitle).font(.caption).monospacedDigit() }
+                            }
                         }
                         Spacer(minLength: 0)
                         if queue.current?.id == entry.id { Image(systemName: "checkmark") }
@@ -681,7 +685,12 @@ struct PlayerScreen: View {
         setControls(true)
     }
 
-    private var diagnosticText: String { controller.diagnostics }
+    private var diagnosticText: String {
+        let diagnostic = controller.diagnostics
+        guard let entry = queue?.current, entry.id == presentation.item.id,
+              case .part = entry.kind, let part = entry.subtitle else { return diagnostic }
+        return diagnostic + "\n分段 · " + part
+    }
 
     private func togglePlayback() {
         if controller.status == .ended {
@@ -787,9 +796,9 @@ struct PlayerScreen: View {
         let old = presentation
         do {
             let next = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
-                entry.item, attempt: PlaybackAttempt(sourceID: nil, audioIndex: nil, subtitleIndex: nil, position: 0, mode: nil),
+                entry.item, attempt: PlaybackAttempt(sourceID: entry.sourceID, audioIndex: nil, subtitleIndex: nil, position: 0, mode: nil),
                 inheritedSettings: controller.vrSettings,
-                inheritedTracks: (old.input.route.source, controller.currentTrackSelection())
+                inheritedTracks: (old.input.route.source, controller.currentTrackSelection()), displayTitle: entry.title
             )
             guard !Task.isCancelled, model.isCurrent(account), presentation.id == old.id else { return false }
             VRPreferences.save(controller.vrSettings, for: old.mediaKey)
