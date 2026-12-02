@@ -120,7 +120,7 @@ public enum ExternalMediaRedirect {
 
     private static func isPublicIPv4(_ octets: [UInt8]) -> Bool {
         let a = octets[0], b = octets[1], c = octets[2]
-        switch (a, b, c) {
+        return switch (a, b, c) {
         case (0, _, _), (10, _, _), (127, _, _), (224...255, _, _),
              (100, 64...127, _), (169, 254, _), (172, 16...31, _),
              (192, 0, 0), (192, 0, 2), (192, 88, 99), (192, 168, _),
@@ -131,7 +131,7 @@ public enum ExternalMediaRedirect {
 
     private static func isPublicIPv6(_ octets: [UInt8]) -> Bool {
         guard (0x20...0x3f).contains(octets[0]) else { return false }
-        switch (octets[0], octets[1], octets[2], octets[3]) {
+        return switch (octets[0], octets[1], octets[2], octets[3]) {
         case (0x20, 0x01, 0x00...0x01, _), (0x20, 0x01, 0x0d, 0xb8), (0x20, 0x02, _, _),
              (0x3f, 0xff, 0x00...0x0f, _): false
         default: true
