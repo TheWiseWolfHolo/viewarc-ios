@@ -13,7 +13,8 @@ struct PlaybackSurface: View {
             if controller.vrSettings.usesMetal {
                 MetalPlaybackView(controller: controller, active: scenePhase == .active,
                                   output: controller.videoOutput, settings: controller.vrSettings,
-                                  wantsEDR: controller.wantsEDR, resetGeneration: controller.resetGeneration)
+                                  wantsEDR: controller.wantsEDR, resetGeneration: controller.resetGeneration,
+                                  outputGeneration: controller.videoOutputGeneration)
                 if !controller.subtitleText.isEmpty {
                     Text(controller.subtitleText)
                         .font(.body.weight(.semibold))
@@ -62,6 +63,7 @@ private struct MetalPlaybackView: UIViewRepresentable {
     let settings: VRSettings
     let wantsEDR: Bool
     let resetGeneration: Int
+    let outputGeneration: Int
 
     func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
 
@@ -72,23 +74,23 @@ private struct MetalPlaybackView: UIViewRepresentable {
         view.backgroundColor = .black
         view.preferredFramesPerSecond = 60
         view.isPaused = true
-        if let device, let renderer = PanoramaRenderer(device: device) {
+        if let device, let renderer = PanoramaRenderer(device: device, onEvent: { [weak controller] event, generation in
+            controller?.panoramaEvent(event, generation: generation)
+        }) {
             context.coordinator.renderer = renderer
             view.delegate = renderer
             context.coordinator.installGestures(in: view)
-        } else {
-            let generation = controller.transportGeneration
-            Task { @MainActor in
-                guard generation == controller.transportGeneration, controller.vrSettings.usesMetal else { return }
-                controller.setRenderingError("此设备当前无法创建全景画面，请切换回普通画面。")
-            }
         }
         return view
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
-        context.coordinator.renderer?.configure(view, output: output, settings: settings,
-                                                extendedRange: wantsEDR, active: active, resetGeneration: resetGeneration)
+        if let renderer = context.coordinator.renderer {
+            renderer.configure(view, output: output, settings: settings, extendedRange: wantsEDR,
+                               active: active, resetGeneration: resetGeneration, outputGeneration: outputGeneration)
+        } else {
+            context.coordinator.reportUnavailable(generation: outputGeneration)
+        }
     }
 
     static func dismantleUIView(_ view: MTKView, coordinator: Coordinator) {
@@ -102,15 +104,23 @@ private struct MetalPlaybackView: UIViewRepresentable {
     final class Coordinator: NSObject {
         private let controller: PlaybackController
         var renderer: PanoramaRenderer?
+        private var unavailableGeneration: Int?
 
         init(controller: PlaybackController) { self.controller = controller }
 
         func installGestures(in view: MTKView) {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
             pan.maximumNumberOfTouches = 1
+            pan.allowedScrollTypesMask = .continuous
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:)))
             view.addGestureRecognizer(pan)
             view.addGestureRecognizer(pinch)
+        }
+
+        func reportUnavailable(generation: Int) {
+            guard unavailableGeneration != generation else { return }
+            unavailableGeneration = generation
+            Task { @MainActor [weak controller] in controller?.panoramaEvent(.issue(.metalUnavailable), generation: generation) }
         }
 
         @objc private func pan(_ gesture: UIPanGestureRecognizer) {

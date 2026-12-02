@@ -4,9 +4,9 @@ import ViewArcCore
 enum PlaybackStatus: Equatable { case idle, loading, ready, buffering, ended, failed }
 
 enum PlaybackEvent: Sendable {
-    case started(seconds: Double, isPaused: Bool)
-    case progress(seconds: Double, isPaused: Bool)
-    case stopped(seconds: Double)
+    case started(seconds: Double, isPaused: Bool, tracks: PlaybackTrackSelection)
+    case progress(seconds: Double, isPaused: Bool, tracks: PlaybackTrackSelection)
+    case stopped(seconds: Double, tracks: PlaybackTrackSelection)
 }
 
 struct PlaybackInput: Sendable {
@@ -14,6 +14,7 @@ struct PlaybackInput: Sendable {
     let authorization: PlaybackAuthorization
     var resumeSeconds: Double = 0
     var settings: VRSettings = .init()
+    var waitForRequestedNativeTracks = false
     var report: (@Sendable (PlaybackEvent) async -> Void)? = nil
 }
 

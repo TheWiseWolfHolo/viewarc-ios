@@ -7,6 +7,7 @@ struct DirectoryView: View {
     let account: JellyfinAccount
     let folder: MediaItem?
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("catalog.layout") private var layout: CatalogLayout = .grid
     @State private var query = ""
     @State private var sort: MediaSort = .nameAscending
@@ -18,18 +19,22 @@ struct DirectoryView: View {
     @State private var awaiting = false
     @State private var initial = true
     @State private var context: LoadContext?
+    @State private var loadedContext: LoadContext?
+    @State private var visibleItemID: String?
     @State private var generation = UUID()
 
     var body: some View {
         Group {
-            if initial || context != currentContext {
+            if folder == nil, currentContext.query.isEmpty {
+                ContentUnavailableView("输入片名搜索", systemImage: "magnifyingglass")
+            } else if initial || context != currentContext {
                 ProgressView("正在载入…")
             } else if items.isEmpty, let issue {
                 LoadProblem(message: issue) { Task { await reload(currentContext) } }
             } else if items.isEmpty, offset == nil {
                 ContentUnavailableView(
-                    invalidItemCount > 0 ? "返回的条目无法识别" : (query.isEmpty ? "空目录" : "没有匹配结果"),
-                    systemImage: invalidItemCount > 0 ? "exclamationmark.circle" : (query.isEmpty ? "folder" : "magnifyingglass")
+                    invalidItemCount > 0 ? "返回的条目无法识别" : (currentContext.query.isEmpty ? "空目录" : "没有匹配结果"),
+                    systemImage: invalidItemCount > 0 ? "exclamationmark.circle" : (currentContext.query.isEmpty ? "folder" : "magnifyingglass")
                 )
             } else {
                 collection
@@ -42,10 +47,12 @@ struct DirectoryView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    Picker("排序", selection: $sort) {
-                        Text("名称升序").tag(MediaSort.nameAscending)
-                        Text("名称降序").tag(MediaSort.nameDescending)
-                        Text("最近添加").tag(MediaSort.recent)
+                    if currentContext.query.isEmpty, folder != nil {
+                        Picker("排序", selection: $sort) {
+                            Text("名称升序").tag(MediaSort.nameAscending)
+                            Text("名称降序").tag(MediaSort.nameDescending)
+                            Text("最近添加").tag(MediaSort.recent)
+                        }
                     }
                     Picker("显示方式", selection: $layout) {
                         ForEach(CatalogLayout.allCases, id: \.self) { option in
@@ -53,12 +60,15 @@ struct DirectoryView: View {
                         }
                     }
                 } label: {
-                    Label("排序与显示方式", systemImage: "line.3.horizontal.decrease.circle")
+                    Label(currentContext.query.isEmpty && folder != nil ? "排序与显示方式" : "显示方式",
+                          systemImage: "line.3.horizontal.decrease.circle")
                 }
             }
         }
         .task(id: currentContext) {
             let requested = currentContext
+            guard folder != nil || !requested.query.isEmpty else { return }
+            guard loadedContext != requested || context != requested else { return }
             if !requested.query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
             }
@@ -66,33 +76,39 @@ struct DirectoryView: View {
         }
     }
 
-    @ViewBuilder private var collection: some View {
-        if layout == .list {
-            List {
+    private var collection: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: layout == .list ? 6 : 18) {
                 ForEach(items, id: \.id) { item in
-                    CatalogLink(model: model, account: account, item: item) {
-                        MediaRow(model: model, account: account, item: item)
-                    }
-                }
-                nextPage
-            }
-            .refreshable { await reload(currentContext) }
-        } else {
-            ScrollView {
-                let poster = layout == .poster
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: poster ? 104 : 150), spacing: 12, alignment: .top)], spacing: 18) {
-                    ForEach(items, id: \.id) { item in
-                        CatalogLink(model: model, account: account, item: item) {
-                            MediaCard(model: model, account: account, item: item, ratio: poster && !item.isFolder ? 2 / 3 : 1.6)
+                    NavigationLink(value: item) {
+                        if layout == .list {
+                            MediaRow(model: model, account: account, item: item)
+                                .padding(.vertical, 8).padding(.horizontal, 10)
+                                .background(ArcPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+                        } else {
+                            MediaCard(model: model, account: account, item: item,
+                                      ratio: layout == .poster && !item.isFolder ? 2 / 3 : 1.6)
                         }
-                    }
+                    }.buttonStyle(.plain)
                 }
-                nextPage
             }
-            .contentMargins(.horizontal, 18)
-            .safeAreaPadding(.bottom, 16)
-            .refreshable { await reload(currentContext) }
+            .scrollTargetLayout()
+            nextPage
+            if !currentContext.query.isEmpty {
+                Text("按 Jellyfin 的搜索顺序显示。匹配较多时，可缩小搜索范围。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+            }
         }
+        .contentMargins(.horizontal, 18)
+        .safeAreaPadding(.bottom, 16)
+        .scrollPosition(id: $visibleItemID, anchor: .top)
+        .refreshable { await reload(currentContext) }
+    }
+
+    private var columns: [GridItem] {
+        if layout == .list || dynamicTypeSize.isAccessibilitySize { return [GridItem(.flexible())] }
+        return [GridItem(.adaptive(minimum: layout == .poster ? 104 : 150), spacing: 12, alignment: .top)]
     }
 
     @ViewBuilder private var nextPage: some View {
@@ -102,11 +118,12 @@ struct DirectoryView: View {
                 Button("重试此页") { Task { await loadPage(generation: generation) } }
             }
             .frame(maxWidth: .infinity).padding(.vertical, 12)
-        } else if offset != nil {
+        } else if let offset {
             Button("载入更多") { Task { await loadPage(generation: generation) } }
                 .opacity(awaiting ? 0 : 1)
                 .overlay { if awaiting { ProgressView().accessibilityLabel("正在载入下一页") } }
                 .frame(maxWidth: .infinity, minHeight: 44)
+                .id(offset)
                 .onScrollVisibilityChange(threshold: 0.25) { visible in
                     if visible { Task { await loadPage(generation: generation) } }
                 }
@@ -124,7 +141,11 @@ struct DirectoryView: View {
         guard requested == currentContext, !Task.isCancelled else { return }
         let requestID = UUID()
         generation = requestID
-        if context != requested { items = [] }
+        if context != requested {
+            items = []
+            loadedContext = nil
+            visibleItemID = nil
+        }
         context = requested
         seen = []
         invalidItemCount = 0
@@ -156,7 +177,10 @@ struct DirectoryView: View {
             )
             try Task.checkCancellation()
             guard generation == requestID, context == currentContext else { return }
-            if offset == 0 { items = [] }
+            if offset == 0 {
+                items = []
+                loadedContext = context
+            }
             for item in page.items where seen.insert(item.id).inserted { items.append(item) }
             invalidItemCount += page.invalidItemCount
             self.offset = page.nextOffset

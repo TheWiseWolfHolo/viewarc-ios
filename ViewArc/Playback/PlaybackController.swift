@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import Observation
+import SwiftUI
 import UIKit
 import VideoToolbox
 import ViewArcCore
@@ -13,7 +14,7 @@ final class PlaybackController {
     let player = AVPlayer()
     private(set) var status: PlaybackStatus = .idle
     private(set) var errorMessage: String?
-    private(set) var renderingError: String?
+    private(set) var panoramaPresentation: PanoramaPresentation = .disabled
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
     private(set) var bufferedPosition: Double = 0
@@ -23,15 +24,24 @@ final class PlaybackController {
     private(set) var subtitleOptions: [PlaybackTrack] = []
     private(set) var selectedAudioID: String?
     private(set) var selectedSubtitleID: String?
+    private(set) var canDisableSubtitle = false
+    private(set) var trackSelectionNotice: String?
     private(set) var resetGeneration = 0
     private(set) var transportGeneration = 0
     private(set) var videoOutput: AVPlayerItemVideoOutput?
+    private(set) var videoOutputGeneration = 0
     private(set) var wantsEDR = false
     private(set) var subtitleText = ""
     var vrSettings = VRSettings() {
         didSet {
             if vrSettings.usesMetal != oldValue.usesMetal { synchronizeVideoOutput() }
         }
+    }
+
+    var awaitingFirstVideoFrame: Bool { panoramaPresentation == .waiting }
+    var renderingError: String? {
+        guard case let .failed(issue) = panoramaPresentation else { return nil }
+        return issue.message
     }
 
     @ObservationIgnored private var currentInput: PlaybackInput?
@@ -44,16 +54,23 @@ final class PlaybackController {
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var notifications: [NSObjectProtocol] = []
     @ObservationIgnored private var tracksTask: Task<Void, Never>?
-    @ObservationIgnored private var audioGroup: AVMediaSelectionGroup?
-    @ObservationIgnored private var subtitleGroup: AVMediaSelectionGroup?
+    @ObservationIgnored private var colorProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var nativeTracks: NativePlaybackTracks?
+    @ObservationIgnored private var lastReportedTracks: PlaybackTrackSelection?
     @ObservationIgnored private var subtitleOutput: AVPlayerItemLegibleOutput?
     @ObservationIgnored private var subtitleDelegate: SubtitleOutputDelegate?
-    @ObservationIgnored private var assetHasHDR = false
+    @ObservationIgnored private var subtitleOutputGeneration = 0
+    @ObservationIgnored private var streamDynamicRange = VideoDynamicRange.unknown
+    @ObservationIgnored private var displaySupportsEDR = false
+    @ObservationIgnored private var frameDeadline = FirstPanoramaFrameDeadline()
     @ObservationIgnored private var pendingResume: Double?
     @ObservationIgnored private var seeking = false
     @ObservationIgnored private var seekGeneration = 0
     @ObservationIgnored private var audioSessionActive = false
     @ObservationIgnored private var interruptedWhilePlaying = false
+    @ObservationIgnored private var isAudioInterrupted = false
+    @ObservationIgnored private var scenePhase: ScenePhase = .active
+    @ObservationIgnored private var resumeAfterInactive = false
 
     init() {
         player.allowsExternalPlayback = false
@@ -68,15 +85,8 @@ final class PlaybackController {
         await startTransport(input, from: input.resumeSeconds)
     }
 
-    func retry() async {
-        guard let input = currentInput, status == .failed else { return }
-        let savedPosition = position
-        releaseTransport()
-        await startTransport(input, from: savedPosition)
-    }
-
     func close() {
-        if didReportStart { reporter?.send(.stopped(seconds: position)) }
+        if didReportStart { reporter?.send(.stopped(seconds: position, tracks: currentTrackSelection())) }
         reporter = nil
         didReportStart = false
         currentInput = nil
@@ -93,7 +103,8 @@ final class PlaybackController {
         position = resume.isFinite ? max(0, resume) : 0
         duration = 0
         lastReport = ProcessInfo.processInfo.systemUptime
-        isPlaying = true
+        isPlaying = scenePhase == .active
+        resumeAfterInactive = scenePhase == .inactive
         pendingResume = position
         let relay = MediaRelay(authorization: input.authorization, mode: input.route.mode)
         self.relay = relay
@@ -101,7 +112,6 @@ final class PlaybackController {
             let localURL = try await relay.start(with: input.route.url)
             try Task.checkCancellation()
             guard generation == transportGeneration else { return }
-            try configureAudio()
             let item = AVPlayerItem(url: localURL)
             player.replaceCurrentItem(with: item)
             observe(item, generation: generation)
@@ -144,8 +154,12 @@ final class PlaybackController {
                     self.status = .ended
                     self.isPlaying = false
                     self.updateTiming(self.player.currentTime().seconds)
-                    if self.didReportStart { self.reporter?.send(.stopped(seconds: self.position)) }
+                    if self.panoramaPresentation == .waiting { self.panoramaPresentation = .failed(.noFrame) }
+                    if self.didReportStart {
+                        self.reporter?.send(.stopped(seconds: self.position, tracks: self.currentTrackSelection()))
+                    }
                     self.didReportStart = false
+                    self.deactivateAudio()
                 }
             },
             center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
@@ -160,11 +174,10 @@ final class PlaybackController {
                     self.status = .buffering
                 }
             },
-            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            center.addObserver(forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, generation == self.transportGeneration else { return }
-                    self.interruptedWhilePlaying = false
-                    self.pause()
+                    self.refreshTrackSelection()
                 }
             },
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notice in
@@ -186,14 +199,14 @@ final class PlaybackController {
             pendingResume = nil
             let mediaDuration = item.duration.seconds
             if mediaDuration.isFinite, mediaDuration > 0 { duration = mediaDuration }
-            status = .ready
             synchronizeVideoOutput()
-            if resume > 0.1 {
-                seekInternal(to: resume) { [weak self] in self?.activatePlayback() }
+            detectStreamRange(for: item, generation: generation)
+            if currentInput?.waitForRequestedNativeTracks == true, currentInput?.route.mode == .directPlay {
+                loadTrackGroups(from: item, generation: generation) { [weak self] in self?.initialPlayback(from: resume) }
             } else {
-                activatePlayback()
+                initialPlayback(from: resume)
+                loadTrackGroups(from: item, generation: generation)
             }
-            loadTrackGroups(from: item, generation: generation)
         case .failed:
             fail("设备未能播放该媒体流。请重试，或从详情页选择兼容播放。")
         case .unknown:
@@ -203,14 +216,32 @@ final class PlaybackController {
         }
     }
 
+    private func initialPlayback(from resume: Double) {
+        guard status == .loading || status == .buffering else { return }
+        status = .ready
+        if resume > 0.1 {
+            seekInternal(to: resume) { [weak self] in self?.activatePlayback() }
+        } else {
+            activatePlayback()
+        }
+    }
+
     private func activatePlayback() {
         if isPlaying {
-            player.defaultRate = rate
-            player.play()
+            do {
+                if !audioSessionActive { try configureAudio() }
+                player.defaultRate = rate
+                player.play()
+            } catch {
+                fail("系统音频当前不可用，可以稍后重试。")
+                return
+            }
         }
         if !didReportStart {
-            reporter?.send(.started(seconds: position, isPaused: !isPlaying))
+            let tracks = currentTrackSelection()
+            reporter?.send(.started(seconds: position, isPaused: !isPlaying, tracks: tracks))
             didReportStart = true
+            lastReportedTracks = tracks
         }
     }
 
@@ -220,10 +251,14 @@ final class PlaybackController {
     }
 
     private func updateTiming(_ seconds: Double) {
-        guard let item = player.currentItem, pendingResume == nil else { return }
+        guard let item = player.currentItem, pendingResume == nil, status != .loading else { return }
         let itemDuration = item.duration.seconds
         if itemDuration.isFinite, itemDuration > 0 { duration = itemDuration }
         if !seeking, seconds.isFinite { position = max(0, seconds) }
+        if panoramaPresentation == .waiting,
+           frameDeadline.reached(playhead: seconds, isPlaying: !seeking && scenePhase == .active && player.timeControlStatus == .playing) {
+            panoramaPresentation = .failed(.noFrame)
+        }
         let containing = item.loadedTimeRanges.lazy.map(\.timeRangeValue).first {
             $0.start.seconds <= seconds && CMTimeRangeGetEnd($0).seconds >= seconds
         }
@@ -240,23 +275,23 @@ final class PlaybackController {
     private func sendProgress() {
         guard didReportStart else { return }
         lastReport = ProcessInfo.processInfo.systemUptime
-        reporter?.send(.progress(seconds: position, isPaused: !isPlaying))
+        let tracks = currentTrackSelection()
+        reporter?.send(.progress(seconds: position, isPaused: !isPlaying, tracks: tracks))
+        lastReportedTracks = tracks
     }
 
     func togglePlayback() {
-        guard status == .ready || status == .buffering || status == .ended else { return }
+        guard scenePhase == .active, !isAudioInterrupted else { return }
+        guard status == .ready || status == .buffering else { return }
         if isPlaying {
             pause()
-        } else if status == .ended {
-            status = .ready
-            isPlaying = true
-            seekInternal(to: 0) { [weak self] in self?.activatePlayback() }
         } else {
             resume()
         }
     }
 
     private func pause() {
+        frameDeadline.reset()
         guard isPlaying else { return }
         isPlaying = false
         player.pause()
@@ -265,15 +300,12 @@ final class PlaybackController {
     }
 
     private func resume() {
-        guard status == .ready || status == .buffering else { return }
-        do {
-            if !audioSessionActive { try configureAudio() }
-            isPlaying = true
-            activatePlayback()
-            sendProgress()
-        } catch {
-            fail("系统音频当前不可用，可以稍后重试。")
-        }
+        guard scenePhase == .active, !isAudioInterrupted else { return }
+        guard status == .ready || status == .buffering || status == .loading else { return }
+        isPlaying = true
+        guard status != .loading, !seeking || didReportStart else { return }
+        activatePlayback()
+        if status != .failed { sendProgress() }
     }
 
     func setRate(_ newRate: Float) {
@@ -286,8 +318,7 @@ final class PlaybackController {
     func skip(_ seconds: Double) { seek(to: position + seconds) }
 
     func seek(to seconds: Double) {
-        guard status == .ready || status == .buffering || status == .ended else { return }
-        if status == .ended { status = .ready }
+        guard status == .ready || status == .buffering else { return }
         seekInternal(to: seconds) { [weak self] in
             guard let self else { return }
             if self.didReportStart { self.sendProgress() }
@@ -302,6 +333,7 @@ final class PlaybackController {
         let revision = seekGeneration
         let transport = transportGeneration
         seeking = true
+        frameDeadline.reset()
         subtitleText = ""
         position = target
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -320,15 +352,42 @@ final class PlaybackController {
         resetGeneration += 1
     }
 
+    func setScenePhase(_ phase: ScenePhase) {
+        guard phase != scenePhase else { return }
+        let prior = scenePhase
+        scenePhase = phase
+        switch phase {
+        case .active:
+            let shouldResume = resumeAfterInactive
+            resumeAfterInactive = false
+            if shouldResume { resume() }
+        case .inactive:
+            if prior == .active { resumeAfterInactive = isPlaying }
+            pause()
+        case .background:
+            resumeAfterInactive = false
+            interruptedWhilePlaying = false
+            pause()
+            deactivateAudio()
+        @unknown default:
+            resumeAfterInactive = false
+            pause()
+        }
+    }
+
     private func audioInterrupted(type: UInt?, options: UInt) {
         switch type.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) {
         case .began:
-            interruptedWhilePlaying = isPlaying
+            interruptedWhilePlaying = isPlaying || resumeAfterInactive
+            isAudioInterrupted = true
+            resumeAfterInactive = false
             audioSessionActive = false
             pause()
         case .ended:
+            isAudioInterrupted = false
             if interruptedWhilePlaying, AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
-                resume()
+                if scenePhase == .inactive { resumeAfterInactive = true }
+                else { resume() }
             }
             interruptedWhilePlaying = false
         default:
@@ -348,6 +407,8 @@ final class PlaybackController {
         transportGeneration += 1
         tracksTask?.cancel()
         tracksTask = nil
+        colorProbeTask?.cancel()
+        colorProbeTask = nil
         statusObservation = nil
         timeControlObservation = nil
         if let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -358,10 +419,8 @@ final class PlaybackController {
         if let item = player.currentItem, let videoOutput { item.remove(videoOutput) }
         detachSubtitleOutput()
         player.replaceCurrentItem(with: nil)
-        videoOutput = nil
-        wantsEDR = false
-        assetHasHDR = false
-        renderingError = nil
+        resetVideoOutput()
+        streamDynamicRange = .unknown
         relay?.stop()
         relay = nil
         isPlaying = false
@@ -370,32 +429,62 @@ final class PlaybackController {
         seeking = false
         audioOptions = []
         subtitleOptions = []
-        audioGroup = nil
-        subtitleGroup = nil
+        nativeTracks = nil
+        lastReportedTracks = nil
+        trackSelectionNotice = nil
         selectedAudioID = nil
         selectedSubtitleID = nil
+        canDisableSubtitle = false
         interruptedWhilePlaying = false
+        isAudioInterrupted = false
+        resumeAfterInactive = false
+        deactivateAudio()
+    }
+
+    private func deactivateAudio() {
         if audioSessionActive { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         audioSessionActive = false
     }
 
-    func setRenderingError(_ message: String?) { renderingError = message }
+    func panoramaEvent(_ event: PanoramaSurfaceEvent, generation: Int) {
+        guard vrSettings.usesMetal, videoOutputGeneration == generation else { return }
+        switch event {
+        case .frameDisplayed:
+            panoramaPresentation = .displayed
+        case let .issue(issue):
+            if issue == .metalUnavailable || videoOutput != nil { panoramaPresentation = .failed(issue) }
+        case let .displaySupportsEDR(supportsEDR):
+            guard displaySupportsEDR != supportsEDR else { return }
+            displaySupportsEDR = supportsEDR
+            synchronizeVideoOutput()
+        }
+    }
+
+    private func resetVideoOutput() {
+        videoOutput = nil
+        videoOutputGeneration += 1
+        wantsEDR = false
+        panoramaPresentation = .disabled
+        frameDeadline.reset()
+    }
 
     private func synchronizeVideoOutput() {
         guard let item = player.currentItem else { return }
         guard vrSettings.usesMetal else {
             if let videoOutput { item.remove(videoOutput) }
-            videoOutput = nil
-            wantsEDR = false
-            renderingError = nil
+            resetVideoOutput()
             detachSubtitleOutput()
             return
         }
         guard item.status == .readyToPlay else { return }
         let sourceRange = currentInput?.route.source.videoStream?.videoRange?.lowercased() ?? ""
         let sourceRangeType = currentInput?.route.source.videoStream?.videoRangeType?.lowercased() ?? ""
-        let isHDR = assetHasHDR || sourceRange == "hdr" || sourceRangeType.contains("hdr") || sourceRangeType.contains("hlg") || sourceRangeType.contains("dovi")
-        let extended = isHDR && AVPlayer.eligibleForHDRPlayback
+        let sourceIsHDR = sourceRange == "hdr" || sourceRangeType.contains("hdr") || sourceRangeType.contains("hlg") || sourceRangeType.contains("dovi")
+        let extended = streamDynamicRange.usesExtendedColor(
+            displaySupportsEDR: displaySupportsEDR,
+            isOriginalHDR: sourceIsHDR,
+            canUseOriginalMetadata: currentInput?.route.mode != .transcode
+        )
         if videoOutput == nil || extended != wantsEDR {
             if let videoOutput { item.remove(videoOutput) }
             let output: AVPlayerItemVideoOutput
@@ -425,14 +514,20 @@ final class PlaybackController {
                 ])
             }
             item.add(output)
+            videoOutputGeneration += 1
             videoOutput = output
             wantsEDR = extended
+            panoramaPresentation = .waiting
+            frameDeadline.reset()
+            if !isPlaying, !seeking, scenePhase == .active, position > 0 || didReportStart {
+                seekInternal(to: position) {}
+            }
         }
         if subtitleOutput == nil {
-            let generation = transportGeneration
+            let generation = subtitleOutputGeneration
             let output = AVPlayerItemLegibleOutput(mediaSubtypesForNativeRepresentation: [])
             let delegate = SubtitleOutputDelegate { [weak self] text in
-                guard let self, generation == self.transportGeneration, self.subtitleOutput != nil else { return }
+                guard let self, generation == self.subtitleOutputGeneration, self.subtitleOutput != nil else { return }
                 self.subtitleText = text
             }
             output.setDelegate(delegate, queue: .main)
@@ -444,76 +539,86 @@ final class PlaybackController {
 
     private func detachSubtitleOutput() {
         if let item = player.currentItem, let subtitleOutput { item.remove(subtitleOutput) }
+        subtitleOutputGeneration += 1
         subtitleOutput = nil
         subtitleDelegate = nil
         subtitleText = ""
     }
 
-    private func loadTrackGroups(from item: AVPlayerItem, generation: Int) {
+    private func loadTrackGroups(from item: AVPlayerItem, generation: Int, loaded: (@MainActor () -> Void)? = nil) {
         tracksTask?.cancel()
         tracksTask = Task { [weak self, weak item] in
-            guard let item else { return }
-            async let audible = try? item.asset.loadMediaSelectionGroup(for: .audible)
-            async let legible = try? item.asset.loadMediaSelectionGroup(for: .legible)
-            async let hdr = try? item.asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
-            let (audio, subtitles, hdrTracks) = await (audible, legible, hdr)
+            guard let item, let route = self?.currentInput?.route else { return }
+            let tracks = await NativePlaybackTracks.load(from: item, route: route)
             guard let self, !Task.isCancelled, generation == self.transportGeneration else { return }
-            self.audioGroup = audio
-            self.subtitleGroup = subtitles
-            if let audio {
-                self.audioOptions = self.trackOptions(for: audio)
-                self.selectedAudioID = self.selectionID(for: audio, in: item)
+            self.nativeTracks = tracks
+            self.canDisableSubtitle = tracks.canDisableSubtitle
+            self.audioOptions = tracks.audioOptions
+            self.subtitleOptions = tracks.subtitleOptions
+            self.trackSelectionNotice = tracks.applyRequestedSelection(on: item, route: route)
+            self.refreshTrackSelection()
+            loaded?()
+        }
+    }
+
+    private func detectStreamRange(for item: AVPlayerItem, generation: Int) {
+        colorProbeTask?.cancel()
+        colorProbeTask = Task { [weak self, weak item] in
+            guard let item else { return }
+            async let knownVideo = try? item.asset.loadTracks(withMediaType: .video)
+            async let knownHDR = try? item.asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
+            let (video, hdr) = await (knownVideo, knownHDR)
+            guard let self, !Task.isCancelled, generation == self.transportGeneration else { return }
+            if let hdr, !hdr.isEmpty {
+                self.streamDynamicRange = .high
+            } else if let hdr, hdr.isEmpty, let video, !video.isEmpty {
+                self.streamDynamicRange = .standard
             }
-            if let subtitles {
-                self.subtitleOptions = self.trackOptions(for: subtitles)
-                self.selectedSubtitleID = self.selectionID(for: subtitles, in: item)
-            }
-            self.assetHasHDR = !(hdrTracks?.isEmpty ?? true)
             self.synchronizeVideoOutput()
         }
     }
 
-    private func trackOptions(for group: AVMediaSelectionGroup) -> [PlaybackTrack] {
-        group.options.enumerated().map { offset, option in
-            PlaybackTrack(id: String(offset), title: option.displayName)
-        }
+    private func refreshTrackSelection() {
+        guard let item = player.currentItem else { return }
+        selectedAudioID = nativeTracks?.selectedAudioID(in: item)
+        let subtitleID = nativeTracks?.selectedSubtitleID(in: item)
+        if subtitleID != selectedSubtitleID { subtitleText = "" }
+        selectedSubtitleID = subtitleID
+        if didReportStart, currentTrackSelection() != lastReportedTracks { sendProgress() }
     }
 
-    private func selectionID(for group: AVMediaSelectionGroup, in item: AVPlayerItem) -> String? {
-        guard let selected = item.currentMediaSelection.selectedMediaOption(in: group),
-              let index = group.options.firstIndex(of: selected) else { return nil }
-        return String(index)
+    func currentTrackSelection() -> PlaybackTrackSelection {
+        guard let route = currentInput?.route, let item = player.currentItem, let nativeTracks else {
+            return PlaybackTrackSelection(audioStreamIndex: nil, subtitleStreamIndex: nil)
+        }
+        return nativeTracks.actualSelection(in: item, route: route)
     }
 
     func selectAudio(_ id: String) {
-        guard let group = audioGroup, let index = Int(id), group.options.indices.contains(index),
-              let item = player.currentItem else { return }
-        item.select(group.options[index], in: group)
-        selectedAudioID = id
+        guard let item = player.currentItem else { return }
+        nativeTracks?.selectAudio(id, on: item)
+        refreshTrackSelection()
     }
 
     func selectSubtitle(_ id: String?) {
-        guard let group = subtitleGroup, let item = player.currentItem else { return }
-        if let id {
-            guard let index = Int(id), group.options.indices.contains(index) else { return }
-            item.select(group.options[index], in: group)
-        } else {
-            item.select(nil, in: group)
-        }
+        guard let item = player.currentItem else { return }
+        nativeTracks?.selectSubtitle(id, on: item)
         subtitleText = ""
-        selectedSubtitleID = id
+        refreshTrackSelection()
     }
 
     var diagnostics: String {
         let current = player.currentItem
         let videoSize = current?.presentationSize ?? .zero
+        let width = Int(exactly: videoSize.width.rounded()) ?? 0
+        let height = Int(exactly: videoSize.height.rounded()) ?? 0
         let access = current?.accessLog()?.events.last
         let hardware = [("H.264", kCMVideoCodecType_H264), ("HEVC", kCMVideoCodecType_HEVC),
                         ("VP9", kCMVideoCodecType_VP9), ("AV1", kCMVideoCodecType_AV1)]
             .map { "\($0.0) \(VTIsHardwareDecodeSupported($0.1) ? "✓" : "×")" }.joined(separator: " · ")
         var lines = [
             "播放方式 \(currentInput.map { String(describing: $0.route.mode) } ?? "未知")",
-            "画面 \(Int(videoSize.width.rounded())) × \(Int(videoSize.height.rounded()))",
+            "画面 \(width) × \(height)",
             "缓冲 \(String(format: "%.1f", max(0, bufferedPosition - position))) 秒",
             "硬件解码能力 \(hardware)"
         ]
@@ -533,6 +638,8 @@ final class PlaybackController {
             if access.numberOfDroppedVideoFrames >= 0 { lines.append("丢帧 \(access.numberOfDroppedVideoFrames)") }
         }
         if let code = current?.error.map({ ($0 as NSError).code }) { lines.append("系统播放错误 \(code)") }
+        if let renderingError { lines.append("全景画面 \(renderingError)") }
+        if let trackSelectionNotice { lines.append(trackSelectionNotice) }
         return lines.joined(separator: "\n")
     }
 }

@@ -15,9 +15,10 @@ struct MediaDetailsView: View {
     @State private var audioIndex: Int?
     @State private var subtitleIndex: Int?
     @State private var shouldConfirmConversion = false
-    @State private var showCompatibility = false
+    @State private var compatibilityAttempt: PlaybackAttempt?
+    @State private var pendingRetry: PlaybackAttempt?
+    @State private var playOperation: Task<Void, Never>?
     @State private var changingFavorite = false
-    @State private var preparingPlayback = false
     @State private var playing: PlayerPresentation?
 
     private var item: MediaItem { detail ?? initial }
@@ -25,6 +26,7 @@ struct MediaDetailsView: View {
         info?.mediaSources.first { $0.id == sourceID } ?? info?.mediaSources.first
     }
     private var resumeSeconds: Double { Double(item.positionTicks ?? 0) / 10_000_000 }
+    private var preparingPlayback: Bool { playOperation != nil }
 
     var body: some View {
         ScrollView {
@@ -79,15 +81,21 @@ struct MediaDetailsView: View {
             }
         }
         .task(id: model.libraryRevision) { await reload() }
-        .fullScreenCover(item: $playing) { presentation in
-            PlayerScreen(model: model, presentation: presentation) {
-                showCompatibility = true
-            }
+        .onDisappear { playOperation?.cancel() }
+        .onChange(of: audioIndex) { _, _ in compatibilityAttempt = nil }
+        .onChange(of: subtitleIndex) { _, _ in compatibilityAttempt = nil }
+        .fullScreenCover(item: $playing, onDismiss: retryAfterClosing) { presentation in
+            PlayerScreen(model: model, presentation: presentation, onRetry: { position, tracks in
+                pendingRetry = presentation.attempt.retry(mode: presentation.input.route.mode, position: position, tracks: tracks)
+            }, onCompatibility: { position, tracks in
+                compatibilityAttempt = presentation.attempt.retry(mode: nil, position: position, tracks: tracks)
+            })
         }
-        .confirmationDialog("允许 Jellyfin 转码？", isPresented: $shouldConfirmConversion, titleVisibility: .visible) {
-            Button("允许本次转码") { Task { await play(resume: true, retry: .transcode) } }
-        } message: {
-            Text("服务器可能重新编码视频。高分辨率全景片源会增加服务器负载，也可能降低画质。")
+        .alert("允许 Jellyfin 转码？", isPresented: $shouldConfirmConversion, presenting: compatibilityAttempt) { attempt in
+            Button("允许本次转码") { beginPlayback(attempt.retry(mode: .transcode)) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("服务器将重新编码视频和音频。高分辨率全景片源会增加服务器负载，也可能降低画质。")
         }
         .alert("影片", isPresented: .init(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("好", role: .cancel) { notice = nil }
@@ -96,7 +104,7 @@ struct MediaDetailsView: View {
 
     private var playButtons: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button { Task { await play(resume: true) } } label: {
+            Button { beginPlayback(initialAttempt(at: resumeSeconds)) } label: {
                 Label(resumeSeconds > 2 ? "继续观看" : "播放", systemImage: "play.fill")
                     .frame(maxWidth: .infinity, minHeight: 30)
             }
@@ -112,10 +120,10 @@ struct MediaDetailsView: View {
 
     @ViewBuilder private var alternateButtons: some View {
         if resumeSeconds > 2 {
-            Button("从头播放") { Task { await play(resume: false) } }
+            Button("从头播放") { beginPlayback(initialAttempt(at: 0)) }
         }
-        if showCompatibility {
-            Button("尝试无损转封装") { Task { await play(resume: true, retry: .remux) } }
+        if let compatibilityAttempt {
+            Button("尝试无损转封装") { beginPlayback(compatibilityAttempt.retry(mode: .remux)) }
             Button("尝试兼容播放") { shouldConfirmConversion = true }
         }
     }
@@ -124,24 +132,30 @@ struct MediaDetailsView: View {
         VStack(alignment: .leading, spacing: 9) {
             if info.mediaSources.count > 1 {
                 Picker("片源", selection: Binding(
-                    get: { sourceID ?? source.id },
-                    set: { sourceID = $0; audioIndex = nil; subtitleIndex = nil; showCompatibility = false }
+                    get: { sourceID },
+                    set: { selection in
+                        sourceID = selection
+                        audioIndex = nil
+                        subtitleIndex = nil
+                        compatibilityAttempt = nil
+                    }
                 )) {
+                    Text("自动选择").tag(nil as String?)
                     ForEach(info.mediaSources, id: \.id) { entry in
-                        Text(entry.name ?? entry.container?.uppercased() ?? "影片片源").tag(entry.id)
+                        Text(entry.name ?? entry.container?.uppercased() ?? "影片片源").tag(Optional(entry.id))
                     }
                 }
             }
-            if source.audioStreams.count > 1 {
-                Picker("串流音轨", selection: $audioIndex) {
+            if (sourceID != nil || info.mediaSources.count == 1), source.audioStreams.count > 1 {
+                Picker("音轨", selection: $audioIndex) {
                     Text("自动").tag(nil as Int?)
                     ForEach(source.audioStreams, id: \.index) { track in
                         Text(track.displayTitle ?? track.language ?? "音轨 \(track.index)").tag(Optional(track.index))
                     }
                 }
             }
-            if !source.subtitleStreams.isEmpty {
-                Picker("串流字幕", selection: $subtitleIndex) {
+            if (sourceID != nil || info.mediaSources.count == 1), !source.subtitleStreams.isEmpty {
+                Picker("字幕", selection: $subtitleIndex) {
                     Text("自动").tag(nil as Int?)
                     Text("关闭").tag(Optional(-1))
                     ForEach(source.subtitleStreams, id: \.index) { track in
@@ -168,6 +182,11 @@ struct MediaDetailsView: View {
             let sources = try await model.client.playbackInfo(for: account, itemID: loaded.id, sourceID: nil)
             try Task.checkCancellation()
             info = sources
+            if let sourceID, !sources.mediaSources.contains(where: { $0.id == sourceID }) {
+                self.sourceID = nil
+                audioIndex = nil
+                subtitleIndex = nil
+            }
         } catch where !Task.isCancelled {
             model.handle(error, account: account)
             issue = arcMessage(error)
@@ -187,42 +206,47 @@ struct MediaDetailsView: View {
         }
     }
 
-    private func play(resume: Bool, retry: PlaybackMode? = nil) async {
-        guard let info, !preparingPlayback else { return }
-        preparingPlayback = true
-        defer { preparingPlayback = false }
+    private func initialAttempt(at position: Double) -> PlaybackAttempt {
+        PlaybackAttempt(sourceID: sourceID, audioIndex: audioIndex, subtitleIndex: subtitleIndex,
+                        position: position, mode: nil)
+    }
+
+    private func retryAfterClosing() {
+        guard let pendingRetry else { return }
+        self.pendingRetry = nil
+        beginPlayback(pendingRetry)
+    }
+
+    private func beginPlayback(_ attempt: PlaybackAttempt) {
+        guard playOperation == nil, playing == nil, model.isCurrent(account) else { return }
+        playOperation = Task {
+            defer { playOperation = nil }
+            await play(attempt)
+        }
+    }
+
+    private func play(_ attempt: PlaybackAttempt) async {
+        let media = item
+        let compatibility = attempt.mode == .transcode
         do {
-            let selectedAudio = audioIndex
-            let selectedSubtitle = subtitleIndex
-            let usesSelectedStreams = selectedAudio != nil || selectedSubtitle != nil
-            let selectedSourceID = retry != nil || usesSelectedStreams ? source?.id : sourceID
-            let position = resume ? resumeSeconds : 0
-            let negotiated: PlaybackInfo
-            if retry != nil || usesSelectedStreams {
-                negotiated = try await model.client.playbackInfo(
-                    for: account, itemID: item.id, sourceID: selectedSourceID,
-                    audioStreamIndex: selectedAudio, subtitleStreamIndex: selectedSubtitle,
-                    enableDirectPlay: retry == nil, enableDirectStream: retry != .transcode,
-                    startPositionTicks: Int64(max(0, min(31_536_000, position)) * 10_000_000)
-                )
-            } else {
-                negotiated = info
-            }
+            let negotiated = try await model.client.playbackInfo(
+                for: account, itemID: media.id, sourceID: attempt.sourceID,
+                audioStreamIndex: attempt.audioIndex, subtitleStreamIndex: attempt.subtitleIndex,
+                enableDirectPlay: attempt.mode == nil || attempt.mode == .directPlay,
+                enableDirectStream: !compatibility, forceCompatibility: compatibility
+            )
             try Task.checkCancellation()
             guard model.isCurrent(account) else { return }
-            var excluded: Set<PlaybackMode> = []
-            if retry != nil { excluded.insert(.directPlay) }
-            if retry == .transcode { excluded.insert(.remux) }
+            let excluded = attempt.mode.map { mode in Set(PlaybackMode.allCases.filter { $0 != mode }) } ?? []
             let route = try model.client.playbackRoute(
-                for: account, itemID: item.id, info: negotiated, sourceID: selectedSourceID,
-                audioStreamIndex: selectedAudio, subtitleStreamIndex: selectedSubtitle,
-                allowTranscode: retry == .transcode, excludingModes: excluded
+                for: account, itemID: media.id, info: negotiated, sourceID: attempt.sourceID,
+                audioStreamIndex: attempt.audioIndex, subtitleStreamIndex: attempt.subtitleIndex,
+                allowTranscode: compatibility, excludingModes: excluded
             )
-            let itemID = item.id
-            let key = AppModel.preferenceID(account.profile.id + "/" + itemID)
+            let key = AppModel.preferenceID(account.profile.id + "/" + media.id)
             let video = route.source.videoStream
-            var suggested = VRSettings.inferred(name: item.name, width: video?.width, height: video?.height)
-            if let format = (route.source.video3DFormat ?? item.video3DFormat)?.lowercased() {
+            var suggested = VRSettings.inferred(name: media.name, width: video?.width, height: video?.height)
+            if let format = (route.source.video3DFormat ?? media.video3DFormat)?.lowercased() {
                 switch format {
                 case "fullsidebyside", "halfsidebyside": suggested.stereo = .sideBySide
                 case "fulltopandbottom", "halftopandbottom": suggested.stereo = .topBottom
@@ -235,20 +259,22 @@ struct MediaDetailsView: View {
             }
             let input = PlaybackInput(
                 route: route, authorization: model.client.playbackAuthorization(for: account),
-                resumeSeconds: position, settings: VRPreferences.load(for: key) ?? suggested
+                resumeSeconds: attempt.position, settings: VRPreferences.load(for: key) ?? suggested,
+                waitForRequestedNativeTracks: route.mode == .directPlay && (attempt.audioIndex != nil || attempt.subtitleIndex != nil)
             ) { event in
                 let kind: ViewArcCore.PlaybackEvent
                 let seconds: Double
                 let paused: Bool
+                let tracks: PlaybackTrackSelection
                 switch event {
-                case .started(let position, let isPaused): (kind, seconds, paused) = (.start, position, isPaused)
-                case .progress(let position, let isPaused): (kind, seconds, paused) = (.progress, position, isPaused)
-                case .stopped(let position): (kind, seconds, paused) = (.stop, position, true)
+                case .started(let position, let isPaused, let actual): (kind, seconds, paused, tracks) = (.start, position, isPaused, actual)
+                case .progress(let position, let isPaused, let actual): (kind, seconds, paused, tracks) = (.progress, position, isPaused, actual)
+                case .stopped(let position, let actual): (kind, seconds, paused, tracks) = (.stop, position, true, actual)
                 }
-                let ticks = Int64(min(31_536_000, max(0, seconds.isFinite ? seconds : 0)) * 10_000_000)
                 do {
-                    try await model.client.reportPlayback(for: account, itemID: itemID, route: route,
-                                                          event: kind, positionTicks: ticks, isPaused: paused)
+                    try await model.client.reportPlayback(for: account, itemID: media.id, route: route,
+                                                          event: kind, positionTicks: PlaybackAttempt.ticks(seconds),
+                                                          isPaused: paused, actualTracks: tracks)
                     if kind == .stop { await model.refreshAfterPlayback(account: account) }
                 } catch let error as JellyfinError {
                     await model.recordReportFailure(error, account: account)
@@ -257,10 +283,13 @@ struct MediaDetailsView: View {
                 }
             }
             model.playbackReportIssue = nil
-            playing = PlayerPresentation(title: item.name, mediaKey: key, input: input)
-        } catch JellyfinError.transcodingRequired where retry != .transcode {
-            showCompatibility = true
-            if retry == .remux {
+            compatibilityAttempt = nil
+            let started = PlaybackAttempt(sourceID: route.source.id, audioIndex: attempt.audioIndex,
+                                          subtitleIndex: attempt.subtitleIndex, position: attempt.position, mode: route.mode)
+            playing = PlayerPresentation(title: media.name, mediaKey: key, input: input, attempt: started)
+        } catch JellyfinError.transcodingRequired where !compatibility && !Task.isCancelled {
+            compatibilityAttempt = attempt
+            if attempt.mode == .remux {
                 notice = "服务器未为此片源提供无损转封装。"
             } else {
                 shouldConfirmConversion = true
@@ -272,9 +301,28 @@ struct MediaDetailsView: View {
     }
 }
 
+struct PlaybackAttempt {
+    let sourceID: String?
+    let audioIndex: Int?
+    let subtitleIndex: Int?
+    let position: Double
+    let mode: PlaybackMode?
+
+    func retry(mode: PlaybackMode?, position: Double? = nil, tracks: PlaybackTrackSelection? = nil) -> Self {
+        Self(sourceID: sourceID, audioIndex: tracks?.audioStreamIndex ?? audioIndex,
+             subtitleIndex: tracks?.subtitleStreamIndex ?? subtitleIndex,
+             position: position ?? self.position, mode: mode)
+    }
+
+    static func ticks(_ seconds: Double) -> Int64 {
+        Int64(min(31_536_000, max(0, seconds.isFinite ? seconds : 0)) * 10_000_000)
+    }
+}
+
 struct PlayerPresentation: Identifiable {
     let id = UUID()
     let title: String
     let mediaKey: String
     let input: PlaybackInput
+    let attempt: PlaybackAttempt
 }

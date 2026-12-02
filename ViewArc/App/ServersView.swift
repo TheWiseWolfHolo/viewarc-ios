@@ -13,10 +13,15 @@ struct ServerLoginView: View {
     @State private var password = ""
     @State private var issue: String?
     @State private var code: String?
+    @State private var pendingHTTP: HTTPAction?
     @State private var operation: Task<Void, Never>?
     @FocusState private var focused: Field?
 
     private enum Field: Hashable { case address, username, password }
+    private enum HTTPAction {
+        case signIn(ServerAddress, quick: Bool)
+        case restore(AccountProfile)
+    }
 
     var body: some View {
         ScrollView {
@@ -92,9 +97,14 @@ struct ServerLoginView: View {
                 if showAccounts, !model.profiles.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("已保存的账号").font(.headline)
+                        if let preset, model.requiresHTTPConsent(for: preset.server) {
+                            Button { restore(preset) } label: {
+                                Label("使用已保存的账号继续", systemImage: "person.crop.circle")
+                            }
+                        }
                         ForEach(model.profiles, id: \.id) { profile in
                             if profile.id != preset?.id {
-                                Button { model.select(profile) } label: {
+                                Button { restore(profile) } label: {
                                     Label(profile.username + " · " + profile.serverName, systemImage: "person.crop.circle")
                                 }
                             }
@@ -103,6 +113,7 @@ struct ServerLoginView: View {
                             Button("移除此账号", role: .destructive) { model.forget(preset) }
                         }
                     }
+                    .disabled(operation != nil)
                 }
             }
             .frame(maxWidth: 450)
@@ -112,6 +123,15 @@ struct ServerLoginView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(ArcPalette.background.ignoresSafeArea())
+        .confirmUnencryptedHTTP($pendingHTTP) { action in
+            switch action {
+            case .signIn(let server, let quick):
+                authenticate(server: server, quick: quick)
+            case .restore(let profile):
+                model.allowHTTP(to: profile.server)
+                model.select(profile)
+            }
+        }
         .toolbar {
             if !showAccounts {
                 ToolbarItem(placement: .cancellationAction) {
@@ -147,6 +167,27 @@ struct ServerLoginView: View {
         guard operation == nil else { return }
         focused = nil
         issue = nil
+        do {
+            let server = try ServerAddress(address)
+            if model.requiresHTTPConsent(for: server) {
+                pendingHTTP = .signIn(server, quick: quick)
+            } else {
+                authenticate(server: server, quick: quick)
+            }
+        } catch {
+            issue = arcMessage(error)
+        }
+    }
+
+    private func restore(_ profile: AccountProfile) {
+        if model.requiresHTTPConsent(for: profile.server) {
+            pendingHTTP = .restore(profile)
+        } else {
+            model.select(profile)
+        }
+    }
+
+    private func authenticate(server: ServerAddress, quick: Bool) {
         let credentials = (username.trimmingCharacters(in: .whitespacesAndNewlines), password)
         operation = Task {
             defer {
@@ -156,7 +197,6 @@ struct ServerLoginView: View {
                 }
             }
             do {
-                let server = try ServerAddress(address)
                 let account: JellyfinAccount
                 if quick {
                     let challenge = try await model.client.startQuickConnect(server: server)
@@ -167,6 +207,7 @@ struct ServerLoginView: View {
                     account = try await model.client.authenticate(server: server, username: credentials.0, password: credentials.1)
                 }
                 try Task.checkCancellation()
+                if server.url.scheme == "http" { model.allowHTTP(to: server) }
                 try model.finishLogin(account)
                 password = ""
                 if !showAccounts { dismiss() }
@@ -200,13 +241,20 @@ struct SettingsView: View {
     let model: AppModel
     let addAccount: () -> Void
     @State private var toRemove: AccountProfile?
+    @State private var pendingHTTP: AccountProfile?
     @State private var cacheCleared = false
 
     var body: some View {
         List {
             Section("服务器") {
                 ForEach(model.profiles, id: \.id) { profile in
-                    Button { model.select(profile) } label: {
+                    Button {
+                        if model.requiresHTTPConsent(for: profile.server) {
+                            pendingHTTP = profile
+                        } else if model.active?.profile.id != profile.id {
+                            model.select(profile)
+                        }
+                    } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(profile.serverName).foregroundStyle(.primary)
@@ -248,6 +296,10 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
+        .confirmUnencryptedHTTP($pendingHTTP) { profile in
+            model.allowHTTP(to: profile.server)
+            model.select(profile)
+        }
         .alert("图片缓存已清除", isPresented: $cacheCleared) { Button("好", role: .cancel) {} }
         .confirmationDialog("移除此账号？", isPresented: .init(
             get: { toRemove != nil }, set: { if !$0 { toRemove = nil } }
@@ -256,6 +308,20 @@ struct SettingsView: View {
                 if let profile = toRemove { model.forget(profile) }
                 toRemove = nil
             }
+        }
+    }
+}
+
+private extension View {
+    @MainActor
+    func confirmUnencryptedHTTP<Action>(_ pending: Binding<Action?>, perform: @escaping (Action) -> Void) -> some View {
+        alert("使用未加密的 HTTP 连接？", isPresented: Binding(
+            get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } }
+        ), presenting: pending.wrappedValue) { action in
+            Button("接受风险并继续", role: .destructive) { perform(action) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("密码和访问令牌可能被同一网络上的其他人读取。优先使用 HTTPS。")
         }
     }
 }

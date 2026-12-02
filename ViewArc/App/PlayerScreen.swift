@@ -5,31 +5,42 @@ import ViewArcCore
 struct PlayerScreen: View {
     let model: AppModel
     let presentation: PlayerPresentation
-    let onCompatibility: () -> Void
+    let onRetry: (Double, PlaybackTrackSelection) -> Void
+    let onCompatibility: (Double, PlaybackTrackSelection) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.scenePhase) private var scenePhase
     @State private var controller = PlaybackController()
     @State private var controls = true
     @State private var controlsRevision = 0
     @State private var options = false
     @State private var draggedPosition: Double?
+    @FocusState private var keyboardControls: Bool
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             PlaybackSurface(controller: controller)
                 .ignoresSafeArea()
-                .onTapGesture { setControls(!controls) }
+                .onTapGesture {
+                    keyboardControls = !voiceOver
+                    setControls(!controls)
+                }
                 .accessibilityHidden(true)
 
             if controller.status == .loading || controller.status == .buffering {
                 ProgressView().tint(.white).accessibilityLabel("正在缓冲")
+            } else if controller.isPlaying, controller.awaitingFirstVideoFrame {
+                ProgressView().tint(.white).accessibilityLabel("正在准备全景画面")
             }
             if let error = controller.renderingError, controller.status != .failed {
                 VStack(spacing: 10) {
                     Label(error, systemImage: "exclamationmark.circle")
-                    Button("切回普通播放") { controller.vrSettings.projection = .flat; controller.vrSettings.stereo = .mono }
+                    Button("切回普通播放") {
+                        controller.vrSettings.projection = .flat
+                        controller.vrSettings.stereo = .mono
+                    }
                 }
                 .padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
@@ -37,6 +48,11 @@ struct PlayerScreen: View {
             if controls || controller.status == .failed || voiceOver {
                 VStack(spacing: 0) {
                     header
+                    if let notice = controller.trackSelectionNotice, controller.status != .failed {
+                        Text(notice).font(.footnote)
+                            .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.top, 8)
+                    }
                     Spacer(minLength: 8)
                     if controller.status == .failed { playerError }
                     Spacer(minLength: 8)
@@ -47,12 +63,36 @@ struct PlayerScreen: View {
                 .transition(.opacity)
             }
         }
+        .focusable(!voiceOver)
+        .focused($keyboardControls)
+        .focusEffectDisabled()
+        .onKeyPress(.space, phases: .down) { _ in
+            guard !options, !voiceOver else { return .ignored }
+            togglePlayback()
+            return .handled
+        }
+        .onKeyPress(.escape, phases: .down) { _ in
+            guard !options else { return .ignored }
+            dismiss()
+            return .handled
+        }
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            handleArrow(press.key)
+        }
         .statusBarHidden(!controls && !voiceOver)
         .preferredColorScheme(.dark)
         .persistentSystemOverlays(controls ? .automatic : .hidden)
-        .task { await controller.open(presentation.input) }
+        .task {
+            keyboardControls = !voiceOver
+            await controller.open(presentation.input)
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in controller.setScenePhase(phase) }
+        .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled }
         .task(id: controlsRevision) { await hideControlsIfPlaying() }
         .onChange(of: controller.isPlaying) { _, _ in setControls(true) }
+        .onChange(of: controller.trackSelectionNotice) { _, notice in
+            if notice != nil { setControls(true) }
+        }
         .task(id: controller.vrSettings) {
             let settings = controller.vrSettings
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
@@ -63,7 +103,10 @@ struct PlayerScreen: View {
             model.latestPlaybackDiagnostic = diagnosticText
             controller.close()
         }
-        .sheet(isPresented: $options, onDismiss: { setControls(true) }) {
+        .sheet(isPresented: $options, onDismiss: {
+            keyboardControls = !voiceOver
+            setControls(true)
+        }) {
             NavigationStack { settings }
                 .presentationDetents([.medium, .large])
         }
@@ -71,7 +114,7 @@ struct PlayerScreen: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Button("关闭播放", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
+            control("关闭播放", symbol: "xmark") { dismiss() }
             VStack(alignment: .leading, spacing: 3) {
                 Text(presentation.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text(presentation.input.route.mode.displayName)
@@ -93,10 +136,12 @@ struct PlayerScreen: View {
                 }
             } label: {
                 Label("切换投影", systemImage: "viewfinder").labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            Button("播放选项", systemImage: "ellipsis") { options = true }.labelStyle(.iconOnly)
+            control("播放选项", symbol: "ellipsis") { options = true }
         }
-        .padding(12)
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .frame(maxWidth: 760)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
         .foregroundStyle(.white)
         .buttonStyle(.plain)
@@ -108,13 +153,22 @@ struct PlayerScreen: View {
             if controller.duration > 0 {
                 Slider(value: $draggedPosition.orValue(controller.position), in: 0...controller.duration) { editing in
                     if editing {
-                        draggedPosition = controller.position
+                        draggedPosition = draggedPosition ?? controller.position
                     } else if let position = draggedPosition {
-                        controller.seek(to: position)
+                        seek(to: position)
                         draggedPosition = nil
                         setControls(true)
                     }
-                }.accessibilityLabel("播放进度")
+                }
+                .accessibilityLabel("播放进度")
+                .accessibilityValue(formatTime(draggedPosition ?? controller.position))
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: skip(10)
+                    case .decrement: skip(-10)
+                    @unknown default: break
+                    }
+                }
                 HStack {
                     Text(formatTime(draggedPosition ?? controller.position))
                     Spacer()
@@ -123,13 +177,12 @@ struct PlayerScreen: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             }
-            HStack(spacing: 38) {
-                Button("后退 10 秒", systemImage: "gobackward.10") { controller.skip(-10); setControls(true) }
-                Button(controller.isPlaying ? "暂停" : "播放", systemImage: controller.isPlaying ? "pause.fill" : "play.fill") {
-                    controller.togglePlayback()
-                    setControls(true)
+            HStack(spacing: 26) {
+                control("后退 10 秒", symbol: "gobackward.10") { skip(-10); setControls(true) }
+                control(controller.isPlaying ? "暂停" : "播放", symbol: controller.isPlaying ? "pause.fill" : "play.fill") {
+                    togglePlayback()
                 }.font(.title2)
-                Button("前进 10 秒", systemImage: "goforward.10") { controller.skip(10); setControls(true) }
+                control("前进 10 秒", symbol: "goforward.10") { skip(10); setControls(true) }
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.plain)
@@ -149,9 +202,12 @@ struct PlayerScreen: View {
             if let error = controller.errorMessage {
                 Text(error).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            Button("重试此片源") { Task { await controller.retry() } }.buttonStyle(.borderedProminent)
+            Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
             if presentation.input.route.mode != .transcode {
-                Button("返回查看兼容选项") { onCompatibility(); dismiss() }
+                Button("返回查看兼容选项") {
+                    onCompatibility(controller.position, controller.currentTrackSelection())
+                    dismiss()
+                }
             }
         }
         .padding(22)
@@ -194,6 +250,9 @@ struct PlayerScreen: View {
                 }
             }
             Section("播放") {
+                if let notice = controller.trackSelectionNotice {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                }
                 Picker("速度", selection: Binding(get: { controller.rate }, set: { controller.setRate($0) })) {
                     ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
                         Text("\(rate.formatted())×").tag(rate)
@@ -212,7 +271,9 @@ struct PlayerScreen: View {
                     Picker("切换字幕", selection: Binding(
                         get: { controller.selectedSubtitleID }, set: { controller.selectSubtitle($0) }
                     )) {
-                        Text("关闭").tag(nil as String?)
+                        if controller.canDisableSubtitle || controller.selectedSubtitleID == nil {
+                            Text(controller.canDisableSubtitle ? "关闭" : "当前未显示字幕").tag(nil as String?)
+                        }
                         ForEach(controller.subtitleOptions) { Text($0.title).tag(Optional($0.id)) }
                     }
                 }
@@ -230,6 +291,57 @@ struct PlayerScreen: View {
     }
 
     private var diagnosticText: String { controller.diagnostics }
+
+    private func control(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol).labelStyle(.iconOnly)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+    }
+
+    private func togglePlayback() {
+        if controller.status == .ended {
+            retry(from: 0)
+        } else {
+            controller.togglePlayback()
+            setControls(true)
+        }
+    }
+
+    private func skip(_ delta: Double) {
+        seek(to: max(0, controller.position + delta))
+    }
+
+    private func seek(to position: Double) {
+        if controller.status == .ended {
+            guard position < controller.duration else { return }
+            retry(from: position)
+        } else {
+            controller.seek(to: position)
+        }
+    }
+
+    private func retry(from position: Double) {
+        onRetry(position, controller.currentTrackSelection())
+        dismiss()
+    }
+
+    private func handleArrow(_ key: KeyEquivalent) -> KeyPress.Result {
+        guard !options, !voiceOver, draggedPosition == nil else { return .ignored }
+        if controller.vrSettings.projection == .flat {
+            if key == .leftArrow { skip(-10) }
+            else if key == .rightArrow { skip(10) }
+            else { return .ignored }
+        } else {
+            let step = Double.pi / 45
+            if key == .leftArrow { controller.vrSettings.yaw -= step }
+            if key == .rightArrow { controller.vrSettings.yaw += step }
+            if key == .upArrow { controller.vrSettings.pitch = min(.pi / 2, controller.vrSettings.pitch + step) }
+            if key == .downArrow { controller.vrSettings.pitch = max(-.pi / 2, controller.vrSettings.pitch - step) }
+        }
+        setControls(true)
+        return .handled
+    }
 
     private func setControls(_ visible: Bool) {
         withAnimation(.easeInOut(duration: 0.18)) { controls = visible }

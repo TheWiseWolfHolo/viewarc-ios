@@ -23,6 +23,9 @@ struct HomeView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle("首页").navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: MediaItem.self) { item in
+            CatalogDestination(model: model, account: account, item: item)
+        }
         .background(ArcPalette.background)
         .task(id: model.libraryRevision) { await reload() }
         .refreshable { await reload() }
@@ -52,10 +55,10 @@ struct HomeView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 13) {
                                 ForEach(entries, id: \.id) { item in
-                                    CatalogLink(model: model, account: account, item: item) {
+                                    NavigationLink(value: item) {
                                         MediaCard(model: model, account: account, item: item, ratio: ratio, showProgress: showProgress)
                                             .frame(width: ratio < 1 ? 128 : 220)
-                                    }
+                                    }.buttonStyle(.plain)
                                 }
                             }.padding(.horizontal, 20)
                         }.scrollIndicators(.hidden)
@@ -95,37 +98,71 @@ struct LibrariesView: View {
     let account: JellyfinAccount
     @State private var libraries: [MediaItem]?
     @State private var issue: String?
+    @State private var selection: LibraryRoot?
+    @State private var detailPath: [MediaItem] = []
+    @State private var compactColumn: NavigationSplitViewColumn = .sidebar
+
+    private enum LibraryRoot: Hashable { case library(String), search }
 
     var body: some View {
+        NavigationSplitView(preferredCompactColumn: $compactColumn) {
+            sidebar
+                .navigationTitle("媒体库")
+                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 360)
+        } detail: {
+            NavigationStack(path: $detailPath) {
+                selectedDirectory
+                    .id(selection)
+                    .navigationDestination(for: MediaItem.self) { item in
+                        CatalogDestination(model: model, account: account, item: item)
+                    }
+            }
+        }
+        .onChange(of: selection) { _, _ in detailPath.removeAll() }
+        .task {
+            if libraries == nil { await load() }
+        }
+    }
+
+    @ViewBuilder private var sidebar: some View {
         Group {
             if let issue {
                 LoadProblem(message: issue) { Task { await load() } }
             } else if let libraries {
-                List {
+                List(selection: $selection) {
                     Section {
                         ForEach(libraries, id: \.id) { item in
-                            NavigationLink {
-                                DirectoryView(model: model, account: account, folder: item)
-                            } label: {
-                                MediaRow(model: model, account: account, item: item)
+                            NavigationLink(value: LibraryRoot.library(item.id)) {
+                                Label(item.name, systemImage: "rectangle.stack")
                             }
                         }
-                        NavigationLink {
-                            DirectoryView(model: model, account: account, folder: nil)
-                        } label: {
+                        NavigationLink(value: LibraryRoot.search) {
                             Label("搜索所有媒体", systemImage: "magnifyingglass")
                         }
                     }
                     if libraries.isEmpty {
                         Text("此账号暂无可访问的媒体库").foregroundStyle(.secondary)
                     }
-                }.refreshable { await load() }
+                }.listStyle(.sidebar).refreshable { await load() }
             } else {
                 ProgressView("正在载入媒体库")
             }
         }
-        .navigationTitle("媒体库")
-        .task { await load() }
+    }
+
+    @ViewBuilder private var selectedDirectory: some View {
+        switch selection {
+        case .library(let id):
+            if let folder = libraries?.first(where: { $0.id == id }) {
+                DirectoryView(model: model, account: account, folder: folder)
+            } else {
+                ContentUnavailableView("媒体库已不可用", systemImage: "folder")
+            }
+        case .search:
+            DirectoryView(model: model, account: account, folder: nil)
+        case nil:
+            ContentUnavailableView("选择媒体库", systemImage: "rectangle.stack")
+        }
     }
 
     private func load() async {
@@ -141,22 +178,17 @@ struct LibrariesView: View {
     }
 }
 
-struct CatalogLink<LabelContent: View>: View {
+struct CatalogDestination: View {
     let model: AppModel
     let account: JellyfinAccount
     let item: MediaItem
-    @ViewBuilder let label: () -> LabelContent
-
+    @ViewBuilder
     var body: some View {
-        NavigationLink {
-            if item.isFolder {
-                DirectoryView(model: model, account: account, folder: item)
-            } else {
-                MediaDetailsView(model: model, account: account, initial: item)
-            }
-        } label: {
-            label()
-        }.buttonStyle(.plain)
+        if item.isFolder {
+            DirectoryView(model: model, account: account, folder: item)
+        } else {
+            MediaDetailsView(model: model, account: account, initial: item)
+        }
     }
 }
 

@@ -28,7 +28,7 @@ private struct AppRoot: View {
                         NavigationStack { HomeView(model: model, account: account) }
                     }
                     Tab("媒体库", systemImage: "rectangle.stack") {
-                        NavigationStack { LibrariesView(model: model, account: account) }
+                        LibrariesView(model: model, account: account)
                     }
                     Tab("设置", systemImage: "gearshape") {
                         NavigationStack {
@@ -86,9 +86,14 @@ final class AppModel {
     }
 
     func select(_ profile: AccountProfile) {
+        guard !requiresHTTPConsent(for: profile.server) else {
+            if active == nil { selectedProfile = profile }
+            return
+        }
         selectedProfile = profile
         active = nil
         latestPlaybackDiagnostic = nil
+        playbackReportIssue = nil
         do {
             active = try vault.account(for: profile)
             UserDefaults.standard.set(Self.preferenceID(profile.id), forKey: Self.activeAccountKey)
@@ -103,10 +108,25 @@ final class AppModel {
         select(account.profile)
     }
 
+    func requiresHTTPConsent(for server: ServerAddress) -> Bool {
+        server.url.scheme == "http" && !UserDefaults.standard.bool(forKey: Self.httpConsentKey(for: server))
+    }
+
+    func allowHTTP(to server: ServerAddress) {
+        UserDefaults.standard.set(true, forKey: Self.httpConsentKey(for: server))
+    }
+
+    private static func httpConsentKey(for server: ServerAddress) -> String {
+        "httpConsent.v1." + preferenceID(server.url.absoluteString)
+    }
+
     func forget(_ profile: AccountProfile) {
         do {
             try vault.remove(profile)
             profiles = try vault.profiles()
+            if !profiles.contains(where: { $0.server == profile.server }) {
+                UserDefaults.standard.removeObject(forKey: Self.httpConsentKey(for: profile.server))
+            }
             thumbnails.clear()
             if selectedProfile?.id == profile.id {
                 active = nil
