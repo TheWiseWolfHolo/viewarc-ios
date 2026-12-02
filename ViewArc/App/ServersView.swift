@@ -281,9 +281,24 @@ struct SettingsView: View {
                 NavigationLink("隐私") {
                     List {
                         Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
-                        Label("媒体请求发往你配置的服务器", systemImage: "server.rack")
+                        Label("媒体从已配置的服务器或已授权的跳转主机读取", systemImage: "server.rack")
                         Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
                     }.navigationTitle("隐私")
+                }
+            }
+            if let server = model.active?.profile.server {
+                let hosts = model.approvedMediaRedirectHosts(for: server).sorted()
+                if !hosts.isEmpty {
+                    Section("已授权的媒体跳转") {
+                        ForEach(hosts, id: \.self) { host in
+                            LabeledContent {
+                                Button("撤销", role: .destructive) { model.removeMediaRedirectHost(host, for: server) }
+                                    .accessibilityLabel("撤销 \(host) 的媒体跳转授权")
+                            } label: {
+                                Text(host).font(.subheadline.monospaced())
+                            }
+                        }
+                    }
                 }
             }
             Section("播放诊断") {

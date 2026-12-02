@@ -11,7 +11,7 @@ extension JellyfinClient {
             let currentUser: PlaybackUser = try await call(["Users", "Me"], server: account.profile.server,
                                                           token: account.accessToken, byteLimit: 256 * 1024,
                                                           distinguishAuthorization: false)
-            guard currentUser.policy.video else { throw JellyfinError.forbidden }
+            guard currentUser.policy.video else { throw JellyfinError.transcodingNotAllowed }
             policy = currentUser.policy
         } else {
             policy = nil
@@ -24,7 +24,7 @@ extension JellyfinClient {
                                                 token: account.accessToken, method: "POST", body: fields,
                                                 byteLimit: 4 * 1024 * 1024)
         if policy?.audio == false, info.mediaSources.contains(where: { !$0.audioStreams.isEmpty }) {
-            throw JellyfinError.forbidden
+            throw JellyfinError.transcodingNotAllowed
         }
         return info
     }
@@ -165,16 +165,21 @@ extension JellyfinClient {
     ]
 
     private static func compatibilityURL(_ offered: URL, subtitlesOff: Bool) throws -> URL {
+        guard let query = HLSQuery(url: offered) else { throw JellyfinError.invalidMediaRoute }
         var replacements: [URLQueryItem] = [
             .init(name: "VideoCodec", value: "h264"), .init(name: "AudioCodec", value: "aac"),
             .init(name: "AllowVideoStreamCopy", value: "false"), .init(name: "AllowAudioStreamCopy", value: "false"),
             .init(name: "EnableAutoStreamCopy", value: "false"),
+            query.limitInteger("MaxWidth", to: CompatibilityLimits.width),
+            query.limitInteger("MaxHeight", to: CompatibilityLimits.height),
+            query.limitFrameRate(to: CompatibilityLimits.frameRate),
+            query.limitInteger("VideoBitRate", to: CompatibilityLimits.videoBitrate),
         ]
         if subtitlesOff {
             replacements += Self.disabledSubtitles
             replacements.append(.init(name: "AlwaysBurnInSubtitleWhenTranscoding", value: "false"))
         }
-        guard let url = HLSQuery(url: offered)?.replacing(replacements) else { throw JellyfinError.invalidMediaRoute }
+        guard let url = query.replacing(replacements) else { throw JellyfinError.invalidMediaRoute }
         return url
     }
 }
@@ -210,12 +215,36 @@ private struct HLSQuery {
         fields.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
     }
 
+    func limitInteger(_ name: String, to maximum: Int) -> URLQueryItem {
+        let offered = values(name).compactMap(Int.init).filter { $0 > 0 }
+        return URLQueryItem(name: name, value: String(min(offered.min() ?? maximum, maximum)))
+    }
+
+    func limitFrameRate(to maximum: Int) -> URLQueryItem {
+        let name = "MaxFramerate"
+        let offered = values(name).compactMap(Double.init).filter { $0.isFinite && $0 > 0 }
+        let lower = offered.min().flatMap { $0 < Double(maximum) ? $0 : nil }
+        return URLQueryItem(name: name, value: lower.map { String($0) } ?? String(maximum))
+    }
+
+    private func values(_ name: String) -> [String] {
+        fields.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }.compactMap(\.value)
+    }
+
     func replacing(_ replacements: [URLQueryItem]) -> URL? {
         let names = Set(replacements.map { $0.name.lowercased() })
         var result = components
         result.queryItems = fields.filter { !names.contains($0.name.lowercased()) } + replacements
         return result.url
     }
+}
+
+private enum CompatibilityLimits {
+    static let width = 3_840
+    static let height = 2_160
+    static let frameRate = 30
+    static let streamingBitrate = 20_000_000
+    static let videoBitrate = streamingBitrate - 500_000
 }
 
 struct PlaybackInfoRequest: Encodable {
@@ -228,6 +257,7 @@ struct PlaybackInfoRequest: Encodable {
     let startTimeTicks: Int64?
     let allowVideoStreamCopy: Bool
     let allowAudioStreamCopy: Bool
+    let maxStreamingBitrate: Int?
     let enableTranscoding = true
     let autoOpenLiveStream = false
     private let deviceProfile: ApplePlaybackProfile
@@ -243,6 +273,7 @@ struct PlaybackInfoRequest: Encodable {
         self.startTimeTicks = startTimeTicks
         allowVideoStreamCopy = !forceCompatibility
         allowAudioStreamCopy = !forceCompatibility
+        maxStreamingBitrate = forceCompatibility ? CompatibilityLimits.streamingBitrate : nil
         deviceProfile = ApplePlaybackProfile(forceCompatibility: forceCompatibility)
     }
 
@@ -251,13 +282,14 @@ struct PlaybackInfoRequest: Encodable {
         case subtitleStreamIndex = "SubtitleStreamIndex", enableDirectPlay = "EnableDirectPlay"
         case enableDirectStream = "EnableDirectStream", enableTranscoding = "EnableTranscoding"
         case allowVideoStreamCopy = "AllowVideoStreamCopy", allowAudioStreamCopy = "AllowAudioStreamCopy"
+        case maxStreamingBitrate = "MaxStreamingBitrate"
         case autoOpenLiveStream = "AutoOpenLiveStream", deviceProfile = "DeviceProfile", startTimeTicks = "StartTimeTicks"
     }
 }
 
 private struct ApplePlaybackProfile: Encodable {
     let name = "ViewArc AVFoundation"
-    let maxStreamingBitrate = 240_000_000
+    let maxStreamingBitrate: Int
     let maxStaticBitrate = 240_000_000
     let directPlayProfiles = [
         DirectPlayProfile(container: "mp4,m4v,mov", type: "Video", videoCodec: "h264,hevc",
@@ -268,8 +300,8 @@ private struct ApplePlaybackProfile: Encodable {
                             SubtitleProfile(format: "webvtt", method: "Hls")]
 
     init(forceCompatibility: Bool) {
-        transcodingProfiles = [TranscodingProfile(videoCodec: forceCompatibility ? "h264" : "h264,hevc",
-                                                   audioCodec: forceCompatibility ? "aac" : "aac,ac3,eac3")]
+        maxStreamingBitrate = forceCompatibility ? CompatibilityLimits.streamingBitrate : 240_000_000
+        transcodingProfiles = [TranscodingProfile(forceCompatibility: forceCompatibility)]
     }
 
     enum CodingKeys: String, CodingKey {
@@ -299,11 +331,33 @@ private struct TranscodingProfile: Encodable {
     let audioCodec: String
     let minSegments = 1
     let enableSubtitlesInManifest = true
+    let conditions: [TranscodingCondition]?
+
+    init(forceCompatibility: Bool) {
+        videoCodec = forceCompatibility ? "h264" : "h264,hevc"
+        audioCodec = forceCompatibility ? "aac" : "aac,ac3,eac3"
+        conditions = forceCompatibility ? [
+            .init(property: "Width", value: String(CompatibilityLimits.width)),
+            .init(property: "Height", value: String(CompatibilityLimits.height)),
+            .init(property: "VideoFramerate", value: String(CompatibilityLimits.frameRate)),
+        ] : nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case container = "Container", protocolName = "Protocol", type = "Type", context = "Context"
         case videoCodec = "VideoCodec", audioCodec = "AudioCodec", minSegments = "MinSegments"
         case enableSubtitlesInManifest = "EnableSubtitlesInManifest"
+        case conditions = "Conditions"
+    }
+}
+
+private struct TranscodingCondition: Encodable {
+    let condition = "LessThanEqual"
+    let property: String
+    let value: String
+
+    enum CodingKeys: String, CodingKey {
+        case condition = "Condition", property = "Property", value = "Value"
     }
 }
 

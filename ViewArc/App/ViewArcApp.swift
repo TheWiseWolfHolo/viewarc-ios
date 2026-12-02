@@ -61,10 +61,12 @@ private struct AppRoot: View {
 @MainActor @Observable
 final class AppModel {
     private static let activeAccountKey = "activeAccount.v1"
+    private static let mediaRedirectHostsKey = "mediaRedirectHosts.v1"
 
     let client = JellyfinClient()
     let thumbnails = ThumbnailStore()
     private let vault = AccountVault()
+    private var mediaRedirectHosts: [String: [String]] = [:]
     private(set) var profiles: [AccountProfile] = []
     private(set) var active: JellyfinAccount?
     private(set) var selectedProfile: AccountProfile?
@@ -74,6 +76,7 @@ final class AppModel {
     var libraryRevision = 0
 
     init() {
+        mediaRedirectHosts = UserDefaults.standard.dictionary(forKey: Self.mediaRedirectHostsKey) as? [String: [String]] ?? [:]
         do {
             profiles = try vault.profiles()
             let last = UserDefaults.standard.string(forKey: Self.activeAccountKey)
@@ -120,12 +123,34 @@ final class AppModel {
         "httpConsent.v1." + preferenceID(server.url.absoluteString)
     }
 
+    func approvedMediaRedirectHosts(for server: ServerAddress) -> Set<String> {
+        Set(mediaRedirectHosts[Self.preferenceID(server.url.absoluteString)] ?? [])
+    }
+
+    func allowMediaRedirectHost(_ host: String, for server: ServerAddress) {
+        var hosts = approvedMediaRedirectHosts(for: server)
+        hosts.insert(host)
+        setMediaRedirectHosts(hosts, for: server)
+    }
+
+    func removeMediaRedirectHost(_ host: String, for server: ServerAddress) {
+        var hosts = approvedMediaRedirectHosts(for: server)
+        hosts.remove(host)
+        setMediaRedirectHosts(hosts, for: server)
+    }
+
+    private func setMediaRedirectHosts(_ hosts: Set<String>, for server: ServerAddress) {
+        mediaRedirectHosts[Self.preferenceID(server.url.absoluteString)] = hosts.isEmpty ? nil : hosts.sorted()
+        UserDefaults.standard.set(mediaRedirectHosts, forKey: Self.mediaRedirectHostsKey)
+    }
+
     func forget(_ profile: AccountProfile) {
         do {
             try vault.remove(profile)
             profiles = try vault.profiles()
             if !profiles.contains(where: { $0.server == profile.server }) {
                 UserDefaults.standard.removeObject(forKey: Self.httpConsentKey(for: profile.server))
+                setMediaRedirectHosts([], for: profile.server)
             }
             thumbnails.clear()
             if selectedProfile?.id == profile.id {

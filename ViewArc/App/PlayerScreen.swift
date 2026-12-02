@@ -16,6 +16,7 @@ struct PlayerScreen: View {
     @State private var controlsRevision = 0
     @State private var options = false
     @State private var draggedPosition: Double?
+    @State private var redirectHostToApprove: String?
     @FocusState private var keyboardControls: Bool
 
     var body: some View {
@@ -110,6 +111,17 @@ struct PlayerScreen: View {
             NavigationStack { settings }
                 .presentationDetents([.medium, .large])
         }
+        .alert("允许原片跳转？", isPresented: Binding(
+            get: { redirectHostToApprove != nil }, set: { if !$0 { redirectHostToApprove = nil } }
+        ), presenting: redirectHostToApprove) { host in
+            Button("允许并重试") {
+                model.allowMediaRedirectHost(host, for: presentation.input.authorization.server)
+                retry(from: controller.position)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { host in
+            Text("Jellyfin 请求改从 \(host) 读取原片。允许后只向这个主机发送媒体请求，Jellyfin 的登录凭据留在原服务器。你可以在设置里撤销授权。")
+        }
     }
 
     private var header: some View {
@@ -202,8 +214,13 @@ struct PlayerScreen: View {
             if let error = controller.errorMessage {
                 Text(error).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
-            if presentation.input.route.mode != .transcode {
+            if let host = controller.mediaRedirectApprovalHost {
+                Button("授权媒体跳转") { redirectHostToApprove = host }.buttonStyle(.borderedProminent)
+            } else {
+                Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
+            }
+            ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
+            if controller.mediaRedirectApprovalHost == nil, presentation.input.route.mode != .transcode {
                 Button("返回查看兼容选项") {
                     onCompatibility(controller.position, controller.currentTrackSelection())
                     dismiss()

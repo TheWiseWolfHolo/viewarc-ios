@@ -3,17 +3,26 @@ import Network
 
 // Mutable state, Network callbacks, and the URLSession delegate share one serial queue.
 final class RelayTransfer: @unchecked Sendable {
+    enum Redirect {
+        case sameOrigin(URLRequest)
+        case anonymous(URLRequest)
+        case rejected
+    }
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let upstream: RelayUpstream
     private let host: String
-    private let resolvePath: (String) -> URL?
+    private let resolvePath: (String) -> (url: URL, allowsExternalRedirect: Bool)?
     private let authorizeURL: (URL) -> URL?
+    private let authorizeExternalURL: (URL) -> ExternalMediaRedirect.Decision
     private let mapHLSURL: (URL) throws -> URL
     private let allowHLSVariant: (URL) -> Bool
     private let authorizationHeader: String
+    private let onFailure: @Sendable (RelayPlaybackFailure) -> Void
+    private let onMilestone: (MediaRelay.Milestone) -> Void
     private let finished: () -> Void
-    private var task: URLSessionDataTask?
+    private var task: RelayUpstream.ActiveRequest?
     private var responseURL: URL?
     private var headerBytes = Data()
     private var playlist: Data?
@@ -25,7 +34,15 @@ final class RelayTransfer: @unchecked Sendable {
     private var method = "GET"
     private var byteRange: String?
     private var redirects = 0
+    private var rejectedRedirect = false
     private var didStartRequest = false
+    private var stage = RelayPlaybackFailure.Stage.loopback
+    private var reportedPayload = false
+    private var unexpectedContent = false
+    private var allowsExternalRedirect = false
+    private var usesAnonymousSession = false
+    private var pendingAnonymousHeader: (status: Int, headers: [String: String])?
+    private var anonymousPrefix = Data()
     private let playlistLimit = 8 * 1024 * 1024
 
     init(
@@ -33,11 +50,14 @@ final class RelayTransfer: @unchecked Sendable {
         queue: DispatchQueue,
         upstream: RelayUpstream,
         host: String,
-        resolvePath: @escaping (String) -> URL?,
+        resolvePath: @escaping (String) -> (url: URL, allowsExternalRedirect: Bool)?,
         authorizeURL: @escaping (URL) -> URL?,
+        authorizeExternalURL: @escaping (URL) -> ExternalMediaRedirect.Decision,
         mapHLSURL: @escaping (URL) throws -> URL,
         allowHLSVariant: @escaping (URL) -> Bool,
         authorizationHeader: String,
+        onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void,
+        onMilestone: @escaping (MediaRelay.Milestone) -> Void,
         finished: @escaping () -> Void
     ) {
         self.connection = connection
@@ -46,9 +66,12 @@ final class RelayTransfer: @unchecked Sendable {
         self.host = host
         self.resolvePath = resolvePath
         self.authorizeURL = authorizeURL
+        self.authorizeExternalURL = authorizeExternalURL
         self.mapHLSURL = mapHLSURL
         self.allowHLSVariant = allowHLSVariant
         self.authorizationHeader = authorizationHeader
+        self.onFailure = onFailure
+        self.onMilestone = onMilestone
         self.finished = finished
     }
 
@@ -56,13 +79,17 @@ final class RelayTransfer: @unchecked Sendable {
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready: self?.receiveHeader()
-            case .failed, .cancelled: self?.cancel()
+            case let .failed(error):
+                self?.recordLocalFailureBeforeRequest(error)
+                self?.cancel()
+            case .cancelled: self?.cancel()
             default: break
             }
         }
         connection.start(queue: queue)
         queue.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self, !self.didStartRequest else { return }
+            if !self.closing, !self.closed { self.record(.localHeaderTimeout, stage: .loopback) }
             self.cancel()
         }
     }
@@ -80,13 +107,17 @@ final class RelayTransfer: @unchecked Sendable {
     private func receiveHeader() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, complete, error in
             guard let self, !self.closed else { return }
-            if error != nil { self.cancel(); return }
+            if let error {
+                self.recordLocalFailureBeforeRequest(error)
+                self.cancel()
+                return
+            }
             if let data { self.headerBytes.append(data) }
-            if self.headerBytes.count > 16 * 1024 { self.fail(431); return }
+            if self.headerBytes.count > 16 * 1024 { self.rejectLocal(431); return }
             if let end = self.headerBytes.range(of: Data([13, 10, 13, 10])) {
                 guard end.upperBound == self.headerBytes.endIndex,
                       let text = String(data: self.headerBytes[..<end.lowerBound], encoding: .utf8) else {
-                    self.fail(400)
+                    self.rejectLocal(400)
                     return
                 }
                 self.headerBytes.removeAll()
@@ -102,40 +133,43 @@ final class RelayTransfer: @unchecked Sendable {
     private func handleRequest(_ raw: String) {
         var lines = raw.components(separatedBy: "\r\n")
         let first = lines.removeFirst().split(separator: " ")
-        guard first.count == 3, first[2] == "HTTP/1.1" || first[2] == "HTTP/1.0" else { fail(400); return }
+        guard first.count == 3, first[2] == "HTTP/1.1" || first[2] == "HTTP/1.0" else { rejectLocal(400); return }
         let requestMethod = String(first[0])
-        guard requestMethod == "GET" || requestMethod == "HEAD" else { fail(405); return }
+        guard requestMethod == "GET" || requestMethod == "HEAD" else { rejectLocal(405); return }
         var hostHeader: String?
         for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { fail(400); return }
+            guard let colon = line.firstIndex(of: ":") else { rejectLocal(400); return }
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             switch line[..<colon].lowercased() {
             case "host":
-                guard hostHeader == nil else { fail(400); return }
+                guard hostHeader == nil else { rejectLocal(400); return }
                 hostHeader = value
             case "range":
                 guard byteRange == nil, value.count < 64,
                       value.range(of: #"^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$"#, options: .regularExpression) != nil else {
-                    fail(416)
+                    rejectLocal(416)
                     return
                 }
                 byteRange = value
             case "transfer-encoding":
-                fail(400)
+                rejectLocal(400)
                 return
             case "content-length" where value != "0":
-                fail(400)
+                rejectLocal(400)
                 return
             default:
                 break
             }
         }
-        guard hostHeader == host, let url = resolvePath(String(first[1])), let remote = authorizeURL(url) else {
-            fail(404)
+        guard hostHeader == host, let target = resolvePath(String(first[1])), let remote = authorizeURL(target.url) else {
+            rejectLocal(404)
             return
         }
         method = requestMethod
+        stage = .init(resourceURL: remote)
+        allowsExternalRedirect = target.allowsExternalRedirect && stage == .source
         didStartRequest = true
+        onMilestone(.requested)
         task = upstream.start(makeRequest(remote), for: self)
     }
 
@@ -153,19 +187,56 @@ final class RelayTransfer: @unchecked Sendable {
         return request
     }
 
-    func redirect(to request: URLRequest) -> URLRequest? {
-        guard !closed, redirects < 5, let candidate = request.url, let url = authorizeURL(candidate) else { return nil }
-        redirects += 1
-        return makeRequest(url)
+    func redirect(to request: URLRequest, status: Int) -> Redirect {
+        guard !closed, !closing else { return .rejected }
+        guard redirects < 5 else {
+            rejectedRedirect = true
+            record(.redirectLimit(status: status))
+            return .rejected
+        }
+        guard let candidate = request.url else { return rejectRedirect(.redirectRejected(status: status)) }
+        if !usesAnonymousSession, let url = authorizeURL(candidate) {
+            let destinationStage = RelayPlaybackFailure.Stage(resourceURL: url)
+            if destinationStage != .source { allowsExternalRedirect = false }
+            if stage == .source { stage = destinationStage }
+            redirects += 1
+            return .sameOrigin(makeRequest(url))
+        }
+        guard allowsExternalRedirect else { return rejectRedirect(.redirectRejected(status: status)) }
+        switch authorizeExternalURL(candidate) {
+        case .rejected:
+            return rejectRedirect(.redirectRejected(status: status))
+        case let .approvalRequired(host):
+            return rejectRedirect(.redirectApprovalRequired(host: host))
+        case let .allowed(url):
+            redirects += 1
+            usesAnonymousSession = true
+            return .anonymous(ExternalMediaRedirect.request(to: url, method: method, byteRange: byteRange))
+        }
+    }
+
+    private func rejectRedirect(_ reason: RelayPlaybackFailure.Reason) -> Redirect {
+        rejectedRedirect = true
+        record(reason)
+        return .rejected
+    }
+
+    func setAnonymousTask(_ task: RelayUpstream.ActiveRequest) {
+        self.task = task
+        onMilestone(.requested)
     }
 
     func receive(_ response: URLResponse) -> URLSession.ResponseDisposition {
-        guard !closed, !closing, let response = response as? HTTPURLResponse,
-              let url = response.url, authorizeURL(url) != nil else {
+        guard !closed, !closing else { return .cancel }
+        guard let response = response as? HTTPURLResponse,
+              let url = response.url, permitsResponse(from: url) else {
+            record(.invalidUpstreamResponse)
             fail(502)
             return .cancel
         }
+        onMilestone(.responded)
         guard response.statusCode == 200 || response.statusCode == 206 else {
+            if !rejectedRedirect { record(.upstreamHTTP(response.statusCode)) }
             let forwardedStatuses: Set<Int> = [401, 403, 404, 410, 416, 429, 503]
             fail(forwardedStatuses.contains(response.statusCode) ? response.statusCode : 502)
             return .cancel
@@ -174,8 +245,27 @@ final class RelayTransfer: @unchecked Sendable {
         let mime = response.mimeType?.lowercased() ?? ""
         let isPlaylist = ["m3u8", "m3u"].contains(url.pathExtension.lowercased()) ||
             ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"].contains(mime)
+        if isPlaylist, usesAnonymousSession {
+            record(.externalPlaylist)
+            fail(502)
+            return .cancel
+        }
+        if isPlaylist, stage != .subtitle { stage = .playlist }
+        if response.statusCode == 200, stage != .subtitle,
+           let content = RelayPlaybackFailure.UnexpectedContent(mime: mime) {
+            unexpectedContent = true
+            record(.unexpectedContent(content))
+        } else if response.statusCode == 200, !isPlaylist, method == "GET", byteRange != nil {
+            onMilestone(.rangeIgnored)
+        }
         if isPlaylist {
-            guard response.statusCode == 200, response.expectedContentLength <= Int64(playlistLimit) else {
+            guard response.statusCode == 200 else {
+                record(.upstreamHTTP(response.statusCode))
+                fail(502)
+                return .cancel
+            }
+            guard response.expectedContentLength <= Int64(playlistLimit) else {
+                record(.playlist(.sizeLimit))
                 fail(502)
                 return .cancel
             }
@@ -198,18 +288,49 @@ final class RelayTransfer: @unchecked Sendable {
             if response.expectedContentLength >= 0, encoding == nil || encoding == "identity" {
                 headers["Content-Length"] = String(response.expectedContentLength)
             }
-            sendHeader(status: response.statusCode, headers: headers)
+            if usesAnonymousSession, method == "GET" {
+                pendingAnonymousHeader = (response.statusCode, headers)
+            } else {
+                sendHeader(status: response.statusCode, headers: headers)
+            }
         }
         return .allow
     }
 
+    private func permitsResponse(from url: URL) -> Bool {
+        if usesAnonymousSession {
+            if case .allowed = authorizeExternalURL(url) { return true }
+            return false
+        }
+        return authorizeURL(url) != nil
+    }
+
     func receive(_ data: Data) {
         guard !closed, !closing, method != "HEAD" else { return }
+        if pendingAnonymousHeader != nil {
+            guard data.count <= 12 * 1024 * 1024 - anonymousPrefix.count else {
+                record(.bufferLimit)
+                fail(502)
+                return
+            }
+            anonymousPrefix.append(data)
+            transferAnonymousPrefix(isComplete: false)
+            return
+        }
         if let buffered = playlist {
-            guard data.count <= playlistLimit - buffered.count else { fail(502); return }
+            guard data.count <= playlistLimit - buffered.count else {
+                record(.playlist(.sizeLimit))
+                fail(502)
+                return
+            }
             playlist?.append(data)
         } else {
-            guard data.count <= 12 * 1024 * 1024 - pendingBytes else { cancel(); return }
+            guard data.count <= 12 * 1024 * 1024 - pendingBytes else {
+                record(.bufferLimit)
+                cancel()
+                return
+            }
+            notePayload(data)
             send(data)
         }
     }
@@ -217,9 +338,17 @@ final class RelayTransfer: @unchecked Sendable {
     func completed(_ error: Error?) {
         task = nil
         guard !closed, !closing else { return }
-        if error != nil {
+        if let error {
+            if !rejectedRedirect {
+                let code = (error as NSError).code
+                record(.upstreamNetwork(urlErrorCode: (error as? URLError)?.code.rawValue, code: code))
+            }
             if sentHeader { cancel() } else { fail(502) }
             return
+        }
+        if pendingAnonymousHeader != nil {
+            transferAnonymousPrefix(isComplete: true)
+            if closing { return }
         }
         if let playlist, let responseURL {
             do {
@@ -227,13 +356,67 @@ final class RelayTransfer: @unchecked Sendable {
                 sendHeader(status: 200, headers: [
                     "Content-Type": "application/vnd.apple.mpegurl", "Content-Length": String(body.count)
                 ])
+                notePayload(body)
                 send(body)
             } catch {
+                if !unexpectedContent { record(.playlist(playlistFailure(for: error))) }
                 fail(502)
                 return
             }
         }
         finishResponse()
+    }
+
+    private func transferAnonymousPrefix(isComplete: Bool) {
+        guard let header = pendingAnonymousHeader else { return }
+        switch ExternalMediaRedirect.probeBody(anonymousPrefix, isComplete: isComplete) {
+        case .needsMore:
+            return
+        case .playlist:
+            pendingAnonymousHeader = nil
+            anonymousPrefix.removeAll()
+            record(.externalPlaylist)
+            fail(502)
+        case .media:
+            pendingAnonymousHeader = nil
+            sendHeader(status: header.status, headers: header.headers)
+            if !anonymousPrefix.isEmpty {
+                notePayload(anonymousPrefix)
+                send(anonymousPrefix)
+                anonymousPrefix.removeAll()
+            }
+        }
+    }
+
+    private func notePayload(_ data: Data) {
+        guard !reportedPayload, !data.isEmpty else { return }
+        reportedPayload = true
+        onMilestone(.payload)
+    }
+
+    private func playlistFailure(for error: Error) -> RelayPlaybackFailure.PlaylistFailure {
+        switch error {
+        case HLSPlaylist.InvalidPlaylist.encoding: .encoding
+        case HLSPlaylist.InvalidPlaylist.unsupportedTag: .unsupportedTag
+        case HLSPlaylist.InvalidPlaylist.invalidURI: .invalidReference
+        case MediaRelay.RelayError.unauthorizedTarget: .blockedReference
+        case MediaRelay.RelayError.targetLimit: .sizeLimit
+        default: .structure
+        }
+    }
+
+    private func record(_ reason: RelayPlaybackFailure.Reason, stage: RelayPlaybackFailure.Stage? = nil) {
+        onFailure(RelayPlaybackFailure(stage: stage ?? self.stage, reason: reason))
+    }
+
+    private func rejectLocal(_ status: Int) {
+        record(.localHTTP(status), stage: .loopback)
+        fail(status)
+    }
+
+    private func recordLocalFailureBeforeRequest(_ error: NWError) {
+        guard !closed, !closing, !didStartRequest else { return }
+        record(.localConnection(.init(error)), stage: .loopback)
     }
 
     private func sendHeader(status: Int, headers: [String: String]) {
@@ -249,8 +432,8 @@ final class RelayTransfer: @unchecked Sendable {
 
     private func send(_ data: Data) {
         pendingBytes += data.count
-        if pendingBytes >= 4 * 1024 * 1024, !suspended, let task, task.state == .running {
-            task.suspend()
+        if pendingBytes >= 4 * 1024 * 1024, !suspended, let task, task.task.state == .running {
+            task.task.suspend()
             suspended = true
         }
         let count = data.count
@@ -260,7 +443,7 @@ final class RelayTransfer: @unchecked Sendable {
             self.pendingBytes -= count
             if self.suspended, !self.closing, self.pendingBytes < 1024 * 1024 {
                 self.suspended = false
-                self.task?.resume()
+                self.task?.task.resume()
             }
         })
     }
@@ -269,7 +452,7 @@ final class RelayTransfer: @unchecked Sendable {
         guard !closing, !closed else { return }
         if !sentHeader { sendHeader(status: status, headers: ["Content-Length": "0"]) }
         finishResponse()
-        task?.cancel()
+        task?.task.cancel()
     }
 
     private func finishResponse() {

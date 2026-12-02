@@ -13,6 +13,7 @@ public enum JellyfinError: LocalizedError, Equatable, Sendable {
     case redirectRejected
     case invalidMediaRoute
     case transcodingRequired
+    case transcodingNotAllowed
     case unsupportedMedia
     case network(URLError.Code)
     case httpStatus(Int)
@@ -31,6 +32,7 @@ public enum JellyfinError: LocalizedError, Equatable, Sendable {
         case .redirectRejected: "Enter the Jellyfin server’s final address. The request encountered an unsafe redirect."
         case .invalidMediaRoute: "Jellyfin returned a playback address outside the configured server or path."
         case .transcodingRequired: "This source cannot use the available direct routes. Allow server transcoding to play it."
+        case .transcodingNotAllowed: "This Jellyfin account does not have permission to transcode this source."
         case .unsupportedMedia: "Jellyfin did not offer a compatible playback route for this source."
         case .network(let code):
             switch code {

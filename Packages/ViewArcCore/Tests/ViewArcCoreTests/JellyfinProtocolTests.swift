@@ -79,13 +79,49 @@ final class JellyfinProtocolTests: XCTestCase {
             })
             guard values["parentId"] == "nested-folder", values["recursive"] == "false",
                   values["startIndex"] == "200", values["limit"] == "200",
-                  values["includeItemTypes"] == nil, values["mediaTypes"] == nil else { return Fixture(400) }
+                  values["includeItemTypes"] == nil, values["mediaTypes"] == nil,
+                  values["fields"]?.contains("MediaSources") == false else { return Fixture(400) }
             return Fixture(200, #"{"Items":[{"Id":"private-video","Name":"Trip","ParentId":"nested-folder"}],"TotalRecordCount":201}"#)
         }
         defer { unregister(server) }
         let page = try await client.items(for: account(server), parentID: "nested-folder", offset: 200)
         XCTAssertEqual(page.items.map(\.id), ["private-video"])
         XCTAssertNil(page.nextOffset)
+    }
+
+    @MainActor
+    func testSingleItemRequestsSourcesAndSeparatesAbsentFromEmpty() async throws {
+        let (server, client) = try makeClient { request in
+            guard let url = request.url,
+                  let requestedFields = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "fields" })?.value,
+                  requestedFields.split(separator: ",").contains("MediaSources") else { return Fixture(400) }
+            switch url.path {
+            case "/proxy/Items/video":
+                return Fixture(200, """
+                    {"Id":"video","Overview":"Details","MediaSources":[{"Id":"source-a","DefaultAudioStreamIndex":3,
+                     "MediaStreams":[{"Index":3,"Type":"Audio","Codec":"aac","Language":"eng"}]},
+                     {"Id":"source-b"}]}
+                    """)
+            case "/proxy/Items/empty":
+                return Fixture(200, #"{"Id":"empty","MediaSources":[]}"#)
+            case "/proxy/Items/partial":
+                return Fixture(200, #"{"Id":"partial"}"#)
+            default:
+                return Fixture(404)
+            }
+        }
+        defer { unregister(server) }
+        let signedIn = try account(server)
+        let playable = try await client.item(for: signedIn, id: "video")
+        let empty = try await client.item(for: signedIn, id: "empty")
+        let partial = try await client.item(for: signedIn, id: "partial")
+        XCTAssertEqual(playable.mediaSources?.map(\.id), ["source-a", "source-b"])
+        XCTAssertEqual(playable.overview, "Details")
+        XCTAssertEqual(playable.mediaSources?.first?.defaultAudioStreamIndex, 3)
+        XCTAssertEqual(playable.mediaSources?.first?.audioStreams.first?.language, "eng")
+        XCTAssertEqual(empty.mediaSources, [])
+        XCTAssertNil(partial.mediaSources)
     }
 
     @MainActor
@@ -120,7 +156,7 @@ final class JellyfinProtocolTests: XCTestCase {
             _ = try await client.playbackInfo(for: account(server), itemID: "show", forceCompatibility: true)
             XCTFail("A remux-only profile cannot promise an H.264 compatibility encode")
         } catch {
-            XCTAssertEqual(error as? JellyfinError, .forbidden)
+            XCTAssertEqual(error as? JellyfinError, .transcodingNotAllowed)
         }
     }
 

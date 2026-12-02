@@ -20,7 +20,7 @@ public struct PlaybackInfo: Decodable, Sendable, CustomStringConvertible, Custom
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-public struct MediaSourceInfo: Decodable, Identifiable, Sendable, CustomStringConvertible, CustomReflectable {
+public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, CustomStringConvertible, CustomReflectable {
     public let id: String
     public let name: String?
     public let container: String?
@@ -76,7 +76,7 @@ public struct MediaSourceInfo: Decodable, Identifiable, Sendable, CustomStringCo
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-public struct MediaStreamInfo: Decodable, Identifiable, Sendable {
+public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable {
     public let index: Int
     public let kind: String
     public let codec: String?
@@ -154,7 +154,7 @@ public struct PlaybackTrackSelection: Equatable, Sendable {
     }
 }
 
-public enum PlaybackSubtitleDelivery: Equatable, Sendable {
+public enum PlaybackSubtitleDelivery: Hashable, Sendable {
     case embedded
     case external
     case hls

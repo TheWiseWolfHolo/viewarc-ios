@@ -101,7 +101,9 @@ public struct JellyfinClient: Sendable {
     }
 
     public func item(for account: JellyfinAccount, id: String) async throws -> MediaItem {
-        try await groupedCall(["Items", id], account: account, byteLimit: 2 * 1024 * 1024)
+        try await groupedCall(["Items", id], account: account,
+                              query: [.init(name: "fields", value: Self.itemFieldNames + ",MediaSources")],
+                              byteLimit: 2 * 1024 * 1024)
     }
 
     public func recent(for account: JellyfinAccount) async throws -> [MediaItem] {
@@ -141,7 +143,8 @@ public struct JellyfinClient: Sendable {
     }
 
     public func playbackAuthorization(for account: JellyfinAccount) -> PlaybackAuthorization {
-        PlaybackAuthorization(server: account.profile.server, headerValue: authorization(token: account.accessToken))
+        PlaybackAuthorization(server: account.profile.server, headerValue: authorization(token: account.accessToken),
+                              accessToken: account.accessToken)
     }
 
     private func serverInfo(on server: ServerAddress) async throws -> PublicServerInfo {
@@ -157,8 +160,10 @@ public struct JellyfinClient: Sendable {
         return try JellyfinAccount(profile: profile, accessToken: result.accessToken)
     }
 
+    private static let itemFieldNames = "ParentId,Overview,PrimaryImageAspectRatio"
+
     private static let itemFields: [URLQueryItem] = [
-        .init(name: "fields", value: "ParentId,Overview,PrimaryImageAspectRatio"),
+        .init(name: "fields", value: itemFieldNames),
         .init(name: "imageTypeLimit", value: "1"), .init(name: "enableImageTypes", value: "Primary"),
         .init(name: "enableUserData", value: "true"),
     ]
