@@ -32,7 +32,7 @@ struct PlayerScreen: View {
             if controller.status == .loading || controller.status == .buffering {
                 ProgressView().tint(.white).accessibilityLabel("正在缓冲")
             } else if controller.isPlaying, controller.awaitingFirstVideoFrame {
-                ProgressView().tint(.white).accessibilityLabel("正在准备全景画面")
+                ProgressView().tint(.white).accessibilityLabel("正在准备视频画面")
             }
             if controller.status != .failed, let error = controller.renderingError ?? controller.nativePictureIssue {
                 VStack(spacing: 10) {

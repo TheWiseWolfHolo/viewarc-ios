@@ -42,6 +42,7 @@ final class RelayTransfer: @unchecked Sendable {
     private var allowsExternalRedirect = false
     private var delegatedMediaHost: String?
     private var usesAnonymousSession: Bool { delegatedMediaHost != nil }
+    private var remainingProgressiveBytes: Int64?
     private var pendingAnonymousHeader: (status: Int, headers: [String: String])?
     private var anonymousPrefix = Data()
     private let playlistLimit = 8 * 1024 * 1024
@@ -279,6 +280,22 @@ final class RelayTransfer: @unchecked Sendable {
             }
         } else {
             var headers: [String: String] = [:]
+            // Only the main DirectPlay file is eligible for external delegation or progressive range validation.
+            if allowsExternalRedirect, method == "GET" {
+                let result = ProgressiveMediaRange.contentLength(
+                    status: response.statusCode, requestedRange: byteRange,
+                    contentRange: response.value(forHTTPHeaderField: "Content-Range"),
+                    contentLength: response.value(forHTTPHeaderField: "Content-Length"),
+                    contentEncoding: response.value(forHTTPHeaderField: "Content-Encoding")
+                )
+                switch result {
+                case let .success(length): remainingProgressiveBytes = length
+                case let .failure(failure):
+                    record(.progressiveRange(failure))
+                    fail(502)
+                    return .cancel
+                }
+            }
             for key in ["Content-Type", "Content-Range", "Accept-Ranges"] {
                 if let value = response.value(forHTTPHeaderField: key), value.utf8.count <= 512,
                    !value.contains("\r"), !value.contains("\n") {
@@ -286,7 +303,9 @@ final class RelayTransfer: @unchecked Sendable {
                 }
             }
             let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-            if response.expectedContentLength >= 0, encoding == nil || encoding == "identity" {
+            if let remainingProgressiveBytes {
+                headers["Content-Length"] = String(remainingProgressiveBytes)
+            } else if response.expectedContentLength >= 0, encoding == nil || encoding == "identity" {
                 headers["Content-Length"] = String(response.expectedContentLength)
             }
             if usesAnonymousSession, method == "GET" {
@@ -308,6 +327,14 @@ final class RelayTransfer: @unchecked Sendable {
 
     func receive(_ data: Data) {
         guard !closed, !closing, method != "HEAD" else { return }
+        if let remainingProgressiveBytes {
+            guard Int64(data.count) <= remainingProgressiveBytes else {
+                record(.progressiveRange(.mismatchedLength))
+                fail(502)
+                return
+            }
+            self.remainingProgressiveBytes = remainingProgressiveBytes - Int64(data.count)
+        }
         if pendingAnonymousHeader != nil {
             guard data.count <= 12 * 1024 * 1024 - anonymousPrefix.count else {
                 record(.bufferLimit)
@@ -345,6 +372,11 @@ final class RelayTransfer: @unchecked Sendable {
                 record(.upstreamNetwork(urlErrorCode: (error as? URLError)?.code.rawValue, code: code))
             }
             if sentHeader { cancel() } else { fail(502) }
+            return
+        }
+        if let remainingProgressiveBytes, remainingProgressiveBytes != 0 {
+            record(.progressiveRange(.mismatchedLength))
+            fail(502)
             return
         }
         if pendingAnonymousHeader != nil {

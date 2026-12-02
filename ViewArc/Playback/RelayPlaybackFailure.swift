@@ -85,6 +85,7 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
         case redirectLimit(status: Int)
         case externalRedirectDisabled
         case externalPlaylist
+        case progressiveRange(ProgressiveMediaRange.Failure)
         case playlist(PlaylistFailure)
         case bufferLimit
 
@@ -108,6 +109,7 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
             case let .redirectLimit(status): "重定向次数超限（HTTP \(status)）"
             case .externalRedirectDisabled: "外部媒体跳转已关闭"
             case .externalPlaylist: "外部地址返回了播放列表"
+            case let .progressiveRange(failure): failure.rawValue
             case let .playlist(reason): reason.rawValue
             case .bufferLimit: "媒体转发超过缓冲上限"
             }
@@ -131,6 +133,8 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
             "此服务器的外部媒体跳转已关闭。可在设置中开启后重试。"
         case .externalPlaylist:
             "外部地址返回了播放列表。外部地址仅用于直接播放媒体文件。"
+        case let .progressiveRange(failure):
+            "\(failure.rawValue)。"
         case let .upstreamHTTP(status) where status == 401 || status == 403:
             "服务器拒绝了媒体请求。请检查账号的播放权限。"
         case let .upstreamHTTP(status) where status == 404 || status == 410:

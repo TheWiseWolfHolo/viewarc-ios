@@ -26,6 +26,12 @@ final class PlaybackController {
     private var nativeVideoReady = false
     private var nativeVideoTimedOut = false
     private var videoTrackCount: Int?
+    private var enabledVideoTrackCount: Int?
+    private var actualVideoTrackDecodable: Bool?
+    private var actualVideoTrackFormat: String?
+    private var enabledMissingVideoTrack = false
+    private var usesPixelOutputForPlainVideo = false
+    private var attemptedPlainVideoRecovery = false
     private var panoramaDiagnostics: PanoramaSurfaceDiagnostics?
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
@@ -46,14 +52,19 @@ final class PlaybackController {
     private(set) var subtitleText = ""
     var vrSettings = VRSettings() {
         didSet {
-            if vrSettings.usesMetal != oldValue.usesMetal { synchronizeVideoOutput() }
+            if vrSettings.usesMetal != oldValue.usesMetal {
+                if !vrSettings.usesMetal { usesPixelOutputForPlainVideo = false }
+                synchronizeVideoOutput()
+            }
         }
     }
 
     var showsPanoramaSurface: Bool {
         if case .failed = panoramaPresentation { return false }
-        return vrSettings.usesMetal
+        return needsVideoOutput
     }
+
+    private var needsVideoOutput: Bool { vrSettings.usesMetal || usesPixelOutputForPlainVideo }
 
     var videoFormatLabel: String {
         let format = VRVideoFormat(settings: vrSettings)
@@ -63,12 +74,15 @@ final class PlaybackController {
 
     var nativePictureIssue: String? {
         guard !showsPanoramaSurface, nativeVideoTimedOut, !nativeVideoReady else { return nil }
-        return videoTrackCount == 0 ? "收到的媒体没有视频轨。" : "系统播放器还没有收到可显示的视频帧。"
+        if videoTrackCount == 0 { return "收到的媒体没有视频轨。" }
+        if actualVideoTrackDecodable == false { return "系统播放器无法解码这条原片视频轨。" }
+        if enabledVideoTrackCount == 0 { return "系统播放器没有启用可显示的视频轨。" }
+        return "系统播放器还没有收到可显示的视频帧。"
     }
 
     var awaitingFirstVideoFrame: Bool { panoramaPresentation == .waiting }
     var renderingError: String? {
-        guard case let .failed(issue) = panoramaPresentation else { return nil }
+        guard vrSettings.usesMetal, case let .failed(issue) = panoramaPresentation else { return nil }
         return issue.message
     }
 
@@ -144,6 +158,12 @@ final class PlaybackController {
         nativeVideoTimedOut = false
         nativeVideoDeadline.reset()
         videoTrackCount = nil
+        enabledVideoTrackCount = nil
+        actualVideoTrackDecodable = nil
+        actualVideoTrackFormat = nil
+        enabledMissingVideoTrack = false
+        usesPixelOutputForPlainVideo = false
+        attemptedPlainVideoRecovery = false
         panoramaDiagnostics = nil
         itemReachedReady = false
         position = resume.isFinite ? max(0, resume) : 0
@@ -319,6 +339,7 @@ final class PlaybackController {
            nativeVideoDeadline.reached(playhead: seconds, isPlaying: clockAdvancing) {
             nativeVideoTimedOut = true
             if let relay { captureRelayEvidence(from: relay) }
+            recoverPlainVideoIfNeeded()
         }
         let containing = item.loadedTimeRanges.lazy.map(\.timeRangeValue).first {
             $0.start.seconds <= seconds && CMTimeRangeGetEnd($0).seconds >= seconds
@@ -603,7 +624,7 @@ final class PlaybackController {
     }
 
     func panoramaEvent(_ event: PanoramaSurfaceEvent, generation: Int) {
-        guard vrSettings.usesMetal, videoOutputGeneration == generation else { return }
+        guard needsVideoOutput, videoOutputGeneration == generation else { return }
         switch event {
         case .frameDisplayed:
             panoramaPresentation = .displayed
@@ -623,7 +644,20 @@ final class PlaybackController {
         if ready {
             nativeVideoReady = true
             nativeVideoTimedOut = false
+            if usesPixelOutputForPlainVideo {
+                usesPixelOutputForPlainVideo = false
+                if !vrSettings.usesMetal { synchronizeVideoOutput() }
+            }
         }
+    }
+
+    private func recoverPlainVideoIfNeeded() {
+        guard !vrSettings.usesMetal, !attemptedPlainVideoRecovery, status == .ready || status == .buffering,
+              currentInput?.route.mode == .directPlay, videoTrackCount != 0, actualVideoTrackDecodable != false else { return }
+        attemptedPlainVideoRecovery = true
+        usesPixelOutputForPlainVideo = true
+        panoramaPresentation = .waiting
+        synchronizeVideoOutput()
     }
 
     func retryPanorama() {
@@ -650,6 +684,7 @@ final class PlaybackController {
         if let item = player.currentItem, let videoOutput { item.remove(videoOutput) }
         resetVideoOutput()
         detachSubtitleOutput()
+        usesPixelOutputForPlainVideo = false
         panoramaPresentation = .failed(issue)
     }
 
@@ -665,7 +700,7 @@ final class PlaybackController {
 
     private func synchronizeVideoOutput(on suppliedItem: AVPlayerItem? = nil) {
         guard let item = suppliedItem ?? player.currentItem else { return }
-        guard vrSettings.usesMetal else {
+        guard needsVideoOutput else {
             if let videoOutput { item.remove(videoOutput) }
             resetVideoOutput()
             detachSubtitleOutput()
@@ -770,9 +805,25 @@ final class PlaybackController {
                 self.streamDynamicRange = .standard
             }
             self.synchronizeVideoOutput()
-            guard let track = video?.first,
-                  let descriptions = try? await track.load(.formatDescriptions), !Task.isCancelled,
+            guard let track = video?.first else { return }
+            async let decodable = try? track.load(.isDecodable)
+            async let trackFormats = try? track.load(.formatDescriptions)
+            let (canDecode, descriptions) = await (decodable, trackFormats)
+            guard !Task.isCancelled,
                   generation == self.transportGeneration else { return }
+            self.actualVideoTrackDecodable = canDecode
+            if self.currentInput?.route.mode == .directPlay {
+                self.enabledMissingVideoTrack = DirectVideoTrackRecovery.enableSingleMissingVideo(
+                    in: item, trackID: track.trackID, isDecodable: canDecode
+                )
+            }
+            self.enabledVideoTrackCount = item.tracks.filter { $0.assetTrack?.mediaType == .video && $0.isEnabled }.count
+            guard let descriptions else { return }
+            if let description = descriptions.first {
+                let codec = CMFormatDescriptionGetMediaSubType(description)
+                let dimensions = CMVideoFormatDescriptionGetDimensions(description)
+                self.actualVideoTrackFormat = String(format: "FourCC 0x%08X · %d × %d", codec, dimensions.width, dimensions.height)
+            }
             let embedded = EmbeddedVRVideoFormat(descriptions: descriptions)
             self.automaticVRFormat = embedded.refining(self.automaticVRFormat,
                 nameIndicatesUnsupportedProjection: self.currentInput?.nameIndicatesUnsupportedProjection == true)
@@ -853,6 +904,11 @@ final class PlaybackController {
         if let renderingError { lines.append("全景画面 \(renderingError)") }
         lines.append("原生画面 \(nativeVideoReady ? "已就绪" : nativeVideoTimedOut ? "未取得首帧" : "等待")")
         if let videoTrackCount { lines.append("实际视频轨 \(videoTrackCount)") }
+        if let enabledVideoTrackCount { lines.append("已启用视频轨 \(enabledVideoTrackCount)") }
+        if enabledMissingVideoTrack { lines.append("视频轨已重新启用") }
+        if let actualVideoTrackDecodable { lines.append(actualVideoTrackDecodable ? "实际视频轨 系统报告可解码" : "实际视频轨 系统报告不可解码") }
+        if let actualVideoTrackFormat { lines.append("实际视频轨格式 \(actualVideoTrackFormat)") }
+        if attemptedPlainVideoRecovery { lines.append("普通视频 已尝试本机取帧恢复") }
         if let outputBuffer { lines.append("全景请求像素格式 \(outputBuffer.rawValue)") }
         if let panoramaDiagnostics { lines.append(panoramaDiagnostics.diagnosticLine) }
         if let trackSelectionNotice { lines.append(trackSelectionNotice) }
