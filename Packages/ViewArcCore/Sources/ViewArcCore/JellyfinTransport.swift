@@ -105,6 +105,8 @@ private final class TransferDelegate: NSObject, URLSessionDataDelegate, @uncheck
         redirected.httpMethod = method
         redirected.setValue(task.originalRequest?.value(forHTTPHeaderField: "X-Emby-Authorization"),
                             forHTTPHeaderField: "X-Emby-Authorization")
+        redirected.setValue(task.originalRequest?.value(forHTTPHeaderField: "Authorization"),
+                            forHTTPHeaderField: "Authorization")
         redirected.setValue(task.originalRequest?.value(forHTTPHeaderField: "Accept"), forHTTPHeaderField: "Accept")
         completionHandler(redirected)
     }

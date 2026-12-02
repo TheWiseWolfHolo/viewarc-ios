@@ -194,7 +194,10 @@ public struct JellyfinClient: Sendable {
         var request = URLRequest(url: try server.apiURL(path, query: query))
         request.httpMethod = method
         request.setValue(accept, forHTTPHeaderField: "Accept")
-        request.setValue(authorization(token: token), forHTTPHeaderField: "X-Emby-Authorization")
+        // Jellyfin 12+ no longer parses X-Emby-Authorization; older servers require it.
+        let authorizationHeader = authorization(token: token)
+        request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
+        request.setValue(authorizationHeader, forHTTPHeaderField: "X-Emby-Authorization")
         if let body {
             request.httpBody = try JSONEncoder().encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -145,6 +145,7 @@ final class RelayTransfer: @unchecked Sendable {
         // Jellyfin exposes HEAD on master playlists but some variant routes only accept GET.
         request.httpMethod = playlistExtension ? "GET" : method
         request.setValue(authorizationHeader, forHTTPHeaderField: "X-Emby-Authorization")
+        request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if !playlistExtension {
             request.setValue(byteRange, forHTTPHeaderField: "Range")
