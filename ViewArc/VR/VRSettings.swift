@@ -136,8 +136,9 @@ enum ProjectionMath {
     static func textureCoordinate(direction: SIMD3<Float>, projection: VRProjection) -> SIMD2<Float>? {
         guard projection != .flat, simd_length_squared(direction) > 0 else { return nil }
         let ray = simd_normalize(direction)
+        // Hemisphere membership uses the z sign: atan2 at exactly ±90° can round one ulp past π/2.
+        if projection == .vr180 && ray.z < 0 { return nil }
         let longitude = atan2(ray.x, ray.z)
-        if projection == .vr180 && abs(longitude) > .pi / 2 { return nil }
         let span: Float = projection == .vr180 ? .pi : 2 * .pi
         let longitudeUV = 0.5 + longitude / span
         let u = projection == .vr360 ? longitudeUV - floor(longitudeUV) : longitudeUV

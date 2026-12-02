@@ -39,7 +39,8 @@ fragment half4 panoramaFragment(PanoramaVertex in [[stage_in]],
         float3 localRay = normalize(float3(float2(in.screen.x, -in.screen.y) * uniforms.viewportScale, 1.0));
         float3 ray = rotateVector(uniforms.rotation, localRay);
         float longitude = atan2(ray.x, ray.z);
-        if (uniforms.projection == 1 && abs(longitude) > pi * 0.5) return black;
+        // Same as ProjectionMath: hemisphere membership by z sign, exact at ±90°.
+        if (uniforms.projection == 1 && ray.z < 0.0) return black;
         float latitude = asin(clamp(ray.y, -1.0, 1.0));
         uv = float2(0.5 + longitude / (uniforms.projection == 1 ? pi : 2.0 * pi),
                     0.5 - latitude / pi);
