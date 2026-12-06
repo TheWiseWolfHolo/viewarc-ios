@@ -318,6 +318,8 @@ struct ArcScrubber: View {
     @State private var dragAnchor: DragAnchor?
     @GestureState private var trackingDrag = false
 
+    private var hasDuration: Bool { duration.isFinite && duration > 0 }
+
     private struct DragAnchor {
         let position: Double
         let x: CGFloat
@@ -331,15 +333,17 @@ struct ArcScrubber: View {
             let knob: CGFloat = editing ? 15 : 8
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.24)).frame(height: height)
-                Capsule().fill(.white.opacity(0.48)).frame(width: width * fraction(buffered), height: height)
-                Capsule().fill(ArcTheme.accent).frame(width: width * fraction(position), height: height)
-                ForEach(Array(chapters.enumerated()), id: \.offset) { _, time in
-                    Capsule().fill(.black.opacity(0.72)).frame(width: 2, height: height)
-                        .offset(x: min(max(0, width - 2), width * fraction(time)))
+                if hasDuration {
+                    Capsule().fill(.white.opacity(0.48)).frame(width: width * fraction(buffered), height: height)
+                    Capsule().fill(ArcTheme.accent).frame(width: width * fraction(position), height: height)
+                    ForEach(Array(chapters.enumerated()), id: \.offset) { _, time in
+                        Capsule().fill(.black.opacity(0.72)).frame(width: 2, height: height)
+                            .offset(x: min(max(0, width - 2), width * fraction(time)))
+                    }
+                    Circle().fill(.white).frame(width: knob)
+                        .shadow(color: editing ? ArcTheme.accent.opacity(0.75) : .clear, radius: 5)
+                        .offset(x: width * fraction(position) - knob / 2)
                 }
-                Circle().fill(.white).frame(width: knob)
-                    .shadow(color: editing ? ArcTheme.accent.opacity(0.75) : .clear, radius: 5)
-                    .offset(x: width * fraction(position) - knob / 2)
             }
             .frame(maxHeight: .infinity).contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -355,7 +359,11 @@ struct ArcScrubber: View {
                 }
                 .onEnded { value in
                     defer { dragAnchor = nil }
-                    if enabled, width > 0 { onCommit(dragTarget(value, width: width)) }
+                    if enabled, width > 0, hasDuration || value.translation.width != 0 {
+                        onCommit(dragTarget(value, width: width))
+                    } else {
+                        onCancel()
+                    }
                 })
         }
         .frame(height: 44)
@@ -380,7 +388,7 @@ struct ArcScrubber: View {
     }
 
     private func fraction(_ seconds: Double) -> CGFloat {
-        guard duration > 0, seconds.isFinite else { return 0 }
+        guard hasDuration, seconds.isFinite else { return 0 }
         return CGFloat(min(1, max(0, seconds / duration)))
     }
 
@@ -391,11 +399,15 @@ struct ArcScrubber: View {
         if let previous = dragAnchor, previous.fine == fine {
             anchor = previous
         } else {
-            let initial = dragAnchor == nil ? Double(min(1, max(0, x / width))) * duration : position
-            anchor = DragAnchor(position: initial, x: x, fine: fine)
+            let first = dragAnchor == nil
+            let initial = first && hasDuration ? Double(min(1, max(0, x / width))) * duration : position
+            let anchorX = first && !hasDuration ? value.startLocation.x : x
+            anchor = DragAnchor(position: initial, x: anchorX, fine: fine)
             dragAnchor = anchor
         }
-        return min(duration, max(0, anchor.position + Double((x - anchor.x) / width) * duration * (fine ? 0.25 : 1)))
+        let span = hasDuration ? duration : 300
+        let target = max(0, anchor.position + Double((x - anchor.x) / width) * span * (fine ? 0.25 : 1))
+        return hasDuration ? min(duration, target) : target
     }
 }
 

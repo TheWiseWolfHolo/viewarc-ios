@@ -1063,7 +1063,10 @@ struct PlayerScreen: View {
         }, scrub: { fraction in
             guard controller.canSeek else { return }
             let start = draggedPosition ?? controller.sliderPosition
-            draggedPosition = min(controller.duration, max(0, start + fraction * min(controller.duration, 300)))
+            let duration = controller.duration
+            let span = duration > 0 ? min(duration, 300) : 300
+            let target = max(0, start + fraction * span)
+            draggedPosition = duration > 0 ? min(duration, target) : target
             if !controls { setControls(true) }
         }, scrubCommit: { committed in
             if committed, let draggedPosition { seek(to: draggedPosition) }
@@ -1428,35 +1431,39 @@ private struct PlayerProgressControls: View {
 
     var body: some View {
         let duration = controller.duration
-        if duration > 0 {
-            let position = draggedPosition ?? controller.sliderPosition
-            let durationText = remainingTime ? "−" + arcTime(duration - position) : arcTime(duration)
-            HStack(spacing: 10) {
-                Text(arcTime(position)).frame(minWidth: 48, alignment: .leading)
-                ArcScrubber(position: position, duration: duration, buffered: controller.bufferedPosition,
-                            chapters: chapters, editing: draggedPosition != nil, enabled: controller.canSeek,
-                            onChange: onChange, onCommit: onCommit, onCancel: onCancel, onAdjust: onAdjust)
-                    .overlay(alignment: .top) {
-                        if let draggedPosition {
-                            GeometryReader { proxy in
-                                let target = proxy.size.width * (fingerFraction ?? CGFloat(draggedPosition / duration))
-                                let cardWidth: CGFloat = preview == nil ? 74 : 160
-                                let leadingBound = cardWidth / 2 - 48
-                                let trailingBound = proxy.size.width - leadingBound
-                                previewCard(at: draggedPosition, width: cardWidth)
-                                    .position(x: max(leadingBound, min(trailingBound, target)),
-                                              y: preview == nil ? -18 : -49)
-                            }.allowsHitTesting(false).accessibilityHidden(true)
-                        }
+        let position = draggedPosition ?? controller.sliderPosition
+        HStack(spacing: 10) {
+            Text(arcTime(position)).frame(minWidth: 48, alignment: .leading)
+            ArcScrubber(position: position, duration: duration, buffered: controller.bufferedPosition,
+                        chapters: chapters, editing: draggedPosition != nil, enabled: controller.canSeek,
+                        onChange: onChange, onCommit: onCommit, onCancel: onCancel, onAdjust: onAdjust)
+                .overlay(alignment: .top) {
+                    if let draggedPosition {
+                        GeometryReader { proxy in
+                            let elapsedFraction = duration > 0 ? CGFloat(draggedPosition / duration) : 0.5
+                            let target = proxy.size.width * (fingerFraction ?? elapsedFraction)
+                            let cardWidth: CGFloat = preview == nil ? 74 : 160
+                            let leadingBound = cardWidth / 2 - 48
+                            let trailingBound = proxy.size.width - leadingBound
+                            previewCard(at: draggedPosition, width: cardWidth)
+                                .position(x: max(leadingBound, min(trailingBound, target)),
+                                          y: preview == nil ? -18 : -49)
+                        }.allowsHitTesting(false).accessibilityHidden(true)
                     }
+                }
+            if duration > 0 {
+                let durationText = remainingTime ? "−" + arcTime(duration - position) : arcTime(duration)
                 Button { remainingTime.toggle() } label: {
                     Text(durationText).frame(minWidth: 48, minHeight: 44, alignment: .trailing)
                 }.buttonStyle(.plain)
                     .accessibilityLabel(remainingTime ? "剩余时间" : "总时长")
                     .accessibilityValue(durationText)
+            } else {
+                Text("--:--").frame(minWidth: 48, minHeight: 44, alignment: .trailing)
+                    .accessibilityLabel("总时长未知")
             }
-            .font(ArcTheme.timecode).monospacedDigit().foregroundStyle(.white)
         }
+        .font(ArcTheme.timecode).monospacedDigit().foregroundStyle(.white)
     }
 
     private func previewCard(at time: Double, width: CGFloat) -> some View {

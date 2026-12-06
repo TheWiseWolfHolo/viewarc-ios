@@ -316,7 +316,7 @@ final class PlaybackController {
         panoramaDiagnostics = nil
         itemReachedReady = false
         position = resume.isFinite ? max(0, resume) : 0
-        duration = 0
+        duration = Double(max(0, input.route.source.runtimeTicks ?? 0)) / 10_000_000
         lastReport = ProcessInfo.processInfo.systemUptime
         isPlaying = allowsPlaybackInCurrentScene && !isAudioInterrupted
         resumeAfterInactive = !isPlaying && scenePhase == .inactive

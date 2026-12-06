@@ -144,8 +144,10 @@ int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t pref
         }
     }
     session->origin = isfinite(origin) ? origin : 0;
+    double duration = VAStreamTime(session->format->duration, AV_TIME_BASE_Q, 0, 0);
+    if (duration <= 0) duration = VAStreamTime(stream->duration, stream->time_base, 0, 0);
     *info = (VANativeVRMediaInfo){
-        .duration = VAStreamTime(session->format->duration, AV_TIME_BASE_Q, 0, 0),
+        .duration = duration,
         .framesPerSecond = fps, .videoIndex = video, .audioIndex = audio >= 0 ? audio : -1,
         .width = parameters->width, .height = parameters->height, .projection = projection, .stereo = packing,
         .eyeSwap = stereoLayout && (stereoLayout->flags & AV_STEREO3D_FLAG_INVERT),
