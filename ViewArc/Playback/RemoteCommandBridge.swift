@@ -106,7 +106,7 @@ final class PlayerPictureInPicture: NSObject, AVPictureInPictureControllerDelega
         possibilityObservation = controller?.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
                 guard let self else { return }
-                onPossibleChanged?(isPossible)
+                self.onPossibleChanged?(self.isPossible)
             }
         }
         onPossibleChanged?(isPossible)

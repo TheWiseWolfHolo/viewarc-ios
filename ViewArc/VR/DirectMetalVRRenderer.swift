@@ -118,7 +118,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         link.add(to: .current, forMode: .common)
         state.withLockUnchecked { $0.runLoop = runLoop }
         while state.withLockUnchecked({ $0.running }) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false)
+            CFRunLoopRunInMode(.defaultMode, 0.25, false)
         }
         link.invalidate()
         viewport.stop()

@@ -146,8 +146,9 @@ struct ArcDetailHero<Title: View>: View {
                 .clipped()
                 .visualEffect { content, geometry in
                     let y = motionDisabled ? 0 : geometry.frame(in: .scrollView(axis: .vertical)).minY
-                    content
-                        .scaleEffect(1 + max(0, y) / heroHeight, anchor: .bottom)
+                    let scale = 1 + max(0, y) / heroHeight
+                    return content
+                        .scaleEffect(x: scale, y: scale, anchor: UnitPoint.bottom)
                         .offset(y: y < 0 ? -0.25 * y : 0)
                 }
                 .overlay { ArcTheme.heroBackdropScrim.allowsHitTesting(false) }
