@@ -268,7 +268,7 @@ final class MediaRelay: @unchecked Sendable {
         guard targets.count < 60_000 else { throw RelayError.targetLimit }
         let extensionName = remote.pathExtension.lowercased()
         let allowedExtensions = ["m3u8", "m3u", "mp4", "mov", "m4v", "mkv", "webm", "ts", "m4s", "aac", "mp3",
-                                 "vtt", "webvtt", "srt", "ass", "ssa", "sub", "sup", "smi", "lrc"]
+                                 "vtt", "webvtt", "srt", "subrip", "ass", "ssa", "sub", "sup", "smi", "lrc"]
         let suffix = allowedExtensions.contains(extensionName) ? ".\(extensionName)" : ""
         let path = "/\(capability)/\(UUID().uuidString.lowercased())\(suffix)"
         guard let local = URL(string: "http://127.0.0.1:\(port.rawValue)\(path)") else {

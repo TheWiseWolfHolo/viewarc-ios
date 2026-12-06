@@ -21,7 +21,7 @@ enum SidecarSubtitleStore {
     }
 
     static func load(_ url: URL, codec: String?, encoding: SubtitleEncoding) async throws -> SidecarSubtitleDocument {
-        guard let format = codec.flatMap(SidecarSubtitleFormat.init(name:)) ?? SidecarSubtitleFormat(name: url.pathExtension) else {
+        guard let format = SidecarSubtitleFormat(name: url.pathExtension) ?? codec.flatMap(SidecarSubtitleFormat.init(name:)) else {
             throw SidecarSubtitleDocument.InvalidSubtitle.format
         }
         let data: Data

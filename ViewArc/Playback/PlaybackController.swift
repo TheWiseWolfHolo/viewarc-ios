@@ -1700,7 +1700,7 @@ final class PlaybackController {
     func currentTrackSelection() -> PlaybackTrackSelection {
         if hasDirectMetalPlayback {
             let audio = directRequest.flatMap { $0.audioIndex >= 0 ? Int($0.audioIndex) : nil }
-            let embedded = directRequest.flatMap { $0.subtitleIndex >= 0 ? Int($0.subtitleIndex) : nil }
+            let embedded = subtitles.hasSidecar ? nil : directRequest.flatMap { $0.subtitleIndex >= 0 ? Int($0.subtitleIndex) : nil }
             return PlaybackTrackSelection(audioStreamIndex: audio,
                 subtitleStreamIndex: explicitlyDisabledSubtitles ? -1 : activeExternalSubtitleIndex ?? embedded)
         }
@@ -1800,13 +1800,14 @@ final class PlaybackController {
     private func loadExternalSubtitle(_ index: Int) {
         guard let input = currentInput, let resolve = input.externalSubtitleURL, let relay,
               let stream = input.route.source.subtitleStreams.first(where: { $0.index == index && $0.isExternal }) else { return }
+        subtitleTask?.cancel()
+        trackSelectionNotice = nil
         importedNativeSubtitle = nil
         if !isExternalPlayback, SubtitlePreferences.needsMPV(stream.codec), switchFromNativeToMPV(allowCompatibilityRoute: true) {
             requestedExternalSubtitleOnEngineChange = index
             return
         }
         let generation = transportGeneration
-        subtitleTask?.cancel()
         subtitleTask = Task { [weak self] in
             do {
                 let local = try await relay.registerExternalResource(resolve(stream))
@@ -1821,7 +1822,6 @@ final class PlaybackController {
                     try await self.subtitles.attach(local, codec: stream.codec)
                     try Task.checkCancellation()
                     guard generation == self.transportGeneration else { return }
-                    self.directMetalPlayback?.selectSubtitle(nil)
                     if let item = self.player.currentItem { self.nativeTracks?.selectSubtitle(nil, on: item) }
                 }
                 self.explicitlyDisabledSubtitles = false
@@ -1843,6 +1843,7 @@ final class PlaybackController {
             trackSelectionNotice = "双目分屏暂不支持图形字幕，请切换文本字幕或手持模式。"
             return
         }
+        trackSelectionNotice = nil
         let generation = transportGeneration
         subtitleTask?.cancel()
         if subtitles.preferences.usesNativePresentation(codec: url.pathExtension, headset: vrSettings.display == .headset) {
@@ -1866,7 +1867,7 @@ final class PlaybackController {
         guard generation == transportGeneration else { return }
         importedNativeSubtitle = nil
         mpvPlayback?.selectSubtitle(nil)
-        directMetalPlayback?.selectSubtitle(nil)
+        if hasDirectMetalPlayback { selectedSubtitleID = nil }
         if let item = player.currentItem { nativeTracks?.selectSubtitle(nil, on: item) }
         explicitlyDisabledSubtitles = false
         activeExternalSubtitleIndex = nil

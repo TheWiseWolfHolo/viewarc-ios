@@ -66,19 +66,40 @@ public extension JellyfinClient {
         let expected = try server.apiURL(path + ["Stream.\(format)"])
         guard let supplied = stream.deliveryURL, !supplied.isEmpty else { return expected }
         let candidate = try server.playbackURL(supplied)
-        let directory = expected.deletingLastPathComponent().path + "/"
-        guard candidate.path.lowercased().hasPrefix(directory.lowercased()),
+        let directory = expected.deletingLastPathComponent().pathComponents
+        let components = candidate.pathComponents
+        let itemOffset = directory.count - 4
+        guard components.count > directory.count,
+              directory.indices.allSatisfy({ offset in
+                  let actual = components[offset]
+                  let intended = directory[offset]
+                  if actual.caseInsensitiveCompare(intended) == .orderedSame { return true }
+                  // Jellyfin uses a hyphenless item ID in JSON and a hyphenated UUID in its subtitle URL.
+                  guard offset == itemOffset, let actualID = Self.subtitleItemUUID(actual),
+                        let intendedID = Self.subtitleItemUUID(intended) else { return false }
+                  return actualID == intendedID
+              }),
               !playbackAuthorization(for: account).containsCredential(in: candidate) else {
             throw JellyfinError.invalidMediaRoute
         }
-        let suffix = candidate.path.dropFirst(directory.count).split(separator: "/")
+        let suffix = Array(components.dropFirst(directory.count))
         let validFormats = ["srt", "vtt", "webvtt", "ass", "ssa", "subrip"]
         guard let file = suffix.last,
               validFormats.contains(where: { file.lowercased() == "stream." + $0 }),
               suffix.count == 1 || (suffix.count == 2 && Int64(suffix[0]).map { $0 >= 0 } == true) else {
             throw JellyfinError.invalidMediaRoute
         }
-        // Query overrides can rebind Jellyfin's route IDs and stream index.
-        return try server.apiURL(path + suffix.map(String.init))
+        // Use the full subtitle timeline and keep the caller's IDs and stream index.
+        return try server.apiURL(path + [file])
+    }
+
+    private static func subtitleItemUUID(_ value: String) -> String? {
+        if let uuid = UUID(uuidString: value) {
+            return uuid.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        guard value.utf8.count == 32, value.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }) else { return nil }
+        return value.lowercased()
     }
 }
