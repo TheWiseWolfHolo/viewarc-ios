@@ -198,7 +198,6 @@ final class CatalogSnapshotCache {
         private func file(_ shelf: Shelf, accountID: String) -> URL? {
             directory?.appendingPathComponent("\(accountID)-\(shelf.rawValue).json")
         }
-    }
 
         private func shelfRecord(_ item: MediaItem) -> [String: Any] {
             var record: [String: Any] = ["Id": item.id, "Name": item.name, "Type": item.kind, "IsFolder": item.isFolder]
