@@ -205,10 +205,10 @@ final class ThumbnailStore {
                                               width: width, index: image.index)
             guard let fetched = await Self.downsample(data, width: width) else { throw JellyfinError.invalidResponse }
             try Task.checkCancellation()
-            await disk.store(data, for: key, generation: generation)
-            try Task.checkCancellation()
             guard let self else { throw CancellationError() }
-            return remember(fetched, for: key)
+            let image = remember(fetched, for: key)
+            Task(priority: .utility) { await disk.store(data, for: key, generation: generation) }
+            return image
         }
         return Flight(id: UUID(), task: task, consumers: [consumer])
     }
@@ -254,12 +254,20 @@ final class ThumbnailStore {
 
     private nonisolated static func downsample(_ data: Data, width: Int) async -> ThumbnailBitmap? {
         await Task.detached(priority: .utility) { () -> ThumbnailBitmap? in
-            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+            let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let sourceWidth = metadata?[kCGImagePropertyPixelWidth] as? Double ?? Double(width)
+            let sourceHeight = metadata?[kCGImagePropertyPixelHeight] as? Double ?? Double(width)
+            let orientation = metadata?[kCGImagePropertyOrientation] as? Int ?? 1
+            let rotated = (5...8).contains(orientation)
+            let displayWidth = max(1, rotated ? sourceHeight : sourceWidth)
+            let displayHeight = max(1, rotated ? sourceWidth : sourceHeight)
+            let maxPixelSize = Int(min(2_400, ceil(Double(width) * max(1, displayHeight / displayWidth))))
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: width,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
                   ] as CFDictionary) else { return nil }
             return ThumbnailBitmap(image: image)
         }.value

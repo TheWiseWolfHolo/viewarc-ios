@@ -10,6 +10,33 @@
 
 static const int VAAudioRate = 16000;
 
+BOOL VAStartDubbingOutput(AVAudioEngine *engine, AVAudioPlayerNode *node, AVAudioFormat *format) {
+    @try {
+        [engine attachNode:node];
+        [engine connect:node to:engine.mainMixerNode format:format];
+        [engine prepare];
+        return [engine startAndReturnError:NULL];
+    } @catch (__unused NSException *exception) {
+        return NO;
+    }
+}
+
+BOOL VAScheduleDubbingAudio(AVAudioEngine *engine, AVAudioPlayerNode *node,
+                            AVAudioPCMBuffer *buffer, void (^completion)(void)) {
+    @try {
+        if (![engine isRunning]) return NO;
+        [node scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack
+           completionHandler:^(__unused AVAudioPlayerNodeCompletionCallbackType type) { completion(); }];
+        if (![node isPlaying]) {
+            if (![engine isRunning]) return NO;
+            [node play];
+        }
+        return YES;
+    } @catch (__unused NSException *exception) {
+        return NO;
+    }
+}
+
 struct VAAudioLookahead {
     void *opaque;
     VAAudioCacheRead read;
@@ -30,6 +57,7 @@ struct VAAudioLookahead {
     int streamIndex;
     AVRational timeBase;
     double origin;
+    double startTime;
     double nextTime;
     double previousInputEnd;
     int hasTime;
@@ -120,6 +148,7 @@ VAAudioLookahead *VAAudioLookaheadOpen(void *opaque, VAAudioCacheRead read, VAAu
     decoder->read = read;
     decoder->length = length;
     decoder->cancelled = cancelled;
+    decoder->startTime = startTime;
     decoder->previousInputEnd = NAN;
     decoder->format = avformat_alloc_context();
     if (!decoder->format) goto failed;
@@ -139,18 +168,24 @@ VAAudioLookahead *VAAudioLookaheadOpen(void *opaque, VAAudioCacheRead read, VAAu
     av_dict_free(&options);
     if (status < 0) goto failed;
 
-    // Container headers are sufficient for MP4 and Matroska. Never probe by decoding video streams.
+    // Probe only the selected audio stream so video cannot consume the lookahead window.
     if (streamIndex < 0) streamIndex = av_find_best_stream(decoder->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     status = AVERROR_STREAM_NOT_FOUND;
     if (streamIndex < 0 || (unsigned int)streamIndex >= decoder->format->nb_streams) goto failed;
     AVStream *stream = decoder->format->streams[streamIndex];
-    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || stream->time_base.num <= 0 || stream->time_base.den <= 0) goto failed;
-    decoder->streamIndex = streamIndex;
-    decoder->timeBase = stream->time_base;
-    decoder->origin = VAMediaOrigin(decoder->format);
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) goto failed;
     for (unsigned int index = 0; index < decoder->format->nb_streams; index++) {
         if (index != (unsigned int)streamIndex) decoder->format->streams[index]->discard = AVDISCARD_ALL;
     }
+    decoder->format->probesize = 262144;
+    decoder->format->max_analyze_duration = AV_TIME_BASE / 2;
+    status = avformat_find_stream_info(decoder->format, NULL);
+    if (status < 0) goto failed;
+    status = AVERROR_INVALIDDATA;
+    if (stream->time_base.num <= 0 || stream->time_base.den <= 0) goto failed;
+    decoder->streamIndex = streamIndex;
+    decoder->timeBase = stream->time_base;
+    decoder->origin = VAMediaOrigin(decoder->format);
 
     const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
     status = AVERROR_DECODER_NOT_FOUND;
@@ -240,9 +275,12 @@ static int VAReadFramePCM(VAAudioLookahead *decoder, const uint8_t **bytes, doub
     int status = VAConfigureResampler(decoder, frame, &changed);
     if (status < 0) return status;
     int64_t timestamp = frame->best_effort_timestamp == AV_NOPTS_VALUE ? frame->pts : frame->best_effort_timestamp;
-    double time = timestamp == AV_NOPTS_VALUE ? decoder->previousInputEnd : timestamp * av_q2d(decoder->timeBase) - decoder->origin;
+    double time = timestamp == AV_NOPTS_VALUE
+        ? (isfinite(decoder->previousInputEnd) ? decoder->previousInputEnd : decoder->startTime)
+        : timestamp * av_q2d(decoder->timeBase) - decoder->origin;
     if (!isfinite(time)) return AVERROR_INVALIDDATA;
-    int discontinuity = isfinite(decoder->previousInputEnd) && fabs(time - decoder->previousInputEnd) > 0.02;
+    int discontinuity = (isfinite(decoder->previousInputEnd) && fabs(time - decoder->previousInputEnd) > 0.02)
+        || (decoder->hasTime && fabs(time - decoder->nextTime) > 0.05);
     if (discontinuity && !changed) {
         swr_close(decoder->resampler);
         status = swr_init(decoder->resampler);

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ViewArcCore
 
 @MainActor
@@ -22,6 +23,10 @@ struct PeopleDirectoryView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var pagingSupport: Bool?
+    @State private var consecutiveEmptyPages = 0
+    @State private var activeIndex: String?
+    @State private var favoritesRequest: (revision: Int, task: Task<Void, Error>)?
+    @State private var loadedFavoritesRevision: Int?
 
     init(model: AppModel, account: JellyfinAccount, initialLibrary: MediaItem? = nil) {
         self.model = model
@@ -31,21 +36,22 @@ struct PeopleDirectoryView: View {
     }
 
     private var context: Context {
-        Context(libraryID: selectedLibrary?.id,
-                term: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                mode: mode, sort: sort, fromLetter: fromLetter)
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Context(libraryID: selectedLibrary?.id, term: term, mode: mode, sort: sort,
+                       fromLetter: mode != .favorites && term.isEmpty ? fromLetter : nil)
     }
 
     private var currentEntries: [PersonEntry] {
         guard loadedContext == context else { return [] }
         let visible = entries.filter { entry in
             if mode == .favorites, !isFavorite(entry) { return false }
-            if let fromLetter, entry.name.localizedStandardCompare(fromLetter) == .orderedAscending { return false }
+            if let fromLetter = context.fromLetter, entry.name.localizedStandardCompare(fromLetter) == .orderedAscending { return false }
             return true
         }
         if sort == .random { return visible }
         return visible.sorted { lhs, rhs in
             let order = lhs.name.localizedStandardCompare(rhs.name)
+            if order == .orderedSame { return lhs.id < rhs.id }
             return sort == .nameDescending ? order == .orderedDescending : order == .orderedAscending
         }
     }
@@ -66,22 +72,29 @@ struct PeopleDirectoryView: View {
                 } else if loading || loadedContext != context {
                     ProgressView().frame(maxWidth: .infinity)
                 } else if let offset {
-                    Button("载入更多演员") { Task { await loadPage() } }
+                    Button(consecutiveEmptyPages >= 3 ? "继续扫描" : "载入更多演员") {
+                        Task {
+                            consecutiveEmptyPages = 0
+                            await loadPage()
+                        }
+                    }
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .id(offset)
                         .onScrollVisibilityChange(threshold: 0.25) { visible in
-                            if visible { Task { await loadPage() } }
+                            if visible, consecutiveEmptyPages < 3 { Task { await loadPage() } }
                         }
                 }
             }
-            .padding(16).padding(.trailing, fromLetter != nil || text.isEmpty ? 20 : 0)
+            .padding(16).padding(.trailing, context.term.isEmpty && mode != .favorites ? 22 : 0)
             .frame(maxWidth: 1080).frame(maxWidth: .infinity)
         }
-        .overlay(alignment: .trailing) { if text.isEmpty, mode != .favorites { alphabet } }
+        .overlay(alignment: .trailing) { if context.term.isEmpty, mode != .favorites { alphabet } }
         .background(ArcPalette.background)
         .navigationTitle(initialLibrary.map { "\($0.name) · 演员" } ?? "演员")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $text, prompt: "搜索演员")
+        .onChange(of: text) { _, value in if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fromLetter = nil } }
+        .onChange(of: mode) { _, value in if value == .favorites { fromLetter = nil } }
         .toolbar {
             Menu {
                 Picker("排列", selection: $sort) {
@@ -95,8 +108,17 @@ struct PeopleDirectoryView: View {
         }
         .task(id: context) { await reload(debounce: true) }
         .task { await loadLibraries() }
-        .task(id: model.favoritesRevision) { await loadFavorites() }
-        .refreshable { await reload(debounce: false) }
+        .task(id: model.favoritesRevision) {
+            do { try await loadFavorites() }
+            catch is CancellationError { return }
+            catch { model.handle(error, account: account) }
+        }
+        .onDisappear { favoritesRequest?.task.cancel() }
+        .refreshable {
+            let scope = KnownScope(libraryID: context.libraryID, mode: context.mode)
+            knownEntries.removeValue(forKey: scope)
+            await reload(debounce: false)
+        }
     }
 
     private var controls: some View {
@@ -116,17 +138,14 @@ struct PeopleDirectoryView: View {
                             .font(.subheadline).frame(minHeight: 44)
                     }
                 }
-            }
-        }.scrollIndicators(.hidden)
+            }.scrollTargetLayout()
+        }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
     }
 
     private var grid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 14)], spacing: 18) {
             ForEach(currentEntries) { entry in
-                NavigationLink {
-                    PersonDetailView(model: model, account: account, personID: entry.id, name: entry.name,
-                                     initial: entry.item, initialTag: entry.tag)
-                } label: {
+                NavigationLink(value: CatalogRoute.person(id: entry.id, name: entry.name, initial: entry.item, tag: entry.tag)) {
                     VStack(spacing: 6) {
                         PersonPortrait(model: model, account: account, personID: entry.id, name: entry.name, tag: entry.tag)
                             .overlay(alignment: .bottomTrailing) {
@@ -153,23 +172,54 @@ struct PeopleDirectoryView: View {
     }
 
     private var alphabet: some View {
-        ScrollView(.vertical) {
-            VStack(spacing: 2) {
-                Button("全") { fromLetter = nil }.accessibilityLabel("所有首字母")
-                ForEach(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), id: \.self) { letter in
-                    Button(String(letter)) {
-                        fromLetter = String(letter)
-                        if sort != .nameAscending { sort = .nameAscending }
-                    }
-                    .foregroundStyle(fromLetter == String(letter) ? ArcTheme.accent : ArcTheme.textSecondary)
+        let letters = Array("全ABCDEFGHIJKLMNOPQRSTUVWXYZ").map(String.init)
+        return GeometryReader { proxy in
+            let rowHeight = min(17, proxy.size.height / CGFloat(letters.count))
+            let height = rowHeight * CGFloat(letters.count)
+            VStack(spacing: 0) {
+                ForEach(letters, id: \.self) { letter in
+                    Button(letter) { selectIndex(letter) }
+                        .frame(maxWidth: .infinity).frame(height: rowHeight)
+                        .foregroundStyle(letter == (fromLetter ?? "全") ? ArcTheme.accent : ArcTheme.textSecondary)
+                        .accessibilityLabel(letter == "全" ? "所有首字母" : letter)
                 }
             }
+            .frame(height: height)
+            .background(.thinMaterial, in: Capsule())
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard rowHeight > 0 else { return }
+                    let index = min(letters.count - 1, max(0, Int(value.location.y / rowHeight)))
+                    let letter = letters[index]
+                    if activeIndex != letter {
+                        activeIndex = letter
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                    selectIndex(letter)
+                }
+                .onEnded { _ in activeIndex = nil })
+            .overlay(alignment: .leading) {
+                if let activeIndex {
+                    Text(activeIndex).font(.title3.bold())
+                        .frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: .rect(cornerRadius: 12))
+                        .offset(x: -51)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .frame(maxHeight: .infinity)
         }
         .font(.system(size: 11, weight: .semibold, design: .monospaced))
-        .buttonStyle(.plain).scrollIndicators(.hidden)
-        .frame(width: 22)
-        .background(.thinMaterial, in: Capsule())
+        .buttonStyle(.plain)
+        .frame(width: 27)
+        .padding(.trailing, 3)
         .padding(.vertical, 12)
+    }
+
+    private func selectIndex(_ letter: String) {
+        fromLetter = letter == "全" ? nil : letter
+        if fromLetter != nil, sort != .nameAscending { sort = .nameAscending }
     }
 
     private func reload(debounce: Bool) async {
@@ -182,6 +232,8 @@ struct PeopleDirectoryView: View {
         entries = []
         offset = 0
         total = nil
+        consecutiveEmptyPages = 0
+        defer { if request == generation { loading = false } }
         if debounce, !requested.term.isEmpty {
             do { try await Task.sleep(for: .milliseconds(240)) }
             catch { return }
@@ -210,6 +262,8 @@ struct PeopleDirectoryView: View {
 
             let response: (entries: [PersonEntry], next: Int?, total: Int?)
             if !supportsPaging, let parentID = requested.libraryID {
+                if requested.mode == .favorites { try await loadFavorites() }
+                guard request == generation, !Task.isCancelled else { return }
                 response = try await scopedCredits(parentID, context: requested, offset: offset)
             } else {
                 let page = try await model.client.personPage(
@@ -222,7 +276,11 @@ struct PeopleDirectoryView: View {
             guard request == generation, !Task.isCancelled, model.isCurrent(account) else { return }
             model.userData.reconcile(response.entries.compactMap(\.item), account: account, since: revision)
             var seen = Set(entries.map(\.id))
-            entries += response.entries.filter { seen.insert($0.id).inserted }
+            let additions = response.entries.filter { seen.insert($0.id).inserted }
+            entries += additions
+            if !supportsPaging, requested.libraryID != nil {
+                consecutiveEmptyPages = additions.isEmpty ? consecutiveEmptyPages + 1 : 0
+            }
             let scope = KnownScope(libraryID: requested.libraryID, mode: requested.mode)
             let known = knownEntries[scope] ?? []
             if requested.term.isEmpty && requested.fromLetter == nil {
@@ -250,7 +308,9 @@ struct PeopleDirectoryView: View {
         var seen = Set<String>()
         let people = page.items.flatMap(\.people).filter { person in
             if context.mode == .actors, person.kind?.caseInsensitiveCompare("Actor") != .orderedSame { return false }
+            if context.mode == .favorites, !isFavorite(PersonEntry(person: person)) { return false }
             if !context.term.isEmpty, !CatalogSearchMatching.matches(person.name, query: context.term) { return false }
+            if let letter = context.fromLetter, person.name.localizedStandardCompare(letter) == .orderedAscending { return false }
             return seen.insert(person.id).inserted
         }
         let next = context.sort == .random ? nil : page.nextOffset
@@ -258,7 +318,7 @@ struct PeopleDirectoryView: View {
     }
 
     private func loadLibraries() async {
-        if let cached = model.catalogCache.shelf(.libraries, for: account.profile) {
+        if let cached = await model.catalogCache.restoreShelf(.libraries, for: account.profile) {
             libraries = cached.value
             if cached.isFresh { return }
         }
@@ -269,8 +329,14 @@ struct PeopleDirectoryView: View {
         } catch { model.handle(error, account: account) }
     }
 
-    private func loadFavorites() async {
-        do {
+    private func loadFavorites() async throws {
+        let target = model.favoritesRevision
+        if loadedFavoritesRevision == target { return }
+        if let favoritesRequest, favoritesRequest.revision == target {
+            return try await favoritesRequest.task.value
+        }
+        favoritesRequest?.task.cancel()
+        let task = Task {
             let filter = MediaFilter(isFavorite: true, includeItemTypes: ["Person"], recursive: true)
             let revision = model.userData.revision
             var pageOffset: Int? = 0
@@ -281,10 +347,14 @@ struct PeopleDirectoryView: View {
                 for item in page.items { people[item.id] = item }
                 pageOffset = page.nextOffset
             }
-            guard model.isCurrent(account) else { return }
+            guard model.isCurrent(account), model.favoritesRevision == target else { throw CancellationError() }
             model.userData.reconcile(Array(people.values), account: account, since: revision)
             knownFavorites = people
-        } catch { model.handle(error, account: account) }
+            loadedFavoritesRevision = target
+        }
+        favoritesRequest = (target, task)
+        defer { if favoritesRequest?.revision == target { favoritesRequest = nil } }
+        try await task.value
     }
 
     private func isFavorite(_ entry: PersonEntry) -> Bool {

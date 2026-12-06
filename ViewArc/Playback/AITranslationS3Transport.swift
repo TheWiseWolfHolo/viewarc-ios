@@ -33,7 +33,10 @@ struct AITranslationS3Location: Codable, Equatable, Sendable {
         if region.isEmpty, host.hasSuffix(".r2.cloudflarestorage.com") { region = "auto" }
         guard Self.isDNSLabel(region[...]) else { throw AITranslationS3Failure.region }
 
-        let key = objectKey.isEmpty ? AITranslationSyncDestination.filename : objectKey
+        let normalized = objectKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.contains("//") else { throw AITranslationS3Failure.objectKey }
+        let relative = normalized.hasPrefix("/") ? String(normalized.dropFirst()) : normalized
+        let key = relative.isEmpty ? AITranslationSyncDestination.filename : relative
         guard key.utf8.count <= 1_024, !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               key.split(separator: "/").allSatisfy({ $0 != "." && $0 != ".." }) else { throw AITranslationS3Failure.objectKey }
 

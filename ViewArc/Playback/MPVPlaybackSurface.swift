@@ -11,15 +11,24 @@ struct MPVProjection {
 
     static let settingsKeys = ["viewarc_projection", "viewarc_stereo", "viewarc_packing", "viewarc_eye", "viewarc_display",
                                "viewarc_eye_swap", "viewarc_flip_x", "viewarc_flip_y", "viewarc_flat_fill", "viewarc_ipd",
-                               "viewarc_k1", "viewarc_k2"]
+                               "viewarc_k1", "viewarc_k2", "viewarc_fisheye_half_fov", "viewarc_fisheye_circle_scale",
+                               "viewarc_fisheye_feather", "viewarc_fisheye_curve", "viewarc_fisheye_aspect_mode",
+                               "viewarc_fisheye_offset_x", "viewarc_fisheye_offset_y", "viewarc_fisheye_eye_x",
+                               "viewarc_fisheye_eye_y", "viewarc_fisheye_poly_linear", "viewarc_fisheye_poly_cubic"]
     static let viewportKeys = ["viewarc_viewport_aspect", "viewarc_fov", "viewarc_qx", "viewarc_qy", "viewarc_qz", "viewarc_qw"]
     static let keys = settingsKeys + viewportKeys + ["viewarc_plane_mode"]
 
     var settingsValues: [String] {
-        [String(settings.projection.shaderValue), String(settings.stereo.shaderValue), String(settings.packing.shaderValue),
-         String(settings.eye.shaderValue), settings.display == .headset ? "1" : "0", settings.eyeSwap ? "1" : "0",
-         settings.horizontalFlip ? "1" : "0", settings.verticalFlip ? "1" : "0", String(settings.flatFill.shaderValue),
-         String(settings.constrainedIPDShift), String(settings.constrainedDistortionK1), String(settings.constrainedDistortionK2)]
+        let lens = settings.fisheye
+        let params = lens.shaderParams
+        let offsets = lens.shaderOffsets
+        let poly = lens.shaderPolynomial
+        return [String(settings.projection.shaderValue), String(settings.stereo.shaderValue), String(settings.packing.shaderValue),
+                String(settings.eye.shaderValue), settings.display == .headset ? "1" : "0", settings.eyeSwap ? "1" : "0",
+                settings.horizontalFlip ? "1" : "0", settings.verticalFlip ? "1" : "0", String(settings.flatFill.shaderValue),
+                String(settings.constrainedIPDShift), String(settings.constrainedDistortionK1), String(settings.constrainedDistortionK2),
+                String(params.x), String(params.y), String(params.z), String(lens.curve.rawValue), String(lens.aspectMode.rawValue),
+                String(offsets.x), String(offsets.y), String(offsets.z), String(offsets.w), String(poly.x), String(poly.z)]
     }
 
     var viewportValues: [String] {
@@ -39,6 +48,7 @@ struct MPVProjection {
             || settings.constrainedIPDShift != other.settings.constrainedIPDShift
             || settings.constrainedDistortionK1 != other.settings.constrainedDistortionK1
             || settings.constrainedDistortionK2 != other.settings.constrainedDistortionK2
+            || (settings.projection.isFisheye && settings.fisheye != other.settings.fisheye)
     }
 
     func poseChanged(from other: MPVProjection, playing: Bool) -> Bool {

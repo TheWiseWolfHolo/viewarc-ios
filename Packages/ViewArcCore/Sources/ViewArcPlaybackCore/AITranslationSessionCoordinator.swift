@@ -52,13 +52,14 @@ public actor AITranslationSessionCoordinator {
     private var vad: LocalSpeechVAD
     private var segments: [LocalSpeechSegment] = []
     private var requests: [UUID: Task<Void, Never>] = [:]
-    private var restCapacityWaiters: [CheckedContinuation<Void, Never>] = []
+    private var restCapacityWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var consecutiveRESTFailures = 0
     private var liveSpeech: LiveTranslationSpeechGate
     private var packets: [LiveTranslationSpeechGate.Packet] = []
     private var packetBytes = 0
     private var liveSession: GeminiLiveTranslationSession?
     private var lastSentEnd: Double?
-    private var lastDubStart: Double?
+    private var lastDubEnd: Double?
     private var sending: Task<Void, Never>?
     private var listening: Task<Void, Never>?
 
@@ -77,6 +78,7 @@ public actor AITranslationSessionCoordinator {
 
     deinit {
         for task in requests.values { task.cancel() }
+        for waiter in restCapacityWaiters.values { waiter.resume() }
         sending?.cancel()
         listening?.cancel()
         if let connection = liveSession { Task { await connection.close() } }
@@ -196,7 +198,15 @@ public actor AITranslationSessionCoordinator {
                              generation: UInt64) async {
         for segment in ready {
             while segments.count >= 4, isCurrent(generation), !Task.isCancelled, status != .failed {
-                await withCheckedContinuation { restCapacityWaiters.append($0) }
+                let id = UUID()
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        if Task.isCancelled { continuation.resume() }
+                        else { restCapacityWaiters[id] = continuation }
+                    }
+                } onCancel: {
+                    Task { await self.cancelRESTWaiter(id) }
+                }
             }
             guard isCurrent(generation), !Task.isCancelled, status != .failed else { return }
             segments.append(segment)
@@ -233,7 +243,11 @@ public actor AITranslationSessionCoordinator {
     private func resumeRESTInput() {
         let waiters = restCapacityWaiters
         restCapacityWaiters.removeAll(keepingCapacity: true)
-        for waiter in waiters { waiter.resume() }
+        for waiter in waiters.values { waiter.resume() }
+    }
+
+    private func cancelRESTWaiter(_ id: UUID) {
+        restCapacityWaiters.removeValue(forKey: id)?.resume()
     }
 
     private func beginREST(_ id: UUID, segment: LocalSpeechSegment, generation: UInt64) -> Bool {
@@ -252,6 +266,7 @@ public actor AITranslationSessionCoordinator {
         guard isCurrent(generation), requests[id] != nil else { return }
         switch result {
         case .success(let result):
+            consecutiveRESTFailures = 0
             let polished = result.map { SubtitleCuePolisher.cues(source: $0.source, translated: $0.translated,
                                                                  startTime: range.start, endTime: range.end) } ?? []
             await persist(polished, covered: range, generation: generation)
@@ -259,12 +274,23 @@ public actor AITranslationSessionCoordinator {
             publish(.ready)
             scheduleREST(provider, generation: generation)
         case .failure(let error):
+            requests.removeValue(forKey: id)
             guard !(error is CancellationError) else {
-                requests.removeValue(forKey: id)
                 scheduleREST(provider, generation: generation)
                 return
             }
-            lastFailure = (error as? LiveTranslationError) ?? .network
+            let failure = (error as? LiveTranslationError) ?? .network
+            switch failure {
+            case .filtered, .invalidResponse, .network, .timedOut, .interrupted, .httpStatus(500...599):
+                consecutiveRESTFailures += 1
+                if consecutiveRESTFailures < 3 {
+                    scheduleREST(provider, generation: generation)
+                    return
+                }
+            case .invalidConfiguration, .invalidAudio, .redirected, .httpStatus:
+                break
+            }
+            lastFailure = failure
             let connection = cancelWork(shortFirst: true)
             publish(.failed)
             if let connection { await connection.close() }
@@ -378,12 +404,13 @@ public actor AITranslationSessionCoordinator {
             if !polished.isEmpty { publish(.ready) }
         case .audio(let pcm, let startTime):
             if options.playLiveAudio, startTime.isFinite, startTime >= minimumPosition {
-                let position = max(startTime, lastDubStart ?? startTime)
-                lastDubStart = position
+                let delay = (lastDubEnd ?? startTime) - startTime
+                let position = delay > 0 && delay <= 0.25 ? startTime + delay : startTime
+                lastDubEnd = max(lastDubEnd ?? 0, position + Double(pcm.count) / 48_000)
                 continuation.yield(.audio(pcm: pcm, startTime: position))
             }
         case .outputInterrupted:
-            lastDubStart = nil
+            lastDubEnd = nil
             continuation.yield(.draft(nil))
             if options.playLiveAudio { continuation.yield(.audioInterrupted) }
         case .reconnecting:
@@ -405,7 +432,7 @@ public actor AITranslationSessionCoordinator {
         do {
             saved = try await store.append(cues, coverage: [covered], for: key)
         } catch {
-            saved = (try? await store.load(for: key)) ?? snapshot.adding(cues, coverage: [covered])
+            saved = snapshot.adding(cues, coverage: [covered])
         }
         guard isCurrent(generation), saved.revision >= snapshot.revision else { return }
         snapshot = saved
@@ -417,6 +444,7 @@ public actor AITranslationSessionCoordinator {
         requests.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
         resumeRESTInput()
+        consecutiveRESTFailures = 0
         vad = LocalSpeechVAD(skipSilence: options.skipSilence, shortFirst: shortFirst)
         sending?.cancel()
         sending = nil
@@ -425,7 +453,7 @@ public actor AITranslationSessionCoordinator {
         let connection = liveSession
         liveSession = nil
         lastSentEnd = nil
-        lastDubStart = nil
+        lastDubEnd = nil
         packets.removeAll(keepingCapacity: true)
         packetBytes = 0
         liveSpeech = LiveTranslationSpeechGate(skipSilence: options.skipSilence)

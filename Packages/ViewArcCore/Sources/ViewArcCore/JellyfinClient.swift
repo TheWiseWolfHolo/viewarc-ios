@@ -103,7 +103,7 @@ public struct JellyfinClient: Sendable {
         parameters += (sort ?? (term.isEmpty ? .nameAscending : .serverDefault)).query
         if !term.isEmpty { parameters.append(.init(name: "searchTerm", value: term)) }
         let raw: ItemList = try await groupedCall(["Items"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
-        return try MediaPage(raw, offset: offset, limit: limit)
+        return try MediaPage(raw, offset: offset, limit: limit, paginating: sort != .random)
     }
 
     public func item(for account: JellyfinAccount, id: String) async throws -> MediaItem {

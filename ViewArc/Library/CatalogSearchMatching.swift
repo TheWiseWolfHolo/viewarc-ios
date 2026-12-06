@@ -23,26 +23,43 @@ enum CatalogSearchMatching {
     }
 
     static func pinyinTagValue(_ label: String) -> String? {
-        let fields = label.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || ":：_-=＝|｜.·[]【】".contains($0) })
-        guard let prefix = fields.first?.lowercased(), ["py", "pinyin"].contains(prefix) else { return nil }
-        return fields.count == 2 ? String(fields[1]) : ""
+        let fields = pinyinTagFields(label)
+        guard isPinyinPrefix(fields.first), fields.count == 2, !compact(String(fields[1])).isEmpty else { return nil }
+        return String(fields[1])
+    }
+
+    static func isPinyinTag(_ label: String) -> Bool {
+        isPinyinPrefix(pinyinTagFields(label).first)
+    }
+
+    static func matchesTag(_ label: String, query: String) -> Bool {
+        if isPinyinTag(label) { return pinyinTagValue(label).map { matches($0, query: query) } ?? false }
+        return matches(label, query: query)
+    }
+
+    private static func pinyinTagFields(_ label: String) -> [Substring] {
+        label.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || ":：_-=＝|｜.·[]【】".contains($0) })
+    }
+
+    private static func isPinyinPrefix(_ prefix: Substring?) -> Bool {
+        prefix.map { ["py", "pinyin"].contains($0.lowercased()) } == true
     }
 
     static func isVR(_ item: MediaItem) -> Bool {
         if let packing = item.video3DFormat, !packing.isEmpty { return true }
         let corpus = [item.name] + (item.tags ?? []) + item.genres
         return corpus.contains { value in
-            let tokens = value.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            return tokens.contains("VR") || tokens.contains("VR180") || tokens.contains("VR360")
+            return value.range(of: #"(?<![A-Z0-9])VR(?:180|360)?(?![A-Z0-9])"#,
+                               options: [.regularExpression, .caseInsensitive]) != nil
                 || value.localizedCaseInsensitiveContains("全景")
         }
     }
 
     static func vrVariants(_ filter: MediaFilter, enabled: Bool) -> [MediaFilter] {
         guard enabled else { return [filter] }
+        guard filter.is3D != true, filter.tags.isEmpty else { return [filter] }
         var stereo = filter
         stereo.is3D = true
-        if !filter.tags.isEmpty { return [stereo, filter] }
         var tagged = filter
         tagged.tags = vrIndexTags
         return [stereo, tagged]

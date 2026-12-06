@@ -128,7 +128,7 @@ public struct MediaPage: Sendable {
         invalidItemCount = 0
     }
 
-    init(_ response: ItemList, offset: Int, limit: Int) throws {
+    init(_ response: ItemList, offset: Int, limit: Int, paginating: Bool = true) throws {
         returnedCount = response.entries.count
         totalCount = response.totalCount.flatMap { $0 >= 0 ? $0 : nil }
         var seen: Set<String> = []
@@ -137,7 +137,7 @@ public struct MediaPage: Sendable {
         items = valid.filter { seen.insert($0.id).inserted }
         let (end, overflow) = offset.addingReportingOverflow(returnedCount)
         guard !overflow else { throw JellyfinError.invalidResponse }
-        if returnedCount == 0 || (totalCount.map { end >= $0 } ?? (returnedCount < limit)) {
+        if !paginating || returnedCount == 0 || (totalCount.map { end >= $0 } ?? (returnedCount < limit)) {
             nextOffset = nil
         } else {
             nextOffset = end

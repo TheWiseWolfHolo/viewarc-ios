@@ -24,14 +24,28 @@ enum MotionPrediction {
     }
 }
 
-@MainActor
-final class MotionOrientation {
+final class MotionOrientation: @unchecked Sendable {
+    private struct Sample {
+        let timestamp: TimeInterval
+        let attitude: simd_quatf
+        let gravity: CMAcceleration
+        let angularVelocity: SIMD3<Double>
+    }
+
     private let manager = CMMotionManager()
+    private let sampling: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "ViewArc.VR.Motion"
+        queue.qualityOfService = .userInteractive
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+    private let sampleLock = NSLock()
+    private var sample: Sample?
+    private var samplingGeneration: UInt64 = 0
     private var reference: simd_quatf?
     private var filtered: simd_quatf?
-    private var sampleTimestamp: TimeInterval?
     private var renderTimestamp: TimeInterval?
-    private var lastStoppedTimestamp: TimeInterval?
     private var priorInterfaceOrientation: UIInterfaceOrientation?
     private var reversesAttitude: Bool?
     private var anchor = MotionOrientation.identity
@@ -39,11 +53,25 @@ final class MotionOrientation {
 
     func setActive(_ active: Bool) {
         if active && !manager.isDeviceMotionActive && manager.isDeviceMotionAvailable {
-            manager.deviceMotionUpdateInterval = 1.0 / 100
-            manager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
+            let generation = sampleLock.withLock { samplingGeneration }
+            manager.deviceMotionUpdateInterval = 1.0 / 120
+            manager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: sampling) { [weak self] motion, _ in
+                guard let self, let motion else { return }
+                let q = motion.attitude.quaternion
+                let rate = motion.rotationRate
+                let sample = Sample(timestamp: motion.timestamp,
+                    attitude: simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w)),
+                    gravity: motion.gravity, angularVelocity: SIMD3(rate.x, rate.y, rate.z))
+                self.sampleLock.withLock {
+                    if self.samplingGeneration == generation { self.sample = sample }
+                }
+            }
         } else if !active && manager.isDeviceMotionActive {
-            lastStoppedTimestamp = manager.deviceMotion?.timestamp ?? sampleTimestamp
             manager.stopDeviceMotionUpdates()
+            sampleLock.withLock {
+                samplingGeneration &+= 1
+                sample = nil
+            }
             if let filtered { anchor = filtered }
             clearSampleHistory()
         }
@@ -57,28 +85,23 @@ final class MotionOrientation {
     private func clearSampleHistory() {
         reference = nil
         filtered = nil
-        sampleTimestamp = nil
         renderTimestamp = nil
         priorInterfaceOrientation = nil
     }
 
     func orientation(for interfaceOrientation: UIInterfaceOrientation, targetTimestamp: TimeInterval) -> simd_quatf {
-        guard manager.isDeviceMotionActive, let motion = manager.deviceMotion,
-              targetTimestamp.isFinite, motion.timestamp.isFinite,
-              motion.timestamp > (lastStoppedTimestamp ?? -.infinity) else { return anchor }
+        guard let motion = sampleLock.withLock({ sample }),
+              targetTimestamp.isFinite, motion.timestamp.isFinite else { return anchor }
         let interface = interfaceOrientation == .unknown ? priorInterfaceOrientation ?? .portrait : interfaceOrientation
         if renderTimestamp == targetTimestamp, priorInterfaceOrientation == interface, let filtered { return filtered }
-        let quaternion = motion.attitude.quaternion
-        let attitude = simd_quatf(ix: Float(quaternion.x), iy: Float(quaternion.y),
-                                 iz: Float(quaternion.z), r: Float(quaternion.w))
+        let attitude = motion.attitude
         let wasReversed = reversesAttitude ?? false
         if reversesAttitude == nil {
             reversesAttitude = Self.attitudeNeedsInverse(attitude, gravity: motion.gravity)
         }
         let referenceFromDevice = reversesAttitude == true ? attitude.inverse : attitude
         let screenToDevice = Self.screenToDevice(interface)
-        let rate = motion.rotationRate
-        let angularVelocity = SIMD3<Double>(rate.x, rate.y, rate.z)
+        let angularVelocity = motion.angularVelocity
         let predicted = MotionPrediction.deviceFromReference(referenceFromDevice.inverse, angularVelocity: angularVelocity,
                                                               lead: targetTimestamp - motion.timestamp)
         let referenceFromScreen = predicted.inverse * screenToDevice
@@ -105,7 +128,6 @@ final class MotionOrientation {
         } else {
             filtered = panorama
         }
-        sampleTimestamp = motion.timestamp
         renderTimestamp = targetTimestamp
         priorInterfaceOrientation = interface
         return filtered ?? anchor

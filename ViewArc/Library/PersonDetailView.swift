@@ -21,27 +21,26 @@ struct PersonDetailView: View {
     @State private var loading = false
     @State private var generation = UUID()
     @State private var expanded = false
+    @State private var replaceWorksOnSuccess = false
 
-    private var context: Context { Context(sort: sort, filters: filters) }
-    private var profile: MediaItem? { person ?? initial }
+    private var context: Context { Context(personID: personID, sort: sort, filters: filters) }
+    private var profile: MediaItem? { person?.id == personID ? person : initial }
     private var visibleWorks: [MediaItem] { loadedContext == context ? works : [] }
 
     var body: some View {
         ScrollView {
+            personHeader
             VStack(alignment: .leading, spacing: 18) {
-                personHeader
                 if let profileIssue {
                     Text(profileIssue).font(.caption).foregroundStyle(ArcTheme.warning)
                     Button("重新载入人物资料") { Task { await loadProfile() } }.font(.caption)
                 }
                 if let overview = profile?.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
-                    Text(overview).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4).lineLimit(expanded ? nil : 3)
-                    if overview.count > 100 {
-                        Button(expanded ? "收起简介" : "展开简介") { expanded.toggle() }.font(.subheadline)
-                    }
+                    MediaSynopsis(text: overview, expanded: $expanded)
                 }
                 HStack {
                     ArcSectionHeader(title: total.map { "参演作品 · \($0)" } ?? "参演作品")
+                    Spacer()
                     CatalogSortMenu(sort: $sort)
                 }
                 CatalogVideoFilterPills(filters: $filters)
@@ -50,8 +49,10 @@ struct PersonDetailView: View {
             .padding(16).frame(maxWidth: 1060).frame(maxWidth: .infinity)
         }
         .background(ArcPalette.background)
-        .navigationTitle(profile?.name ?? name).navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
+        .ignoresSafeArea(.container, edges: .top)
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
         .task(id: personID) { await loadProfile() }
         .task(id: context) { await reloadWorks() }
         .refreshable {
@@ -62,29 +63,47 @@ struct PersonDetailView: View {
     }
 
     private var personHeader: some View {
-        HStack(spacing: 16) {
-            PersonPortrait(model: model, account: account, personID: personID, name: profile?.name ?? name,
-                           tag: profile?.primaryImageTag ?? initialTag, diameter: 100)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(profile?.name ?? name).font(.system(size: 27, weight: .bold)).accessibilityAddTraits(.isHeader)
-                if let date = profile?.birthDate, !date.isEmpty {
-                    let value = date.split(separator: "T", maxSplits: 1).first.map(String.init) ?? date
-                    Text(value).font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
-                }
-                if let place = profile?.birthPlace, !place.isEmpty {
-                    Text(place).font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
-                }
+        GeometryReader { proxy in
+            let name = profile?.name ?? self.name
+            let tag = profile?.primaryImageTag ?? initialTag
+            ZStack(alignment: .bottom) {
+                PersonPortrait(model: model, account: account, personID: personID, name: name, tag: tag, diameter: 280)
+                    .scaleEffect(max(1, proxy.size.width / 224))
+                    .blur(radius: 48).opacity(0.32)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay { LinearGradient(colors: [.clear, ArcPalette.background], startPoint: .top, endPoint: .bottom) }
+                    .clipped()
+                HStack(alignment: .bottom, spacing: 14) {
+                    PersonPortrait(model: model, account: account, personID: personID, name: name, tag: tag, diameter: 112)
+                        .overlay { Circle().strokeBorder(.white.opacity(0.26), lineWidth: 1) }
+                        .shadow(color: .black.opacity(0.4), radius: 18)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(name).font(.system(size: 28, weight: .bold)).accessibilityAddTraits(.isHeader)
+                        if let date = profile?.birthDate, !date.isEmpty {
+                            Text(date.split(separator: "T", maxSplits: 1).first.map(String.init) ?? date)
+                                .font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
+                        }
+                        if let place = profile?.birthPlace, !place.isEmpty {
+                            Text(place).font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }.padding(16)
             }
-            Spacer(minLength: 6)
-            if let profile {
-                let favorite = model.userData.value(.favorite, item: profile, account: account)
-                ArcGlassCircleButton(title: favorite ? "取消收藏演员" : "收藏演员", symbol: favorite ? "heart.fill" : "heart") {
-                    Task { await setFavorite(profile, favorite: !favorite) }
+            .overlay(alignment: .topTrailing) {
+                if let profile {
+                    let favorite = model.userData.value(.favorite, item: profile, account: account)
+                    ArcGlassCircleButton(title: favorite ? "取消收藏演员" : "收藏演员", symbol: favorite ? "heart.fill" : "heart", size: 40) {
+                        Task { await setFavorite(profile, favorite: !favorite) }
+                    }
+                    .foregroundStyle(favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
+                    .symbolEffect(.bounce, value: favorite)
+                    .disabled(model.userData.isPending(.favorite, item: profile, account: account))
+                    .padding(.trailing, 16).padding(.top, max(60, proxy.safeAreaInsets.top + 8))
                 }
-                .foregroundStyle(favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
-                .disabled(model.userData.isPending(.favorite, item: profile, account: account))
             }
         }
+        .frame(height: 230)
     }
 
     @ViewBuilder private var worksGrid: some View {
@@ -135,10 +154,13 @@ struct PersonDetailView: View {
 
     private func reloadWorks() async {
         generation = UUID()
+        replaceWorksOnSuccess = loadedContext == context && !works.isEmpty
+        if !replaceWorksOnSuccess {
+            works = []
+            total = nil
+        }
         loadedContext = context
-        works = []
         worksIssue = nil
-        total = nil
         let base = MediaFilter(includeItemTypes: CatalogSearchMatching.browseKinds, personIDs: [personID], recursive: true)
         offsets = CatalogSearchMatching.vrVariants(filters.mediaFilter(base), enabled: filters.vr).map { _ in 0 }
         loading = false
@@ -158,6 +180,14 @@ struct PersonDetailView: View {
         defer { if request == generation { loading = false } }
         let results = await fetchCatalogPages(client: model.client, account: account, requests: requests, offsets: offsets, limit: 48)
         guard request == generation, !Task.isCancelled, model.isCurrent(account), context == self.context else { return }
+        if replaceWorksOnSuccess, results.contains(where: {
+            if case .success = $0.result { return true }
+            return false
+        }) {
+            works = []
+            total = nil
+            replaceWorksOnSuccess = false
+        }
         var seen = Set(works.map(\.id))
         for response in results {
             switch response.result {
@@ -179,6 +209,7 @@ struct PersonDetailView: View {
     }
 
     private struct Context: Equatable {
+        let personID: String
         let sort: MediaSort
         let filters: CatalogVideoFilter
     }
@@ -207,9 +238,8 @@ struct FavoritesView: View {
                         ForEach(Scope.allCases, id: \.self) { item in
                             ArcFilterPill(title: item.rawValue, selected: scope == item) { scope = item }
                         }
-                    }
-                }.scrollIndicators(.hidden)
-                if let issue { LoadProblem(message: issue) { Task { await load() } } }
+                    }.scrollTargetLayout()
+                }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
                 if visible.isEmpty, !loading, offset == nil, issue == nil {
                     ContentUnavailableView("没有收藏", systemImage: "heart")
                 }
@@ -224,14 +254,21 @@ struct FavoritesView: View {
                             if visible { Task { await load() } }
                         }
                 }
+                if let issue { LoadProblem(message: issue) { Task { await load() } } }
             }
             .padding(16).frame(maxWidth: 1060).frame(maxWidth: .infinity)
         }
         .background(ArcPalette.background).navigationTitle("收藏").navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
         .task(id: scope) { await reload(clear: true) }
         .onChange(of: model.favoritesRevision) { _, _ in
-            Task { await reload(clear: false) }
+            guard let change = model.latestFavoriteChange, scope.accepts(change.item) else { return }
+            let hasEntry = entries.contains { $0.id == change.item.id }
+            if change.value, !hasEntry { entries.insert(change.item, at: 0) }
+            if !change.value, hasEntry, let offset, offset > 0 {
+                generation = UUID()
+                loading = false
+                self.offset = offset - 1
+            }
         }
         .refreshable { await reload(clear: false) }
     }
@@ -297,12 +334,12 @@ struct FavoritesView: View {
         case all = "全部", movies = "影片", series = "剧集", people = "演员"
         var kinds: [String] {
             switch self {
-            case .all: ["Movie", "Video", "Episode", "Series", "Person"]
+            case .all: []
             case .movies: ["Movie", "Video"]
             case .series: ["Episode", "Series"]
             case .people: ["Person"]
             }
         }
-        func accepts(_ item: MediaItem) -> Bool { kinds.contains(item.kind) }
+        func accepts(_ item: MediaItem) -> Bool { self == .all || kinds.contains(item.kind) }
     }
 }

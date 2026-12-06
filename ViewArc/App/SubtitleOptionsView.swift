@@ -20,7 +20,7 @@ struct SubtitleOptionsView: View {
                 .foregroundStyle(preferences.color.previewColor)
                 .padding(.horizontal, 12).padding(.vertical, 5)
                 .background(.black.opacity(preferences.backgroundOpacity), in: .rect(cornerRadius: 8))
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .frame(maxWidth: .infinity, minHeight: headset == nil ? 48 : 36)
                 .background(Color(hex: 0x24252C), in: .rect(cornerRadius: 8))
             ArcLabeledSlider("字幕字号", value: $preferences.fontSize, in: 16.5...35.2) { ($0 / 22).formatted(.percent.precision(.fractionLength(0))) }
             ArcLabeledSlider("底部位置", value: $preferences.bottomFraction, in: 0.04...0.35) { $0.formatted(.percent.precision(.fractionLength(0))) }

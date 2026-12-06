@@ -68,7 +68,7 @@ final class UserDataStore {
             }
         }
         if let position = positions[account.profile.id]?[item.id],
-           let confirmedAt = position.confirmedAt, confirmedAt <= fetchRevision, item.positionTicks != nil {
+           let confirmedAt = position.confirmedAt, confirmedAt <= fetchRevision, item.userData != nil {
             positions[account.profile.id]?.removeValue(forKey: item.id)
         }
     }
@@ -91,6 +91,9 @@ final class UserDataStore {
         guard let entry = entries[key], entry.pending, entry.revision == mutation.revision else { return }
         revision += 1
         entries[key] = (value ?? mutation.previous).map { Entry(value: $0, revision: mutation.revision, pending: false, updatedAt: revision) }
+        if mutation.field == .watched, value == true {
+            positions[mutation.account]?.removeValue(forKey: mutation.item)
+        }
     }
 
     func invalidateWatched(item: String, account: String) {

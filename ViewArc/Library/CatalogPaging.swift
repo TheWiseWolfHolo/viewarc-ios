@@ -1,7 +1,7 @@
 import Foundation
 import ViewArcCore
 
-struct CatalogPageRequest: Sendable {
+struct CatalogPageRequest: Hashable, Sendable {
     let parentID: String?
     let term: String?
     let sort: MediaSort
@@ -105,6 +105,16 @@ extension MediaItem {
 
 func sortedMedia(_ entries: [MediaItem], by sort: MediaSort) -> [MediaItem] {
     guard sort != .serverDefault, sort != .random else { return entries }
+    var lastPlayed: [String: Date] = [:]
+    if sort == .datePlayedDescending {
+        let precise = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        let wholeSeconds = Date.ISO8601FormatStyle()
+        for item in entries {
+            if let raw = item.userData?.lastPlayedDate {
+                lastPlayed[item.id] = (try? precise.parse(raw)) ?? (try? wholeSeconds.parse(raw))
+            }
+        }
+    }
     return entries.sorted { lhs, rhs in
         switch sort {
         case .releaseDateAscending, .releaseDateDescending:
@@ -115,6 +125,10 @@ func sortedMedia(_ entries: [MediaItem], by sort: MediaSort) -> [MediaItem] {
             let left = lhs.dateCreated ?? ""
             let right = rhs.dateCreated ?? ""
             if left != right { return sort == .dateAddedAscending ? left < right : left > right }
+        case .datePlayedDescending:
+            let left = lastPlayed[lhs.id] ?? .distantPast
+            let right = lastPlayed[rhs.id] ?? .distantPast
+            if left != right { return left > right }
         case .communityRatingDescending:
             let left = lhs.communityRating ?? 0
             let right = rhs.communityRating ?? 0

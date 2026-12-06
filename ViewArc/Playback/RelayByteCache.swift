@@ -4,12 +4,13 @@ import ViewArcPlaybackCore
 // One cache per direct-play relay. Readers may wait for validated playback bytes; this type cannot issue HTTP requests.
 final class RelayByteCache: @unchecked Sendable {
     enum Failure: LocalizedError {
-        case unsupportedTransport, unavailableBytes, changedRepresentation
+        case unsupportedTransport, unavailableBytes, awaitingBytes, changedRepresentation
 
         var errorDescription: String? {
             switch self {
             case .unsupportedTransport: "AI 翻译需要单文件直放，当前串流无法预读音频。"
             case .unavailableBytes: "原片缓冲没有这段音频需要的媒体字节。"
+            case .awaitingBytes: "正在等待播放缓冲提供音频数据。"
             case .changedRepresentation: "原片响应不再对应同一文件，已停止读取音频。"
             }
         }
@@ -31,6 +32,7 @@ final class RelayByteCache: @unchecked Sendable {
         }
 
         func close() { cache.releaseReader(id) }
+        func setPlaybackActive(_ active: Bool) { cache.setPlaybackActive(active, readerID: id) }
         deinit { cache.releaseReader(id) }
     }
 
@@ -55,6 +57,11 @@ final class RelayByteCache: @unchecked Sendable {
     private struct WriteRange {
         var position: Int64
         let end: Int64
+    }
+
+    private struct ReadPosition {
+        var offset: Int64?
+        var playbackActive = true
     }
 
     private final class Page {
@@ -112,14 +119,14 @@ final class RelayByteCache: @unchecked Sendable {
     private var windowBudget = RelayByteCache.defaultWindow
     private var sequence: UInt64 = 0
     private var writers: [UUID: WriteRange] = [:]
-    private var readerIDs: Set<UUID> = []
+    private var readers: [UUID: ReadPosition] = [:]
     private var failure: Failure?
     private var closed = false
 
     func makeReader() -> Reader {
         let id = UUID()
         condition.lock()
-        readerIDs.insert(id)
+        readers[id] = ReadPosition()
         condition.unlock()
         return Reader(cache: self, id: id)
     }
@@ -225,19 +232,29 @@ final class RelayByteCache: @unchecked Sendable {
     private func readCachedBytes(offset: Int64, length: Int, waitUntilAvailable: Bool, readerID: UUID) throws -> Data {
         guard offset >= 0, length > 0 else { return Data() }
         let length = min(length, 128 * 1024)
-        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        var remaining = 8.0
         condition.lock()
         defer { condition.unlock() }
-        while !closed, readerIDs.contains(readerID) {
+        while !closed, let reader = readers[readerID] {
             if let failure { throw failure }
+            readers[readerID]?.offset = offset
             if let representation {
                 if offset >= representation.length { return Data() }
                 let result = cachedBytes(from: offset, count: length)
-                if !result.isEmpty { return result }
+                if !result.isEmpty {
+                    readers[readerID]?.offset = offset + Int64(result.count)
+                    return result
+                }
             }
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            guard waitUntilAvailable, remaining > 0 else { throw Failure.unavailableBytes }
-            _ = condition.wait(until: Date(timeIntervalSinceNow: remaining))
+            guard waitUntilAvailable else { throw Failure.unavailableBytes }
+            if reader.playbackActive {
+                guard remaining > 0 else { throw Failure.awaitingBytes }
+                let start = ProcessInfo.processInfo.systemUptime
+                _ = condition.wait(until: Date(timeIntervalSinceNow: remaining))
+                remaining -= ProcessInfo.processInfo.systemUptime - start
+            } else {
+                condition.wait()
+            }
         }
         throw CancellationError()
     }
@@ -259,21 +276,37 @@ final class RelayByteCache: @unchecked Sendable {
     private func fileLength(for id: UUID) -> Int64? {
         condition.lock()
         defer { condition.unlock() }
-        guard !closed, failure == nil, readerIDs.contains(id) else { return nil }
+        guard !closed, failure == nil, readers[id] != nil else { return nil }
         return representation?.length
     }
 
     private func releaseReader(_ id: UUID) {
         maintenance.async { [self] in
             condition.lock()
-            if readerIDs.remove(id) != nil { condition.broadcast() }
+            if readers.removeValue(forKey: id) != nil { condition.broadcast() }
             condition.unlock()
         }
     }
 
+    private func setPlaybackActive(_ active: Bool, readerID: UUID) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let reader = readers[readerID], reader.playbackActive != active else { return }
+        readers[readerID]?.playbackActive = active
+        condition.broadcast()
+    }
+
     private func trimWindow(to bytes: Int, total: Int64) {
         guard windowBytes > bytes else { return }
-        let oldest = pages.filter { !isPinned($0.key, total: total) }.sorted { $0.value.lastWritten < $1.value.lastWritten }
+        let oldestRead = readers.values.compactMap(\.offset).min()
+        let oldest = pages.filter { !isPinned($0.key, total: total) }.sorted { lhs, rhs in
+            if let oldestRead {
+                let lhsHistory = lhs.key + Int64(lhs.value.data.count) <= oldestRead
+                let rhsHistory = rhs.key + Int64(rhs.value.data.count) <= oldestRead
+                if lhsHistory != rhsHistory { return lhsHistory }
+            }
+            return lhs.value.lastWritten < rhs.value.lastWritten
+        }
         for entry in oldest {
             windowBytes -= pages.removeValue(forKey: entry.key)?.data.count ?? 0
             if windowBytes <= bytes { break }

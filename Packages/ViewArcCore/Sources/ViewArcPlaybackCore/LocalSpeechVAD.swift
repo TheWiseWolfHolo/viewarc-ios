@@ -98,6 +98,8 @@ struct TranslationFrameAnalysis: Sendable {
 
 struct TranslationSpeechDetector: Sendable {
     private var noiseFloor = -59.0
+    private var minimumEnergy = Double.infinity
+    private var minimumSamples = 0
     private var lowBand = 0.0
     private var speechBand = 0.0
     private var priorSample = 0.0
@@ -126,6 +128,14 @@ struct TranslationSpeechDetector: Sendable {
         let energy = 10 * log10(max(1e-10, power / Double(count)))
         let spectralRatio = speechPower / max(power, 1e-10)
         let zeroCrossing = Double(crossingCount) / Double(count)
+        minimumEnergy = min(minimumEnergy, energy)
+        minimumSamples += count
+        if minimumSamples >= TranslationPCMFrame.sampleRate {
+            let change = max(-3, min(1.5, (minimumEnergy - noiseFloor) * 0.15))
+            noiseFloor = max(-75, min(-29, noiseFloor + change))
+            minimumEnergy = .infinity
+            minimumSamples = 0
+        }
         let speech = energy > max(-56, noiseFloor + 7) &&
             spectralRatio >= 0.20 && (0.006...0.43).contains(zeroCrossing)
         if !speech {
@@ -254,6 +264,7 @@ struct LiveTranslationSpeechGate: Sendable {
     private var packet = Data()
     private var packetStart: Double?
     private var inSpeech = false
+    private var speechCount = 0
     private var silentCount = 0
 
     init(skipSilence: Bool) { self.skipSilence = skipSilence }
@@ -265,6 +276,7 @@ struct LiveTranslationSpeechGate: Sendable {
             if let tail = input.priorTail { feed(tail, into: &output) }
             if inSpeech { endSpeech(into: &output) }
             leadingFrames.removeAll(keepingCapacity: true)
+            speechCount = 0
             detector = TranslationSpeechDetector()
         }
         for frame in input.frames { feed(frame, into: &output) }
@@ -280,22 +292,24 @@ struct LiveTranslationSpeechGate: Sendable {
 
     private mutating func feed(_ frame: TranslationPCMFrame, into output: inout [Packet]) {
         let speech = !skipSilence || detector.analyze(frame).isSpeech
+        if !inSpeech {
+            leadingFrames.append(frame)
+            if leadingFrames.count > 13 { leadingFrames.removeFirst() }
+            speechCount = speech ? speechCount + 1 : 0
+            guard speechCount >= (skipSilence ? 3 : 1) else { return }
+            inSpeech = true
+            for preceding in leadingFrames { send(preceding, into: &output) }
+            leadingFrames.removeAll(keepingCapacity: true)
+            return
+        }
         if speech {
-            if !inSpeech {
-                inSpeech = true
-                for preceding in leadingFrames { send(preceding, into: &output) }
-                leadingFrames.removeAll(keepingCapacity: true)
-            }
             silentCount = 0
             send(frame, into: &output)
-        } else if inSpeech {
+        } else {
             silentCount += 1
             if silentCount <= 10 { send(frame, into: &output) }
             if silentCount == 11 { flush(into: &output) }
             if silentCount >= 25 { endSpeech(into: &output) }
-        } else {
-            leadingFrames.append(frame)
-            if leadingFrames.count > 10 { leadingFrames.removeFirst() }
         }
     }
 
@@ -316,6 +330,7 @@ struct LiveTranslationSpeechGate: Sendable {
         flush(into: &output)
         output.append(.boundary)
         inSpeech = false
+        speechCount = 0
         silentCount = 0
     }
 }

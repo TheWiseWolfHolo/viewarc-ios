@@ -13,7 +13,13 @@ struct PlaybackSurface: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Color.black
-            if controller.isExternalPlayback {
+            if let playback = controller.directMetalPlayback {
+                DirectMetalVRSurface(playback: playback, controller: controller, generation: controller.transportGeneration,
+                    active: scenePhase == .active, settings: controller.vrSettings, audioDelay: controller.audioDelay,
+                    caption: worldSubtitle)
+                    .id(controller.transportGeneration)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if controller.isExternalPlayback {
                 MPVPlaybackSurface(controller: controller, active: scenePhase == .active,
                                    generation: controller.transportGeneration, settings: controller.vrSettings,
                                    resetGeneration: controller.resetGeneration)
@@ -26,15 +32,14 @@ struct PlaybackSurface: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !controller.isExternalPlayback, controller.showsPanoramaSurface {
+            if !controller.isExternalPlayback, !controller.hasDirectMetalPlayback, controller.showsPanoramaSurface {
                 MetalPlaybackView(controller: controller, active: scenePhase == .active,
                                   output: controller.videoOutput,
                                   settings: controller.vrSettings,
                                   wantsEDR: controller.wantsEDR, resetGeneration: controller.resetGeneration,
                                   outputGeneration: controller.videoOutputGeneration,
                                   mediaGeneration: controller.transportGeneration,
-                                  worldSubtitle: drawsWorldSubtitle
-                                    ? (controller.displayedSubtitleText, controller.subtitles.preferences) : nil)
+                                  worldSubtitle: worldSubtitle)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -43,6 +48,10 @@ struct PlaybackSurface: View {
     private var drawsWorldSubtitle: Bool {
         controller.vrSettings.projection != .flat && controller.vrSettings.display != .headset
             && controller.subtitles.preferences.presentation == .world
+    }
+
+    private var worldSubtitle: (String, SubtitlePreferences, Bool)? {
+        drawsWorldSubtitle ? (controller.displayedSubtitleText, controller.subtitles.preferences, controller.displayedSubtitleIsItalic) : nil
     }
 }
 
@@ -118,7 +127,7 @@ private struct MetalPlaybackView: UIViewRepresentable {
     let resetGeneration: Int
     let outputGeneration: Int
     let mediaGeneration: Int
-    let worldSubtitle: (String, SubtitlePreferences)?
+    let worldSubtitle: (String, SubtitlePreferences, Bool)?
 
     func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
 

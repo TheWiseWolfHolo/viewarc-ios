@@ -88,18 +88,28 @@ struct PlayerAirPlayPicker: UIViewRepresentable {
 final class PlayerPictureInPicture: NSObject, AVPictureInPictureControllerDelegate {
     private weak var layer: AVPlayerLayer?
     private var controller: AVPictureInPictureController?
+    private var possibilityObservation: NSKeyValueObservation?
     var isPossible: Bool { controller?.isPictureInPicturePossible == true }
     var isActive: Bool { controller?.isPictureInPictureActive == true }
     var onActiveChanged: ((Bool) -> Void)?
+    var onPossibleChanged: ((Bool) -> Void)?
 
     func attach(_ layer: AVPlayerLayer?) {
         guard layer !== self.layer else { return }
         let wasActive = isActive
+        possibilityObservation = nil
         controller?.delegate = nil
         if wasActive { controller?.stopPictureInPicture() }
         self.layer = layer
         controller = layer.flatMap { AVPictureInPictureController(playerLayer: $0) }
         controller?.delegate = self
+        possibilityObservation = controller?.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                onPossibleChanged?(isPossible)
+            }
+        }
+        onPossibleChanged?(isPossible)
         if wasActive { onActiveChanged?(false) }
     }
 

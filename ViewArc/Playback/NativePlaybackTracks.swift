@@ -105,6 +105,19 @@ struct NativePlaybackTracks {
         return PlaybackTrackSelection(audioStreamIndex: actualAudio, subtitleStreamIndex: actualSubtitle)
     }
 
+    func restore(_ selection: PlaybackTrackSelection, on item: AVPlayerItem, route: PlaybackRoute) {
+        if route.mode == .directPlay, let index = selection.audioStreamIndex, let audioGroup,
+           let choice = audio.first(where: { $0.serverIndex == index }) {
+            item.select(choice.option, in: audioGroup)
+        }
+        guard route.subtitleDelivery != .burned, let index = selection.subtitleStreamIndex, let subtitleGroup else { return }
+        if index < 0, subtitleGroup.allowsEmptySelection {
+            item.select(nil, in: subtitleGroup)
+        } else if let choice = subtitles.first(where: { $0.serverIndex == index }) {
+            item.select(choice.option, in: subtitleGroup)
+        }
+    }
+
     func selectAudio(_ id: String, on item: AVPlayerItem) {
         guard let audioGroup, let choice = audio.first(where: { $0.appTrack.id == id }) else { return }
         item.select(choice.option, in: audioGroup)

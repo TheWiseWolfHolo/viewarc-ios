@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ViewArcCore
 
 @MainActor
@@ -56,6 +57,7 @@ struct DirectoryView: View {
             .filter { $0 }.count
     }
     private var hasFilters: Bool { filter != MediaFilter() || vrOnly }
+    private var pageInset: CGFloat { UIDevice.current.userInterfaceIdiom == .pad ? 24 : 16 }
     private var hasMore: Bool { offsets.contains(where: { $0 != nil }) }
     private var displayedItems: [MediaItem] {
         guard loadedContext == context else { return [] }
@@ -72,7 +74,6 @@ struct DirectoryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "搜索媒体")
             .safeAreaInset(edge: .top, spacing: 0) { if folder != nil { filters } }
-            .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
             .navigationDestination(isPresented: $showingPeople) {
                 PeopleDirectoryView(model: model, account: account, initialLibrary: folder)
             }
@@ -145,8 +146,10 @@ struct DirectoryView: View {
                     filter.recursive = filter.recursive == true ? nil : true
                 }
                 advancedMenu
-            }.padding(.horizontal, 16)
+            }.scrollTargetLayout()
         }
+        .contentMargins(.horizontal, pageInset, for: .scrollContent)
+        .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
         .scrollIndicators(.hidden).background(.ultraThinMaterial)
     }
 
@@ -175,7 +178,9 @@ struct DirectoryView: View {
             }
         } label: {
             Label(advancedCount == 0 ? "更多筛选" : "更多筛选 · \(advancedCount)", systemImage: "slider.horizontal.3")
-                .font(.subheadline).padding(.horizontal, 9).frame(minHeight: 44)
+                .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(height: 30)
+                .background(advancedCount == 0 ? ArcTheme.surfacePill : ArcTheme.surfacePillSelected, in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
                 .foregroundStyle(advancedCount == 0 ? ArcTheme.textSecondary : ArcTheme.accent)
         }
     }
@@ -192,7 +197,7 @@ struct DirectoryView: View {
             if !media.isEmpty { itemGrid(media, isFolder: false) }
             nextPage
         }
-        .contentMargins(.horizontal, 16).safeAreaPadding(.bottom, 16)
+        .contentMargins(.horizontal, pageInset).safeAreaPadding(.bottom, 16)
         .refreshable { await reload(force: true) }
     }
 
@@ -259,9 +264,19 @@ struct DirectoryView: View {
 
     private func reload(force: Bool) async {
         let requested = context
-        guard model.isCurrent(account), folder != nil || !requested.query.isEmpty else { return }
+        guard model.isCurrent(account) else { return }
         let id = UUID()
         generation = id
+        if folder == nil && requested.query.isEmpty {
+            items = []
+            offsets = []
+            totalCount = nil
+            invalidItemCount = 0
+            loadedContext = requested
+            issue = nil
+            loading = false
+            return
+        }
         let cached = requested.vrOnly ? nil : model.catalogCache.directory(
             for: account.profile, parentID: folder?.id, query: requested.query, sort: requested.sort, filter: requested.filter
         )

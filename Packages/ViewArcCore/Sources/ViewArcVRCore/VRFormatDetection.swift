@@ -5,6 +5,7 @@ public enum VRProjection: String, CaseIterable, Codable, Identifiable, Sendable 
 
     public var id: Self { self }
     public var isEquirectangular: Bool { self == .vr180 || self == .vr360 }
+    public var isFisheye: Bool { circularFieldOfView != nil }
 
     public var circularFieldOfView: Double? {
         switch self {
@@ -32,6 +33,8 @@ public struct VRFormatDetection: Equatable, Sendable {
     public private(set) var stereo: VRStereoLayout = .mono
     public private(set) var packing: StereoPacking = .automatic
     public private(set) var eyeSwap = false
+    public private(set) var explicitMono = false
+    public private(set) var fisheyeLens: VRFisheyeLensProfile?
     public let unsupportedProjection: Bool
 
     private init(unsupportedProjection: Bool = false) {
@@ -50,9 +53,15 @@ public struct VRFormatDetection: Equatable, Sendable {
         let labels = VRNameHints(names: tags)
         let context = VRNameHints(names: contextNames + Array(components.dropLast()))
         let taggedAngles = labels.explicitAngles
-        let special = labels.specialProjection ?? (taggedAngles.isEmpty ? names.specialProjection : nil)
-        guard special != nil || taggedAngles.contains(.vr180) || (!names.unsupportedProjection && !labels.unsupportedProjection) else {
-            return Self(unsupportedProjection: true)
+        let explicitMono = names.explicitMono || labels.explicitMono
+        let sourceLens = names.fisheyeLens ?? (names.explicitAngles.isEmpty && !names.equirectangular ? context.fisheyeLens : nil)
+        let fisheyeLens = labels.fisheyeLens ?? (labels.equirectangular || labels.specialProjection != nil ? nil : sourceLens)
+        let special = fisheyeLens?.projection ?? labels.specialProjection
+            ?? (taggedAngles.isEmpty && !labels.equirectangular ? names.specialProjection : nil)
+        guard special != nil || labels.equirectangular || (!names.unsupportedProjection && !labels.unsupportedProjection) else {
+            var settings = Self(unsupportedProjection: true)
+            settings.explicitMono = explicitMono
+            return settings
         }
         let aspect: Double? = if let width, let height, width > 0, height > 0 {
             Double(width) / Double(height)
@@ -66,7 +75,9 @@ public struct VRFormatDetection: Equatable, Sendable {
         let jellyfinStereo = StereoHint.jellyfin(video3DFormat)
         var stereo = jellyfinStereo ?? labels.explicitStereo ?? names.explicitStereo
         if stereo == nil, let directional = names.compoundStereo { stereo = directional }
-        if stereo == nil, special?.circularFieldOfView != nil, names.hasDualFisheye {
+        if stereo == nil, fisheyeLens != nil,
+           fisheyeLens?.isDualLens == true || names.hasDualFisheye || labels.hasDualFisheye || context.hasDualFisheye
+            || (aspect.map { $0 >= 1.55 } ?? false) {
             stereo = StereoHint(layout: .sideBySide, packing: .full)
         }
         let hints = labels.hasWeakStereoEvidence ? labels : names
@@ -86,9 +97,12 @@ public struct VRFormatDetection: Equatable, Sendable {
             }
         }
         var settings = Self()
+        settings.explicitMono = explicitMono
+        settings.fisheyeLens = fisheyeLens
+        if explicitMono { stereo = nil }
         settings.stereo = stereo?.layout ?? .mono
         settings.packing = stereo?.packing ?? .automatic
-        settings.eyeSwap = stereo?.reversed == true || labels.eyeSwap || names.eyeSwap
+        settings.eyeSwap = !explicitMono && (stereo?.reversed == true || labels.eyeSwap || names.eyeSwap || fisheyeLens?.swapsEyes == true)
         if let special {
             settings.projection = special
         } else if angles.count == 1 {
@@ -150,10 +164,11 @@ private struct VRNameHints {
     private static let equirect = ["equirect", "equirectangular", "equirecticular", "equi"]
     private static let panorama = ["vr", "pano", "panorama", "spherical"] + equirect
     private static let angles = ["180", "360"]
-    private static let side = ["sbs", "sidebyside", "lr", "rl", "sbs2l", "sbs2r"]
-    private static let vertical = ["tb", "tab", "ou", "topbottom", "topandbottom", "overunder", "overandunder", "ab2l", "ab2r"]
+    private static let side = ["sbs", "sidebyside", "lr", "rl", "sbs2l", "sbs2r", "lrf", "rlf"]
+    private static let vertical = ["tb", "tab", "ou", "topbottom", "topandbottom", "overunder", "overandunder", "ab2l", "ab2r",
+                                   "bt", "bottomtop", "bottomtotop", "tbf", "btf"]
     private static let shortHalf: Set<String> = ["hsbs", "htb", "htab", "hou"]
-    private static let shortFull: Set<String> = ["fsbs", "ftb", "ftab", "fou"]
+    private static let shortFull: Set<String> = ["fsbs", "ftb", "ftab", "fou", "lrf", "rlf", "tbf", "btf"]
     private static let unsupported = ["fisheye", "dualfisheye", "cubemap", "eac", "equiangularcubemap"]
     private let terms: Set<String>
     private let hasChinesePanorama: Bool
@@ -166,6 +181,14 @@ private struct VRNameHints {
             for angle in Self.angles where hint.range(of: #"(?<![a-z0-9])"# + angle + #"\s*°(?![cf]\b)"#,
                                                       options: .regularExpression) != nil {
                 terms.insert(angle + "deg")
+            }
+            for angle in ["180", "190", "200", "220"] {
+                let degrees = #"(?<![a-z0-9])"# + angle + #"\s*[°度]"#
+                let fish = #"(?:双|雙)?[鱼魚]眼"#
+                let gap = #"[\s_\-\(\)\[\]]*"#
+                if hint.range(of: degrees + gap + fish + "|" + fish + gap + degrees, options: .regularExpression) != nil {
+                    terms.insert("fisheye" + angle)
+                }
             }
             var words = hint.split { $0.asciiValue == nil || (!$0.isLetter && !$0.isNumber) }.map(String.init)
             let units: Set<String> = ["p", "fps", "hz"]
@@ -207,16 +230,30 @@ private struct VRNameHints {
     var specialProjection: VRProjection? {
         if !terms.isDisjoint(with: ["eac", "equiangularcubemap"]) { return .eac360 }
         if terms.contains("cubemap") { return .cubemap3x2 }
-        if !terms.isDisjoint(with: ["mkx220", "vrca220", "fisheye220", "220fisheye"]) { return .fisheye220 }
-        if !terms.isDisjoint(with: ["mkx200", "fisheye200", "200fisheye"]) { return .fisheye200 }
-        if !terms.isDisjoint(with: ["rf52", "fisheye190", "190fisheye"]) { return .fisheye190 }
-        if !terms.isDisjoint(with: ["f180", "fisheye180", "180fisheye", "vr180fisheyesbs", "vr180fisheyetb"]) ||
-            (terms.contains("fisheye") && explicitAngles.contains(.vr180)) { return .fisheye180 }
+        return fisheyeLens?.projection
+    }
+
+    var fisheyeLens: VRFisheyeLensProfile? {
+        if terms.contains("rf52raw") { return .rf52Raw }
+        if terms.contains("rf52") { return .rf52 }
+        if terms.contains("mkx200") { return .mkx200 }
+        if !terms.isDisjoint(with: ["mkx220", "mkx22"]) { return .mkx220 }
+        if terms.contains("vrca220") { return .vrca220 }
+        if !terms.isDisjoint(with: ["fisheye220", "220fisheye"]) { return .fisheye220 }
+        if !terms.isDisjoint(with: ["fisheye200", "200fisheye"]) { return .fisheye200 }
+        if !terms.isDisjoint(with: ["fisheye190", "190fisheye"]) { return .fisheye190 }
+        if !terms.isDisjoint(with: ["f180", "180f", "fisheye180", "180fisheye", "vr180fisheyesbs", "vr180fisheyetb"]) {
+            return .fisheye180
+        }
+        if hasDualFisheye || (terms.contains("fisheye") && (explicitAngles.contains(.vr180) || explicitStereo != nil)) {
+            return .fisheye180
+        }
         return nil
     }
 
     var hasDualFisheye: Bool { terms.contains("dualfisheye") }
-    var eyeSwap: Bool { !terms.isDisjoint(with: ["rl", "sbs2r", "ab2r", "righttoleft"]) }
+    var explicitMono: Bool { !terms.isDisjoint(with: ["2d", "mono"]) }
+    var eyeSwap: Bool { !terms.isDisjoint(with: ["rl", "rlf", "sbs2r", "ab2r", "righttoleft", "bt", "btf", "bottomtop", "bottomtotop"]) }
 
     var equirectangular: Bool { !terms.isDisjoint(with: Self.equirect) }
 

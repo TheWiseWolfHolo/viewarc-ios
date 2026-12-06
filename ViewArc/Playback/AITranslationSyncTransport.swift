@@ -35,10 +35,26 @@ enum AITranslationSyncFailure: LocalizedError, Sendable {
 
 actor AITranslationSyncTransport {
     private let s3 = AITranslationS3Transport()
+    private let fileQueue = DispatchQueue(label: "app.viewarc.ai-profile-files", qos: .utility)
 
     struct Remote: Sendable {
         let data: Data
         let eTag: String?
+    }
+
+    private final class FileCoordination: @unchecked Sendable {
+        let coordinator = NSFileCoordinator()
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.withLock { cancelled = true }
+            coordinator.cancel()
+        }
+
+        func checkCancellation() throws {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+        }
     }
 
     private struct Login: Codable, Sendable {
@@ -110,17 +126,17 @@ actor AITranslationSyncTransport {
         try await s3.saveCredentials(accessKeyID: accessKeyID, secretAccessKey: secretAccessKey, sessionToken: sessionToken, for: location)
     }
 
-    func read(_ destination: AITranslationSyncDestination) async throws -> Remote? {
+    func read(_ destination: AITranslationSyncDestination) async throws -> (remote: Remote?, refreshed: AITranslationSyncDestination?) {
         switch destination {
         case .files(let bookmark):
-            return try withFile(bookmark) { file in
-                try coordinatedRead(file).map { Remote(data: $0, eTag: nil) }
+            return try await withFile(bookmark) { file, request in
+                try Self.coordinatedRead(file, request: request).map { Remote(data: $0, eTag: nil) }
             }
         case .webDAV(let url):
             let request = try webDAVRequest("GET", url: url)
             let (bytes, response) = try await response(to: request)
             defer { bytes.task.cancel() }
-            if response.statusCode == 404 { return nil }
+            if response.statusCode == 404 { return (nil, nil) }
             guard response.statusCode == 200 else { throw AITranslationSyncFailure.http(response.statusCode) }
             guard response.expectedContentLength <= Int64(AITranslationProfile.maximumBytes) else {
                 throw AITranslationSyncFailure.tooLarge
@@ -134,30 +150,34 @@ actor AITranslationSyncTransport {
             } catch let error as AITranslationSyncFailure { throw error }
             catch { try Task.checkCancellation(); throw AITranslationSyncFailure.network }
             let eTag = response.value(forHTTPHeaderField: "ETag").flatMap(Self.strongETag)
-            return Remote(data: data, eTag: eTag)
+            return (Remote(data: data, eTag: eTag), nil)
         case .s3(let location):
-            return try await s3.read(location)
+            return (try await s3.read(location), nil)
         }
     }
 
-    func write(_ data: Data, to destination: AITranslationSyncDestination, replacing previous: Remote?) async throws {
+    func write(_ data: Data, to destination: AITranslationSyncDestination, replacing previous: Remote?) async throws -> AITranslationSyncDestination? {
         try Task.checkCancellation()
         switch destination {
         case .files(let bookmark):
-            try withFile(bookmark) { file in
+            let (_, refreshed) = try await withFile(bookmark) { file, request in
                 var fileError: NSError?
                 var result: Result<Void, Error>?
-                NSFileCoordinator().coordinate(writingItemAt: file, options: .forReplacing, error: &fileError) { coordinated in
+                request.coordinator.coordinate(writingItemAt: file, options: .forReplacing, error: &fileError) { coordinated in
                     result = Result {
+                        try request.checkCancellation()
                         if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: coordinated), !conflicts.isEmpty {
                             throw AITranslationSyncFailure.fileConflict
                         }
                         guard try Self.readFile(coordinated) == previous?.data else { throw AITranslationSyncFailure.changed }
+                        try request.checkCancellation()
                         try data.write(to: coordinated, options: .atomic)
                     }
                 }
-                let _: Void = try resultOrThrow(result, fileError: fileError)
+                try request.checkCancellation()
+                let _: Void = try Self.resultOrThrow(result, fileError: fileError)
             }
+            return refreshed
         case .webDAV(let url):
             var request = try webDAVRequest("PUT", url: url)
             request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -172,27 +192,31 @@ actor AITranslationSyncTransport {
             defer { bytes.task.cancel() }
             if response.statusCode == 412 { throw AITranslationSyncFailure.changed }
             guard [200, 201, 204].contains(response.statusCode) else { throw AITranslationSyncFailure.http(response.statusCode) }
+            return nil
         case .s3(let location):
             try await s3.write(data, to: location, replacing: previous)
+            return nil
         }
     }
 
-    private func coordinatedRead(_ file: URL) throws -> Data? {
+    private static func coordinatedRead(_ file: URL, request: FileCoordination) throws -> Data? {
         var fileError: NSError?
         var result: Result<Data?, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &fileError) { coordinated in
+        request.coordinator.coordinate(readingItemAt: file, options: [], error: &fileError) { coordinated in
             result = Result {
+                try request.checkCancellation()
                 if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: coordinated), !conflicts.isEmpty {
                     throw AITranslationSyncFailure.fileConflict
                 }
                 return try Self.readFile(coordinated)
             }
         }
+        try request.checkCancellation()
         if result == nil, let fileError, Self.isMissing(fileError) { return nil }
         return try resultOrThrow(result, fileError: fileError)
     }
 
-    private func resultOrThrow<T>(_ result: Result<T, Error>?, fileError: NSError?) throws -> T {
+    private static func resultOrThrow<T>(_ result: Result<T, Error>?, fileError: NSError?) throws -> T {
         guard fileError == nil, let result else { throw AITranslationSyncFailure.folder }
         do { return try result.get() }
         catch let error as AITranslationSyncFailure { throw error }
@@ -216,12 +240,33 @@ actor AITranslationSyncTransport {
             [CocoaError.Code.fileNoSuchFile.rawValue, CocoaError.Code.fileReadNoSuchFile.rawValue].contains(error.code)
     }
 
-    private func withFile<T>(_ bookmark: Data, _ operation: (URL) throws -> T) throws -> T {
-        var stale = false
-        guard let directory = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
-              !stale, directory.startAccessingSecurityScopedResource() else { throw AITranslationSyncFailure.folder }
-        defer { directory.stopAccessingSecurityScopedResource() }
-        return try operation(directory.appending(path: AITranslationSyncDestination.filename))
+    private func withFile<T: Sendable>(_ bookmark: Data, _ operation: @escaping @Sendable (URL, FileCoordination) throws -> T)
+        async throws -> (T, AITranslationSyncDestination?) {
+        let request = FileCoordination()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                fileQueue.async {
+                    continuation.resume(with: Result {
+                        try request.checkCancellation()
+                        var stale = false
+                        guard let directory = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil,
+                                                       bookmarkDataIsStale: &stale),
+                              directory.startAccessingSecurityScopedResource() else { throw AITranslationSyncFailure.folder }
+                        defer { directory.stopAccessingSecurityScopedResource() }
+                        var refreshed: AITranslationSyncDestination?
+                        if stale {
+                            guard let data = try? directory.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil,
+                                                                         relativeTo: nil) else { throw AITranslationSyncFailure.folder }
+                            refreshed = .files(bookmark: data)
+                        }
+                        try request.checkCancellation()
+                        return (try operation(directory.appending(path: AITranslationSyncDestination.filename), request), refreshed)
+                    })
+                }
+            }
+        } onCancel: {
+            request.cancel()
+        }
     }
 
     private func webDAVRequest(_ method: String, url: URL) throws -> URLRequest {
@@ -270,11 +315,11 @@ actor AITranslationSyncTransport {
             guard status == errSecSuccess || status == errSecItemNotFound else { throw AITranslationSyncFailure.keychain }
             return
         }
-        let updates: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(login)]
+        let updates: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(login),
+                                      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         var status = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
         if status == errSecItemNotFound {
-            var attributes = query.merging(updates) { _, new in new }
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let attributes = query.merging(updates) { _, new in new }
             status = SecItemAdd(attributes as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw AITranslationSyncFailure.keychain }

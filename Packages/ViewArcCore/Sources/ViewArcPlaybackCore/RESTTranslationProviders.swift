@@ -173,7 +173,8 @@ private enum OpenAITranslationChat {
                         options: TranslationRequestOptions, retries: Int) async throws -> String {
         let url = try endpoint.restURL(version: "v1", resource: "chat/completions")
         let messages: [[String: Any]] = [["role": "system", "content": prompt], ["role": "user", "content": content]]
-        var payload: [String: Any] = ["model": endpoint.model, "messages": messages, "stream": false, "store": false]
+        var payload: [String: Any] = ["model": endpoint.model, "messages": messages, "stream": false]
+        if url.host?.lowercased() == "api.openai.com" { payload["store"] = false }
         if audioInput {
             payload["modalities"] = ["text"]
         } else {
@@ -223,12 +224,38 @@ private enum TranslationOutput {
         let response = output.trimmingCharacters(in: .whitespacesAndNewlines)
         let lines = response.components(separatedBy: .newlines)
         let text: String
-        if (lines.first == "```json" || lines.first == "```"), lines.last == "```", lines.count >= 3 {
+        let first = lines.first?.trimmingCharacters(in: .whitespaces).lowercased()
+        if (first == "```json" || first == "```"), lines.last?.trimmingCharacters(in: .whitespaces) == "```", lines.count >= 3 {
             text = lines.dropFirst().dropLast().joined(separator: "\n")
         } else {
             text = response
         }
-        return try decode(T.self, data: Data(text.utf8))
+        if let value = try? decode(T.self, data: Data(text.utf8)) { return value }
+
+        var start: String.Index?
+        var depth = 0
+        var quoted = false
+        var escaped = false
+        for index in text.indices {
+            let character = text[index]
+            if quoted {
+                if escaped { escaped = false }
+                else if character == "\\" { escaped = true }
+                else if character == "\"" { quoted = false }
+            } else if character == "{" {
+                if depth == 0 { start = index }
+                depth += 1
+            } else if depth > 0 {
+                if character == "\"" { quoted = true }
+                if character == "}" {
+                    depth -= 1
+                    if depth == 0, let start, let value = try? decode(T.self, data: Data(text[start...index].utf8)) {
+                        return value
+                    }
+                }
+            }
+        }
+        throw LiveTranslationError.invalidResponse
     }
 }
 

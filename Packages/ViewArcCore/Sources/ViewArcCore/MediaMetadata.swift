@@ -5,10 +5,11 @@ public struct UserItemData: Decodable, Hashable, Sendable {
     public let played: Bool?
     public let positionTicks: Int64?
     public let unplayedItemCount: Int?
+    public let lastPlayedDate: String?
 
     private enum CodingKeys: String, CodingKey {
         case isFavorite = "IsFavorite", played = "Played", positionTicks = "PlaybackPositionTicks"
-        case unplayedItemCount = "UnplayedItemCount"
+        case unplayedItemCount = "UnplayedItemCount", lastPlayedDate = "LastPlayedDate"
     }
 }
 

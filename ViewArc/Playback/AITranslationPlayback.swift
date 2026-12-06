@@ -148,7 +148,7 @@ final class AITranslationPlayback {
                 await session.setPaused(!playing, revision: revision)
             }
         }
-        extractor?.updatePlaybackTime(self.position)
+        extractor?.updatePlaybackTime(self.position, playing: playing)
         if playing, let waiter = playbackWaiter {
             playbackWaiter = nil
             waiter.continuation.resume()
@@ -186,6 +186,8 @@ final class AITranslationPlayback {
         status = AITranslationCue.active(in: retained, at: self.position) == nil ? .buffering : .cacheHit
         updateCaption()
         let generation = generation
+        preferences = AITranslationPreferences.load()
+        preferences.mode = mode
         let settings = preferences
         let cleanup = cleanup
         worker = Task { [weak self] in
@@ -233,12 +235,31 @@ final class AITranslationPlayback {
             let audio = AudioLookaheadExtractor(cache: input.cache, audioStreamIndex: input.audioStreamIndex,
                                                 startTime: offset, generation: requestGeneration, lookaheadSeconds: settings.mode.lookahead)
             extractor = audio
-            defer { audio.close() }
-            audio.updatePlaybackTime(self.position)
+            defer {
+                audio.close()
+                if self.generation == generation { extractor = nil }
+            }
+            audio.updatePlaybackTime(self.position, playing: playing)
+            var delay = 250
+            var statusBeforeDelay: Status?
             while isCurrent(generation) {
                 try await waitForPlayback(generation)
-                guard let chunk = try await audio.next() else { break }
+                let chunk: AudioLookaheadChunk
+                do {
+                    guard let next = try await audio.next() else { break }
+                    chunk = next
+                    delay = 250
+                } catch RelayByteCache.Failure.awaitingBytes {
+                    guard isCurrent(generation), status != .unavailable, status != .degraded else { return }
+                    if statusBeforeDelay == nil { statusBeforeDelay = status }
+                    status = .buffering
+                    try await Task.sleep(for: .milliseconds(delay))
+                    delay = min(2_000, delay * 2)
+                    continue
+                }
                 guard isCurrent(generation), chunk.generation == requestGeneration else { return }
+                if status == .buffering, let statusBeforeDelay { status = statusBeforeDelay }
+                statusBeforeDelay = nil
                 try await waitForPlayback(generation)
                 await job.append(pcm: chunk.pcm, startTime: chunk.startPTS, generation: requestGeneration)
             }
@@ -265,7 +286,6 @@ final class AITranslationPlayback {
                 if let session { await session.stop() }
             }
         }
-        if self.generation == generation { extractor = nil }
     }
 
     private func consume(_ event: AITranslationSessionEvent, from job: AITranslationSessionCoordinator, generation: UInt64) async {
@@ -335,6 +355,7 @@ final class AITranslationPlayback {
         case .drained: rampGain(to: 1)
         case .unavailable:
             audioAvailable = false
+            dubbing = false
             issue = "配音输出暂不可用，字幕可继续显示。"
             stopDubbingOutput()
         }

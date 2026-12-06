@@ -60,18 +60,23 @@ enum PlaybackEngineSuspension: Equatable {
 }
 
 enum PlaybackEngineSelection {
-    static func prefersNative(route: PlaybackRoute, settings: VRSettings) -> Bool {
-        guard route.mode == .directPlay else { return true }
+    enum Engine: Equatable { case avPlayer, directMetal, mpv }
+
+    static func engine(for route: PlaybackRoute, settings: VRSettings, subtitles: SubtitlePreferences) -> Engine {
+        guard route.mode == .directPlay else { return .avPlayer }
         let source = route.source
-        guard let video = source.videoStream else { return false }
         let audioIndex = route.audioStreamIndex ?? source.defaultAudioStreamIndex
         let audio = source.audioStreams.first(where: { $0.index == audioIndex }) ?? source.audioStreams.first
         let subtitleIndex = route.subtitleStreamIndex ?? source.defaultSubtitleStreamIndex
         let subtitle = source.subtitleStreams.first(where: { $0.index == subtitleIndex })
-        return supportsNativeDirect(container: source.container, videoCodec: video.codec, videoTag: video.codecTag,
-                                    audioCodec: audio.map { $0.codec ?? "" },
-                                    requiresSubtitleRendering: subtitle.map { !$0.isTextSubtitleStream || SubtitlePreferences.needsMPV($0.codec) } ?? false,
-                                    projectionEnabled: settings.usesMetal)
+        if let subtitle, !subtitle.isTextSubtitleStream || subtitles.usesNativePresentation(codec: subtitle.codec, headset: settings.display == .headset) {
+            return .mpv
+        }
+        if let video = source.videoStream,
+           supportsNativeDirect(container: source.container, videoCodec: video.codec, videoTag: video.codecTag,
+                               audioCodec: audio.map { $0.codec ?? "" }, requiresSubtitleRendering: false,
+                               projectionEnabled: settings.usesMetal) { return .avPlayer }
+        return source.videoStream == nil && !settings.usesMetal ? .mpv : .directMetal
     }
 
     static func supportsNativeDirect(container: String?, videoCodec: String?, videoTag: String?, audioCodec: String?,

@@ -38,6 +38,12 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
             return stopped
         }
 
+        var playbackTime: Double {
+            condition.lock()
+            defer { condition.unlock() }
+            return position
+        }
+
         func update(_ position: Double) {
             guard position.isFinite else { return }
             condition.lock()
@@ -118,18 +124,18 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
     private let worker = DispatchQueue(label: "app.viewarc.audio-lookahead", qos: .utility)
     private let io: CacheIO
     private let streamIndex: Int32
-    private let startTime: Double
     private let generation: UInt64
     private var decoder: Decoder?
     private var pending: BufferedAudio?
     private var ended = false
     private var nextDecodeTime: Double
+    private var restartTime: Double
 
     init(cache: RelayByteCache, audioStreamIndex: Int?, startTime: Double, generation: UInt64, lookaheadSeconds: Double) {
         let position = startTime.isFinite ? max(0, startTime) : 0
         io = CacheIO(reader: cache.makeReader(), window: Window(position: position, lookahead: lookaheadSeconds))
         streamIndex = audioStreamIndex.map { $0 >= 0 ? Int32(exactly: $0) ?? .max : .max } ?? -1
-        self.startTime = position
+        restartTime = position
         self.generation = generation
         nextDecodeTime = position
     }
@@ -140,7 +146,10 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
         if let decoder { worker.async { withExtendedLifetime(decoder) {} } }
     }
 
-    func updatePlaybackTime(_ seconds: Double) { io.window.update(seconds) }
+    func updatePlaybackTime(_ seconds: Double, playing: Bool) {
+        io.window.update(seconds)
+        io.reader.setPlaybackActive(playing)
+    }
 
     func close() {
         guard io.window.stop() else { return }
@@ -157,6 +166,12 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
                 worker.async { [self] in
                     do {
                         continuation.resume(returning: try readChunk())
+                    } catch RelayByteCache.Failure.awaitingBytes {
+                        pending = nil
+                        decoder = nil
+                        restartTime = max(restartTime, io.window.playbackTime)
+                        nextDecodeTime = restartTime
+                        continuation.resume(throwing: RelayByteCache.Failure.awaitingBytes)
                     } catch {
                         pending = nil
                         decoder = nil
@@ -180,9 +195,11 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
             Unmanaged<CacheIO>.fromOpaque(context).takeUnretainedValue().reader.fileLength ?? -1
         }, { context in
             Unmanaged<CacheIO>.fromOpaque(context).takeUnretainedValue().window.isStopped ? 1 : 0
-        }, streamIndex, startTime, &code)
+        }, streamIndex, restartTime, &code)
         guard let handle else { try throwFailure(code) }
-        return Decoder(handle: handle, io: io)
+        let decoder = Decoder(handle: handle, io: io)
+        if io.lastFailure != nil { try throwFailure(code) }
+        return decoder
     }
 
     private func readAudioFrame() throws -> BufferedAudio? {
@@ -193,7 +210,7 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
         var time = 0.0
         let size = VAAudioLookaheadRead(decoder.handle, &bytes, &time)
         if io.window.isStopped { throw CancellationError() }
-        if size < 0 || (size == 0 && io.lastFailure != nil) { try throwFailure(size) }
+        if size < 0 || io.lastFailure != nil { try throwFailure(size) }
         if size == 0 { return nil }
         guard let bytes, size.isMultiple(of: 2), time.isFinite else { try throwFailure(-1) }
         return BufferedAudio(bytes: Data(bytes: bytes, count: Int(size)), start: time)
@@ -218,9 +235,9 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
                     io.reader.close()
                     break
                 }
-                let preroll = ((startTime - frame.start) * Self.rate).rounded(.up)
+                let preroll = ((restartTime - frame.start) * Self.rate - 0.001).rounded(.up)
                 frame.consumedSamples = Int(min(Double(frame.bytes.count / 2), max(0, preroll)))
-                nextDecodeTime = max(startTime, frame.start + Double(frame.bytes.count / 2) / Self.rate)
+                nextDecodeTime = max(restartTime, frame.start + Double(frame.bytes.count / 2) / Self.rate)
                 if frame.remainingSamples > 0 { pending = frame }
             }
             guard var frame = pending else { continue }
@@ -235,6 +252,8 @@ final class AudioLookaheadExtractor: @unchecked Sendable {
             pending = frame.remainingSamples == 0 ? nil : frame
         }
         guard let firstTime else { return nil }
-        return AudioLookaheadChunk(pcm: output, startPTS: firstTime, duration: Double(output.count / 2) / Self.rate, generation: generation)
+        let duration = Double(output.count / 2) / Self.rate
+        restartTime = firstTime + duration
+        return AudioLookaheadChunk(pcm: output, startPTS: firstTime, duration: duration, generation: generation)
     }
 }

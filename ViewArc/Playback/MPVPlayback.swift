@@ -207,6 +207,7 @@ final class MPVPlayback {
     private var wideDisplay: Bool
     private var audioOnly = false
     private var subtitleAddReplies: Set<UInt64> = []
+    private var pendingSubtitleError: Int32?
     private var sidecarStreamIDs: [String: Int] = [:]
 
     private var handle: OpaquePointer { client.handle }
@@ -345,9 +346,17 @@ final class MPVPlayback {
             pendingSurfaceSize = nil
             return
         }
-        // UPDATE_VO seeks back to the current position. Keep it separate from a user seek.
         guard state.loaded, !state.ended, state.errorCode == nil,
-              state.videoConfigured, state.canSeek, !engineSeeking, !seekState.pending else { return }
+              state.videoConfigured else { return }
+        if !state.canSeek {
+            pendingSurfaceSize = nil
+            surfaceSize = size
+            client.layer.setViewportDrawableSize(size)
+            lastProjection = nil
+            return
+        }
+        // UPDATE_VO seeks back to the current position. Keep it separate from a user seek.
+        guard !engineSeeking, !seekState.pending else { return }
         pendingSurfaceSize = nil
         client.layer.setViewportDrawableSize(size)
         // MPVKit's MoltenVK context reads drawableSize during VO reconfiguration. An
@@ -485,7 +494,11 @@ final class MPVPlayback {
         commandID += 1
         let result = command(["sub-add", path, "select"], reply: commandID)
         if result >= 0 { subtitleAddReplies.insert(commandID) }
-        else { state.subtitleError = result }
+        else {
+            sidecarStreamIDs.removeValue(forKey: path)
+            pendingSubtitleError = result
+            wakeSignal.source.add(data: 1)
+        }
     }
 
     func applyRequestedTracks(_ route: PlaybackRoute) -> String? {
@@ -511,7 +524,8 @@ final class MPVPlayback {
     func sample() -> Snapshot {
         state.seekCompleted = false
         state.seekError = nil
-        state.subtitleError = nil
+        state.subtitleError = pendingSubtitleError
+        pendingSubtitleError = nil
         var videoReconfigured = false
         while let pointer = mpv_wait_event(handle, 0) {
             let event = pointer.pointee
@@ -532,7 +546,7 @@ final class MPVPlayback {
                 if event.reply_userdata == 1, event.error < 0 { state.errorCode = event.error }
                 if subtitleAddReplies.remove(event.reply_userdata) != nil {
                     if event.error < 0 { state.subtitleError = event.error }
-                    else { state.subtitleError = nil; tracksChanged = true }
+                    else { tracksChanged = true }
                 }
                 seekState.reply(id: event.reply_userdata, code: event.error)
             case MPV_EVENT_LOG_MESSAGE:

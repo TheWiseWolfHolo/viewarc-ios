@@ -7,21 +7,6 @@ import simd
 
 @MainActor
 final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
-    private struct Uniforms: Equatable {
-        var rotation: SIMD4<Float>
-        var viewportScale: SIMD2<Float>
-        var eyeSize: SIMD2<Float>
-        var eyeOrigin: SIMD2<Float>
-        var projection: UInt32
-        var colorFlags: UInt32
-        var ycbcrLevels: SIMD4<Float>
-        var ycbcrWeights: SIMD4<Float>
-        var geometry: SIMD4<Float>
-        var optics: SIMD4<Float>
-        var layout: SIMD4<UInt32>
-        var appearance: SIMD4<UInt32>
-    }
-
     private struct Plane {
         let metalReference: CVMetalTexture
         let texture: MTLTexture
@@ -35,6 +20,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         let linearP3: Bool
         let transfer: UInt32
         let primaries: UInt32
+        let peakNits: UInt32
+        let chromaFlags: UInt32
         let generation: Int
     }
 
@@ -56,6 +43,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private var mediaGeneration: Int?
     private var extendedRange = false
     private var hasConfiguredColor = false
+    private var displayP3 = false
     private var lastDisplaySupportsEDR: Bool?
     private var hasDisplayedFrame = false
     private var reportedIssue: PanoramaRenderIssue?
@@ -68,9 +56,10 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private var lastSampledTime = CMTime.invalid
     private var playerAdvances = false
     private var viewportFrame: VRStateController.Frame?
-    private var lastUniforms: Uniforms?
+    private var lastUniforms: PanoramaUniforms?
     private var lastSize = CGSize.zero
-    private var worldSubtitle: (text: String, preferences: SubtitlePreferences)?
+    private var lastSubtitleRevision: UInt64 = 0
+    private var worldSubtitle: (text: String, preferences: SubtitlePreferences, italic: Bool)?
 
     init?(device: MTLDevice, onEvent: @escaping @MainActor (PanoramaSurfaceEvent, Int) -> Void) {
         guard let commandQueue = device.makeCommandQueue(),
@@ -103,7 +92,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
 
     func configure(_ view: MTKView, output: AVPlayerItemVideoOutput?, settings: VRSettings,
                    extendedRange: Bool, active: Bool, resetGeneration: Int, outputGeneration: Int,
-                   mediaGeneration: Int, worldSubtitle: (text: String, preferences: SubtitlePreferences)? = nil) {
+                   mediaGeneration: Int, worldSubtitle: (text: String, preferences: SubtitlePreferences, italic: Bool)? = nil) {
         let changedMedia = self.mediaGeneration != mediaGeneration
         if self.output !== output || self.outputGeneration != outputGeneration || changedMedia {
             self.output = output
@@ -127,23 +116,18 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         }
         self.resetGeneration = resetGeneration
         self.settings = settings
-        if self.worldSubtitle?.text != worldSubtitle?.text || self.worldSubtitle?.preferences != worldSubtitle?.preferences {
+        if self.worldSubtitle?.text != worldSubtitle?.text || self.worldSubtitle?.preferences != worldSubtitle?.preferences
+            || self.worldSubtitle?.italic != worldSubtitle?.italic {
             self.worldSubtitle = worldSubtitle
-            if worldSubtitle == nil { worldSubtitles.clear() }
-            lastUniforms = nil
-        }
-        let useEDR = extendedRange && hdrPipeline != nil && hdrPlanarPipeline != nil
-        if self.extendedRange != useEDR || !hasConfiguredColor {
-            self.extendedRange = useEDR
-            hasConfiguredColor = true
-            view.colorPixelFormat = useEDR ? .rgba16Float : .bgra8Unorm
-            if let layer = view.layer as? CAMetalLayer {
-                layer.wantsExtendedDynamicRangeContent = useEDR
-                let space = useEDR ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.sRGB
-                layer.colorspace = CGColorSpace(name: space)
+            if let worldSubtitle {
+                worldSubtitles.prepare(text: worldSubtitle.text, preferences: worldSubtitle.preferences, italic: worldSubtitle.italic)
+            } else {
+                worldSubtitles.clear()
             }
             lastUniforms = nil
         }
+        let useEDR = extendedRange && hdrPipeline != nil && hdrPlanarPipeline != nil
+        updateDisplayColor(for: view, extended: useEDR)
         self.active = active && output != nil
         if !self.active { VRStateController.shared.stop(owner: self) }
         reportDisplayIfChanged(for: view)
@@ -178,6 +162,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { lastUniforms = nil }
 
     func draw(in view: MTKView) {
+        updateDisplayColor(for: view, extended: extendedRange)
         reportDisplayIfChanged(for: view)
         let size = view.drawableSize
         guard size.width > 0, size.height > 0 else { return }
@@ -192,7 +177,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         defer { if !submitted { inFlight.signal() } }
         let freshFrame = updateFrame()
         let uniforms = frame.map { self.uniforms(for: $0, view: view) }
-        guard freshFrame || uniforms != lastUniforms || size != lastSize else { return }
+        let subtitleRevision = worldSubtitles.revision
+        guard freshFrame || uniforms != lastUniforms || size != lastSize || subtitleRevision != lastSubtitleRevision else { return }
         guard let descriptor = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable else {
             lastUniforms = nil
@@ -214,14 +200,13 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             } else {
                 encoder.setRenderPipelineState(extendedRange ? hdrPipeline ?? sdrPipeline : sdrPipeline)
             }
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<PanoramaUniforms>.stride, index: 0)
             encoder.setFragmentTexture(frame.color.texture, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            if let worldSubtitle {
-                worldSubtitles.draw(text: worldSubtitle.text, preferences: worldSubtitle.preferences,
-                                    rotation: uniforms.rotation, aspect: uniforms.geometry.x, tangent: uniforms.geometry.y,
+            if worldSubtitle != nil {
+                worldSubtitles.drawPrepared(rotation: uniforms.rotation, aspect: uniforms.geometry.x, tangent: uniforms.geometry.y,
                                     anchorYaw: viewportFrame?.subtitleAnchorYaw ?? 0, extended: extendedRange,
-                                    colorFormat: view.colorPixelFormat, encoder: encoder)
+                                    colorFormat: view.colorPixelFormat, wideColor: displayP3, encoder: encoder)
             }
         }
         encoder.endEncoding()
@@ -247,6 +232,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         command.commit()
         lastUniforms = uniforms
         lastSize = size
+        lastSubtitleRevision = subtitleRevision
     }
 
     private func updateFrame() -> Bool {
@@ -276,13 +262,14 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         let generation = outputGeneration
         let transfer = colorTransfer(of: pixelBuffer)
         let primaries = colorPrimaries(of: pixelBuffer)
+        let peakNits = transfer == 1 ? PanoramaHDRMetadata.peakNits(of: pixelBuffer) : 0
         switch format {
         case kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf:
             let linear = format == kCVPixelFormatType_64RGBAHalf
             guard let color = makeTexture(from: pixelBuffer, format: linear ? .rgba16Float : .bgra8Unorm,
                                           width: width, height: height, plane: 0) else { return false }
             frame = Frame(pixelBuffer: pixelBuffer, color: color, chroma: nil, conversion: nil, linearP3: linear,
-                          transfer: transfer, primaries: primaries, generation: generation)
+                          transfer: transfer, primaries: primaries, peakNits: peakNits, chromaFlags: 0, generation: generation)
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
              kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
             let tenBit = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
@@ -294,7 +281,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
                                            width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 1), height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 1), plane: 1) else { return false }
             let conversion = PanoramaYCbCrConversion(isTenBit: tenBit, videoRange: !fullRange, matrix: ycbcrMatrix(of: pixelBuffer, height: height))
             frame = Frame(pixelBuffer: pixelBuffer, color: luma, chroma: chroma, conversion: conversion, linearP3: false,
-                          transfer: transfer, primaries: primaries, generation: generation)
+                          transfer: transfer, primaries: primaries, peakNits: peakNits,
+                          chromaFlags: PanoramaYCbCrConversion.chromaLocationFlags(of: pixelBuffer), generation: generation)
         default:
             reportFrameFailure(.unsupportedFrame)
             return false
@@ -381,6 +369,21 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         Task { @MainActor [onEvent] in onEvent(.diagnostics(snapshot), generation) }
     }
 
+    private func updateDisplayColor(for view: MTKView, extended: Bool) {
+        let wide = extended || view.traitCollection.displayGamut == .P3
+        guard extendedRange != extended || displayP3 != wide || !hasConfiguredColor else { return }
+        extendedRange = extended
+        displayP3 = wide
+        hasConfiguredColor = true
+        view.colorPixelFormat = extended ? .rgba16Float : .bgra8Unorm
+        if let layer = view.layer as? CAMetalLayer {
+            layer.wantsExtendedDynamicRangeContent = extended
+            let space = extended ? CGColorSpace.extendedLinearDisplayP3 : wide ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+            layer.colorspace = CGColorSpace(name: space)
+        }
+        lastUniforms = nil
+    }
+
     private func reportDisplayIfChanged(for view: MTKView) {
         guard let screen = view.window?.windowScene?.screen else { return }
         let supportsEDR = hdrPipeline != nil && hdrPlanarPipeline != nil && screen.potentialEDRHeadroom > 1
@@ -390,31 +393,27 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         Task { @MainActor [onEvent] in onEvent(.displaySupportsEDR(supportsEDR), generation) }
     }
 
-    private func uniforms(for frame: Frame, view: MTKView) -> Uniforms {
+    private func uniforms(for frame: Frame, view: MTKView) -> PanoramaUniforms {
         let aspect = Float(view.drawableSize.width / view.drawableSize.height)
         let rotation = viewportFrame?.rotation ?? ProjectionMath.orientation(yaw: 0, pitch: 0)
         let dimensions = SIMD2(Float(frame.color.texture.width), Float(frame.color.texture.height))
         let eye = ProjectionMath.eyeTransform(layout: settings.stereo, eye: settings.effectiveEye)
         let eyeSize = (dimensions * eye.scale).rounded(.down)
         let eyeOrigin = (dimensions * eye.offset).rounded(.up)
-        let scale: SIMD2<Float>
         let tangent = tan(Float((viewportFrame?.fieldOfView ?? settings.constrainedFieldOfView) * .pi / 360))
         let projection = settings.projection.shaderValue
-        if settings.projection == .flat {
-            let videoAspect = settings.flatAspect(for: dimensions.x / dimensions.y)
-            scale = SIMD2(max(1, aspect / videoAspect), max(1, videoAspect / aspect))
-        } else {
-            scale = SIMD2(tangent * aspect, tangent)
-        }
-        let colorFlags: UInt32 = (extendedRange ? 1 : 0) | (frame.linearP3 ? 2 : 0)
+        let colorFlags: UInt32 = (extendedRange ? 1 : 0) | (frame.linearP3 ? 2 : 0) | (displayP3 ? 4 : 0) | frame.chromaFlags
         let headroom = extendedRange ? Float(view.window?.windowScene?.screen.currentEDRHeadroom ?? 1) : 1
-        return Uniforms(rotation: rotation.vector, viewportScale: scale, eyeSize: simd_max(eyeSize, SIMD2(repeating: 1)),
+        let toneCurve = PanoramaHDRMetadata.toneCurve(transfer: frame.transfer, peakNits: frame.peakNits, headroom: headroom)
+        return PanoramaUniforms(rotation: rotation.vector, toneCurve: toneCurve, eyeSize: simd_max(eyeSize, SIMD2(repeating: 1)),
                         eyeOrigin: eyeOrigin, projection: projection, colorFlags: colorFlags,
                         ycbcrLevels: frame.conversion?.levels ?? .zero, ycbcrWeights: frame.conversion?.weights ?? .zero,
                         geometry: SIMD4(aspect, tangent, dimensions.x, dimensions.y),
                         optics: SIMD4(Float(settings.constrainedIPDShift), Float(settings.constrainedDistortionK1),
                                       Float(settings.constrainedDistortionK2), max(1, headroom)),
                         layout: SIMD4(settings.stereo.shaderValue, settings.packing.shaderValue, settings.eye.shaderValue, settings.renderFlags),
-                        appearance: SIMD4(settings.flatFill.shaderValue, frame.transfer, frame.primaries, 0))
+                        appearance: SIMD4(settings.flatFill.shaderValue, frame.transfer, frame.primaries, settings.fisheye.shaderFlags),
+                        fisheyeParams: settings.fisheye.shaderParams, fisheyeOffsets: settings.fisheye.shaderOffsets,
+                        fisheyePoly: settings.fisheye.shaderPolynomial)
     }
 }

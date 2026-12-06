@@ -28,7 +28,9 @@ struct GlobalSearchView: View {
     @State private var hintRequest: UUID?
 
     private var query: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var activeIntent: SearchIntent { facet.flatMap { $0.term == query ? $0 : nil } ?? .keyword(query) }
+    private var activeIntent: SearchIntent {
+        facet.flatMap { $0.term.trimmingCharacters(in: .whitespacesAndNewlines) == query ? $0 : nil } ?? .keyword(query)
+    }
     private var context: Context { Context(intent: activeIntent, scope: scope, filters: filters, sort: sort) }
     private var historyKey: String { "catalog.searchHistory." + AppModel.preferenceID(account.profile.id) }
     private var videos: [MediaItem] { media.filter { CatalogSearchMatching.videoKinds.contains($0.kind) } }
@@ -51,7 +53,6 @@ struct GlobalSearchView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                searchControls
                 if query.isEmpty { discovery }
                 else { results }
             }
@@ -61,10 +62,10 @@ struct GlobalSearchView: View {
             if busy && !query.isEmpty { ProgressView().progressViewStyle(.linear).frame(height: 2) }
         }
         .background(ArcPalette.background)
+        .safeAreaInset(edge: .top, spacing: 0) { searchControls }
         .navigationTitle("搜索").navigationBarTitleDisplayMode(.inline)
         .searchable(text: $text, prompt: "搜索影片、演员、标签")
         .onSubmit(of: .search) { remember(query) }
-        .navigationDestination(for: MediaItem.self) { CatalogDestination(model: model, account: account, item: $0) }
         .navigationDestination(item: $destination) { CatalogDestination(model: model, account: account, item: $0) }
         .onChange(of: model.searchRequest, initial: true) { _, request in
             guard let request else { return }
@@ -72,9 +73,10 @@ struct GlobalSearchView: View {
             text = request.intent.term
             scope = .all
             filters = CatalogVideoFilter()
+            model.consumeSearchRequest(request.id)
         }
         .onChange(of: query) { _, term in
-            if term != facet?.term { facet = nil }
+            if term != facet?.term.trimmingCharacters(in: .whitespacesAndNewlines) { facet = nil }
         }
         .task { await loadDiscovery() }
         .task(id: context) { await run(context) }
@@ -82,26 +84,28 @@ struct GlobalSearchView: View {
 
     private var searchControls: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(Scope.allCases, id: \.self) { value in
-                            ArcFilterPill(title: value.rawValue, selected: scope == value) { scope = value }
-                        }
-                    }
-                }.scrollIndicators(.hidden)
-                if scope != .people { CatalogSortMenu(sort: $sort, allowsRelevance: true).frame(minHeight: 44) }
+            Picker("搜索范围", selection: $scope) {
+                ForEach(Scope.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
             }
-            if !query.isEmpty, scope != .people {
-                CatalogVideoFilterPills(filters: $filters, showsFavorite: true)
+            .pickerStyle(.segmented)
+            if scope != .people {
+                HStack(spacing: 3) {
+                    if query.isEmpty { Spacer() }
+                    else { CatalogVideoFilterPills(filters: $filters, showsFavorite: true) }
+                    CatalogSortMenu(sort: $sort, allowsRelevance: true, iconOnly: true)
+                }
             }
         }
+        .padding(.horizontal, 16).padding(.top, 4)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
     }
 
     @ViewBuilder private var discovery: some View {
         if !recentSearches.isEmpty {
             HStack {
                 ArcSectionHeader(title: "最近搜索")
+                Spacer()
                 Button("清除") {
                     recentSearches = []
                     saveHistory()
@@ -118,8 +122,8 @@ struct GlobalSearchView: View {
                                 }
                             }
                     }
-                }
-            }.scrollIndicators(.hidden)
+                }.scrollTargetLayout()
+            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
         }
         if scope != .people, !discovered.isEmpty {
             ArcSectionHeader(title: "最近添加")
@@ -196,7 +200,7 @@ struct GlobalSearchView: View {
 
     private func loadDiscovery() async {
         recentSearches = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
-        if let cache = model.catalogCache.shelf(.recent, for: account.profile)?.value {
+        if let cache = await model.catalogCache.restoreShelf(.recent, for: account.profile)?.value {
             discovered = cache.filter(\.isPlayable)
         }
         do {
@@ -239,8 +243,11 @@ struct GlobalSearchView: View {
         async let suggestions: Void = loadHints(id: id, context: context)
         async let aliases = vocabularyRequests(context)
         _ = await (media, people, suggestions)
-        let additional = await aliases
-        guard isCurrent(id, context), !additional.isEmpty else { return }
+        let aliasRequests = await aliases
+        guard isCurrent(id, context) else { return }
+        var knownRequests = Set(requests)
+        let additional = aliasRequests.filter { knownRequests.insert($0).inserted }
+        guard !additional.isEmpty else { return }
         let firstAlias = requests.count
         requests += additional
         offsets += additional.map { _ in 0 }
@@ -401,9 +408,7 @@ struct GlobalSearchView: View {
         }
 
         func aliasRequests(for vocabulary: LibraryFilters, term: String) -> [CatalogPageRequest] {
-            let tags = vocabulary.tags.filter { tag in
-                CatalogSearchMatching.matches(CatalogSearchMatching.pinyinTagValue(tag) ?? tag, query: term)
-            }
+            let tags = vocabulary.tags.filter { CatalogSearchMatching.matchesTag($0, query: term) }
             let genres = vocabulary.genres.map(\.name).filter { CatalogSearchMatching.matches($0, query: term) }
             let base = filters.mediaFilter(MediaFilter(includeItemTypes: scope.kinds, recursive: true))
             var requests: [CatalogPageRequest] = []

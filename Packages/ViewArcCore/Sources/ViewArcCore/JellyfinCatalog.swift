@@ -217,10 +217,18 @@ public extension JellyfinClient {
         var filters: LibraryFilters = try await groupedCall(["Items", "Filters2"], account: account, query: query)
         // Jellyfin 10.11 serves genres with IDs in Filters2 and the other facets in Filters.
         if !filters.facets.isComplete {
-            let extra: LibraryFilterFacets = try await groupedCall(["Items", "Filters"], account: account, query: query)
-            filters.facets.tags = filters.facets.tags ?? extra.tags
-            filters.facets.years = filters.facets.years ?? extra.years
-            filters.facets.officialRatings = filters.facets.officialRatings ?? extra.officialRatings
+            do {
+                let extra: LibraryFilterFacets = try await groupedCall(["Items", "Filters"], account: account, query: query)
+                filters.facets.tags = filters.facets.tags ?? extra.tags
+                filters.facets.years = filters.facets.years ?? extra.years
+                filters.facets.officialRatings = filters.facets.officialRatings ?? extra.officialRatings
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch JellyfinError.sessionExpired {
+                throw JellyfinError.sessionExpired
+            } catch {
+                try Task.checkCancellation()
+            }
         }
         return filters
     }
@@ -270,9 +278,11 @@ public extension JellyfinClient {
             return page
         }
         // Jellyfin 10.11 does not apply an offset to /Persons. A growing prefix preserves actor-role filtering.
-        guard parentID == nil, end <= 2_000 else { throw JellyfinError.invalidResponse }
+        guard parentID == nil else { throw JellyfinError.invalidResponse }
+        guard offset < 2_000 else { return MediaPage(items: [], nextOffset: nil, totalCount: nil) }
+        let cappedEnd = min(2_000, end)
         let needsNameSelection = fromLetter != nil || sort == .nameDescending || sort == .random
-        let requested = needsNameSelection ? 2_000 : end
+        let requested = needsNameSelection ? 2_000 : cappedEnd
         parameters.append(.init(name: "limit", value: String(requested)))
         let raw: ItemList = try await groupedCall(["Persons"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
         let entries = raw.items.filter { person in
@@ -281,12 +291,16 @@ public extension JellyfinClient {
         }
         let ordered: [MediaItem]
         switch sort {
-        case .nameDescending: ordered = entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
+        case .nameDescending: ordered = entries.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedDescending
+        }
         case .random: ordered = entries.shuffled()
         default: ordered = entries
         }
         let page = Array(ordered.dropFirst(offset).prefix(limit))
-        let next: Int? = sort == .random ? nil : ((end < ordered.count || (!needsNameSelection && raw.entries.count == requested && end < 2_000)) ? end : nil)
+        let hasMore = cappedEnd < 2_000 && (cappedEnd < ordered.count || (!needsNameSelection && raw.entries.count == requested))
+        let next = sort != .random && hasMore ? cappedEnd : nil
         return MediaPage(items: page, nextOffset: next, totalCount: raw.entries.count < requested ? ordered.count : nil)
     }
 

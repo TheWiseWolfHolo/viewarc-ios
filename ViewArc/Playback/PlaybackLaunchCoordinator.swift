@@ -6,7 +6,7 @@ struct PlaybackLaunchCoordinator {
     let model: AppModel
     let account: JellyfinAccount
 
-    func prepare(_ item: MediaItem, attempt: PlaybackAttempt, inheritedSettings: VRSettings? = nil,
+    func prepare(_ item: MediaItem, attempt: PlaybackAttempt, inheritedSettings: VRSettings? = nil, inheritedFormatKey: String? = nil,
                  inheritedTracks: (source: MediaSourceInfo, selection: PlaybackTrackSelection)? = nil,
                  displayTitle: String? = nil, queueItems: [PlaybackQueueItem] = [], partContext: PlaybackQueueItem.PartContext? = nil,
                  knownSources: [MediaSourceInfo] = []) async throws -> PlayerPresentation {
@@ -51,11 +51,28 @@ struct PlaybackLaunchCoordinator {
                                             contextNames: part?.contextNames(for: item, displayTitle: title)
                                                 ?? ([item.subtitle].compactMap { $0 } + item.genres))
         let libraryID = item.parentID ?? part?.parent.parentID
-        let defaults = GlobalVRPreferences.load().applying(to: detection.settings, libraryKey: libraryID.map(AppModel.preferenceID))
+        let defaults = GlobalVRPreferences.load().applying(to: detection.settings, libraryKey: libraryID.map(AppModel.preferenceID),
+                                                         width: video?.width, height: video?.height)
         let inferred = VRVideoFormat(settings: defaults)
         let manual = VRVideoFormatPreferences.load(for: formatKey)
-        var settings = inheritedSettings ?? VRPreferences.load(for: mediaKey) ?? defaults
-        if inheritedSettings == nil { inferred.apply(to: &settings) }
+        var settings = inheritedSettings ?? VRPreferences.load(for: formatKey, legacyKey: mediaKey) ?? defaults
+        if inheritedSettings == nil {
+            inferred.apply(to: &settings)
+        } else if inheritedFormatKey != formatKey {
+            if settings.fisheyeLens?.swapsEyes == true { settings.eyeSwap = false }
+            if inferred.projection.isFisheye {
+                inferred.apply(to: &settings)
+            } else {
+                settings.fisheye = .default(for: settings.projection)
+                settings.fisheyeLens = nil
+                settings.sourceDeclaresMono = defaults.sourceDeclaresMono
+                if settings.sourceDeclaresMono {
+                    settings.stereo = .mono
+                    settings.packing = .automatic
+                    settings.eyeSwap = false
+                }
+            }
+        }
         let account = account
         let itemID = item.id
         let parentID = part?.parent.id == itemID ? nil : part?.parent.id

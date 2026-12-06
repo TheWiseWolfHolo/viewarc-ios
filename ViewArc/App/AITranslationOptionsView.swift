@@ -23,7 +23,7 @@ struct AITranslationOptionsView: View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: Binding(get: { playback.enabled }, set: setEnabled)) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("AI 实时翻译")
+                    Text("启用翻译")
                     if playback.enabled {
                         Text(playback.status.title)
                             .font(.caption)

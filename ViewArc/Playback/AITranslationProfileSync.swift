@@ -74,34 +74,24 @@ final class AITranslationProfileSync {
         catch { report(error) }
     }
 
-    func linkWebDAV(address: String, username: String, password: String) async -> Bool {
+    func linkWebDAV(address: String, username: String, password: String) async throws -> Bool {
         guard !busy, link == nil else { return false }
         busy = true
         defer { busy = false }
-        do {
-            let url = try await transport.connectWebDAV(address: address, username: username, password: password)
-            replaceLink(.webDAV(url))
-            return true
-        } catch {
-            report(error)
-            return false
-        }
+        let url = try await transport.connectWebDAV(address: address, username: username, password: password)
+        replaceLink(.webDAV(url))
+        return true
     }
 
     func linkS3(endpoint: String, bucket: String, region: String, objectKey: String,
-                accessKeyID: String, secretAccessKey: String, sessionToken: String?) async -> Bool {
+                accessKeyID: String, secretAccessKey: String, sessionToken: String?) async throws -> Bool {
         guard !busy, link == nil else { return false }
         busy = true
         defer { busy = false }
-        do {
-            let location = try AITranslationS3Location(endpoint: endpoint, bucket: bucket, region: region, objectKey: objectKey)
-            try await transport.connectS3(location, accessKeyID: accessKeyID, secretAccessKey: secretAccessKey, sessionToken: sessionToken)
-            replaceLink(.s3(location))
-            return true
-        } catch {
-            report(error)
-            return false
-        }
+        let location = try AITranslationS3Location(endpoint: endpoint, bucket: bucket, region: region, objectKey: objectKey)
+        try await transport.connectS3(location, accessKeyID: accessKeyID, secretAccessKey: secretAccessKey, sessionToken: sessionToken)
+        replaceLink(.s3(location))
+        return true
     }
 
     func unlink() async {
@@ -124,15 +114,24 @@ final class AITranslationProfileSync {
         do {
             try Task.checkCancellation()
             let starting = AITranslationPreferences.load()
-            let remote = try await transport.read(link.destination)
+            let read = try await transport.read(link.destination)
             try Task.checkCancellation()
+            let remote = read.remote
+            let destination = read.refreshed ?? link.destination
+            refreshDestination(read.refreshed)
             let remotePreferences: AITranslationPreferences?
             let remoteRevision: String?
-            do {
-                remotePreferences = try remote.map { try AITranslationProfile.decode($0.data) }
-                remoteRevision = try remotePreferences.map(Self.revision)
-            } catch {
-                throw AITranslationSyncFailure.remoteProfile
+            switch action {
+            case .upload:
+                remotePreferences = nil
+                remoteRevision = remote.map { AITranslationSyncTransport.fingerprint($0.data) }
+            case .download, .reconcile:
+                do {
+                    remotePreferences = try remote.map { try AITranslationProfile.decode($0.data) }
+                    remoteRevision = try remotePreferences.map(Self.revision)
+                } catch {
+                    throw AITranslationSyncFailure.remoteProfile
+                }
             }
             guard !hasPendingPreferences, AITranslationPreferences.load() == starting else {
                 if case .reconcile = action { return }
@@ -147,7 +146,7 @@ final class AITranslationProfileSync {
                 let localData = try AITranslationProfile.encode(starting)
                 let localRevision = AITranslationSyncTransport.fingerprint(localData)
                 if localRevision != remoteRevision {
-                    try await transport.write(localData, to: link.destination, replacing: remote)
+                    refreshDestination(try await transport.write(localData, to: destination, replacing: remote))
                 }
                 didSynchronize(revision: localRevision)
             case .reconcile:
@@ -160,7 +159,7 @@ final class AITranslationProfileSync {
                 } else if localRevision == sharedRevision {
                     try apply(remotePreferences, revision: remoteRevision)
                 } else if remoteRevision == sharedRevision {
-                    try await transport.write(localData, to: link.destination, replacing: remote)
+                    refreshDestination(try await transport.write(localData, to: destination, replacing: remote))
                     didSynchronize(revision: localRevision)
                 } else {
                     markConflict()
@@ -170,6 +169,13 @@ final class AITranslationProfileSync {
             return
         } catch {
             if !Task.isCancelled { report(error) }
+        }
+    }
+
+    private func refreshDestination(_ destination: AITranslationSyncDestination?) {
+        if let destination, link?.destination != destination {
+            link?.destination = destination
+            persistLink()
         }
     }
 

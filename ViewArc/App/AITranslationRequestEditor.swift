@@ -44,21 +44,26 @@ struct AITranslationRequestEditor: View {
         Form {
             Section {
                 TextEditor(text: $draft)
+                    .keyboardType(.asciiCapable)
                     .font(.system(.body, design: .monospaced))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .frame(minHeight: 200)
+                    .scrollContentBackground(.hidden)
                     .accessibilityLabel("请求参数 JSON")
                 if let issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
             } footer: {
                 Text(fieldGuide)
             }
+            .listRowBackground(ArcTheme.surfaceCard)
             Section {
                 Button("导入请求 JSON", systemImage: "square.and.arrow.down") { showingImporter = true }
                 Button("填入示例") { replaceDraft(with: example) }
                 Button("恢复默认参数") { replaceDraft(with: "{}") }
             }
+            .listRowBackground(ArcTheme.surfaceCard)
         }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("请求参数")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

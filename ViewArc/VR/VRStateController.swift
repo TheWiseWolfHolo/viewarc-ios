@@ -133,6 +133,7 @@ final class VRStateController {
     }
 
     static let shared = VRStateController()
+    var directViewport: DirectVRViewport?
 
     private var current = Frame(rotation: ProjectionMath.orientation(yaw: 0, pitch: 0), fieldOfView: 80, subtitleAnchorYaw: 0)
     var latestRotation: simd_quatf { current.rotation }
@@ -170,20 +171,19 @@ final class VRStateController {
                                  subtitleAnchorYaw: subtitleAnchorYaw))
         }
         var device = SIMD3<Double>.zero
+        let yawLimit = settings.projectionYawLimit
         if motionEnabled {
             let attitude = motion.orientation(for: interface, targetTimestamp: targetTimestamp)
             device = VRViewportMotion.deviceAngles(attitude, previousYaw: previousDeviceYaw, horizonLock: settings.horizonLock)
-            if settings.projection == .vr180, abs(device.x) > .pi / 2, let previousDeviceYaw {
-                // Keep the same edge while the phone is aimed behind the captured hemisphere.
+            if let yawLimit, abs(device.x) > yawLimit, let previousDeviceYaw {
+                // Keep the same edge while the phone is aimed beyond the captured image.
                 let turn = (device.x - previousDeviceYaw).remainder(dividingBy: 2 * .pi)
                 device.x = previousDeviceYaw + turn
             }
             previousDeviceYaw = device.x
         }
         viewport.advanceInertia(interval: frameInterval)
-        // View directions may reach the edge of the captured hemisphere. Both renderers mask rays beyond it.
-        let limit = settings.projection == .vr180 ? Double.pi / 2 : nil
-        let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: tilt, yawLimit: limit)
+        let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: tilt, yawLimit: yawLimit)
         var rotation = ProjectionMath.orientation(yaw: angles.x, pitch: angles.y)
         if !settings.horizonLock { rotation = rotation * simd_quatf(angle: Float(device.z), axis: SIMD3(0, 0, 1)) }
         return publish(Frame(rotation: rotation, fieldOfView: fieldOfView, subtitleAnchorYaw: subtitleAnchorYaw))
@@ -209,22 +209,39 @@ final class VRStateController {
 
     func pan(horizontal: Double, vertical: Double, viewportHeight: Double, settings: VRSettings) {
         guard viewportHeight.isFinite, viewportHeight > 0 else { return }
+        if let directViewport {
+            directViewport.submit(.pan(horizontal, vertical, viewportHeight))
+            return
+        }
         let factor = radiansPerPoint(height: viewportHeight, settings: settings)
         viewport.rotate(yaw: -horizontal * factor, pitch: vertical * factor)
     }
 
-    func pinch(scale: Double, settings: VRSettings) { viewport.zoom(scale: scale, base: settings.constrainedFieldOfView) }
+    func pinch(scale: Double, settings: VRSettings) {
+        if let directViewport { directViewport.submit(.zoom(scale)) }
+        else { viewport.zoom(scale: scale, base: settings.constrainedFieldOfView) }
+    }
 
     func beginInertia(horizontal: Double, vertical: Double, viewportHeight: Double, settings: VRSettings) {
         guard viewportHeight.isFinite, viewportHeight > 0, horizontal.isFinite, vertical.isFinite else { return }
+        if let directViewport {
+            directViewport.submit(.inertia(horizontal, vertical, viewportHeight))
+            return
+        }
         let factor = radiansPerPoint(height: viewportHeight, settings: settings)
         viewport.startInertia(SIMD2(-min(max(horizontal, -2200), 2200) * factor,
                                     min(max(vertical, -2200), 2200) * factor))
     }
 
-    func stopInertia() { viewport.stopInertia() }
+    func stopInertia() {
+        if let directViewport { directViewport.submit(.stopInertia) }
+        viewport.stopInertia()
+    }
 
-    func rotate(yaw: Double, pitch: Double) { viewport.rotate(yaw: yaw, pitch: pitch) }
+    func rotate(yaw: Double, pitch: Double) {
+        if let directViewport { directViewport.submit(.rotate(yaw, pitch)) }
+        else { viewport.rotate(yaw: yaw, pitch: pitch) }
+    }
 
     func stop(owner: AnyObject) {
         let identifier = ObjectIdentifier(owner)
@@ -240,6 +257,7 @@ final class VRStateController {
     }
 
     func recenter(generation: Int? = nil) {
+        directViewport?.submit(.recenter)
         if let generation { resetGeneration = generation }
         viewport.recenter()
         previousDeviceYaw = nil
@@ -249,6 +267,7 @@ final class VRStateController {
     }
 
     func calibrateLevel() {
+        if let directViewport { directViewport.submit(.calibrate); return }
         subtitleAnchorYaw = Float(VRViewportMotion.deviceAngles(current.rotation, previousYaw: nil, horizonLock: false).x)
         previousDeviceYaw = nil
         motion.reset()

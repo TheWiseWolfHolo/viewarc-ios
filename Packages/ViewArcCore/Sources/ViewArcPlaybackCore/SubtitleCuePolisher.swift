@@ -104,9 +104,16 @@ public enum SubtitleCuePolisher {
                     let boundary = min(previous.endTime, previous.startTime + minimumDuration)
                     let newStart = max(cue.startTime, boundary)
                     if cue.endTime - newStart < minimumDuration {
-                        if cue.endTime <= previous.endTime { continue }
-                        output.removeLast()
-                        cue = combine(previous, cue)
+                        if let merged = combine(previous, cue) {
+                            output.removeLast()
+                            cue = merged
+                        } else {
+                            let split = max(cue.startTime, min(previous.endTime, previous.startTime + minimumDuration / 2))
+                            output[output.count - 1] = AITranslationCue(startTime: previous.startTime, endTime: split,
+                                                                       source: previous.source, translated: previous.translated)
+                            cue = AITranslationCue(startTime: split, endTime: max(cue.endTime, split + minimumDuration / 2),
+                                                   source: cue.source, translated: cue.translated)
+                        }
                     } else {
                         output[output.count - 1] = AITranslationCue(startTime: previous.startTime, endTime: boundary,
                                                                    source: previous.source, translated: previous.translated)
@@ -119,14 +126,11 @@ public enum SubtitleCuePolisher {
         return output
     }
 
-    private static func combine(_ previous: AITranslationCue, _ next: AITranslationCue) -> AITranslationCue {
+    private static func combine(_ previous: AITranslationCue, _ next: AITranslationCue) -> AITranslationCue? {
         let merged = wrap(previous.translated.replacingOccurrences(of: "\n", with: " ") + " " +
                           next.translated.replacingOccurrences(of: "\n", with: " "))
-        if merged.count > 2 {
-            return AITranslationCue(startTime: previous.startTime, endTime: min(previous.startTime + maximumDuration, next.endTime),
-                                    source: next.source, translated: next.translated)
-        }
-        return AITranslationCue(startTime: previous.startTime, endTime: min(previous.startTime + maximumDuration, next.endTime),
+        guard merged.count <= 2 else { return nil }
+        return AITranslationCue(startTime: previous.startTime, endTime: min(previous.startTime + maximumDuration, max(previous.endTime, next.endTime)),
                                 source: [previous.source, next.source].filter { !$0.isEmpty }.joined(separator: " "),
                                 translated: merged.joined(separator: "\n"))
     }

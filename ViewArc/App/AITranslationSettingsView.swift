@@ -7,6 +7,7 @@ private enum AITranslationSettingsField: Hashable {
 }
 
 struct AITranslationSettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var preferences = AITranslationPreferences.load()
     @State private var sync = AITranslationProfileSync.shared
     @State private var editor = UUID()
@@ -14,6 +15,7 @@ struct AITranslationSettingsView: View {
     @State private var saveIssue: String?
     @FocusState private var focusedField: AITranslationSettingsField?
     @State private var connectionTask: Task<Void, Never>?
+    @State private var connectionRequest: UUID?
     @State private var connectionStatus: String?
     @State private var cacheSize: Int64?
     @State private var cacheIssue: String?
@@ -38,23 +40,29 @@ struct AITranslationSettingsView: View {
             .onAppear { settingsDidAppear() }
             .onChange(of: preferences) { _, draft in preferencesDidChange(draft) }
             .onChange(of: focusedField) { _, selected in focusDidChange(selected) }
-            .onChange(of: sync.appliedVersion) { _, _ in preferences = AITranslationPreferences.load() }
+            .onChange(of: sync.appliedVersion) { _, _ in
+                saveIssue = nil
+                preferences = AITranslationPreferences.load()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active, visible { persist(preferences) }
+            }
             .onDisappear { settingsDidDisappear() }
     }
 
     private var settingsForm: some View {
         Form {
-            modeSection
-            ForEach(preferences.slots) { endpointSection(for: $0) }
-            subtitleSection
+            modeSection.listRowBackground(ArcTheme.surfaceCard)
+            ForEach(preferences.slots) { endpointSection(for: $0).listRowBackground(ArcTheme.surfaceCard) }
+            subtitleSection.listRowBackground(ArcTheme.surfaceCard)
             if preferences.mode == .live {
-                dubbingSection
+                dubbingSection.listRowBackground(ArcTheme.surfaceCard)
             }
-            connectionSection
-            cacheSection
-            profileSection
-            AITranslationSyncSettingsView()
+            cacheSection.listRowBackground(ArcTheme.surfaceCard)
+            AITranslationSyncSettingsView { profileActions }
+                .listRowBackground(ArcTheme.surfaceCard)
         }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("AI 实时翻译")
         .scrollDismissesKeyboard(.interactively)
         .onSubmit { focusedField = nil }
@@ -65,6 +73,7 @@ struct AITranslationSettingsView: View {
             Picker("模式", selection: $preferences.mode) {
                 ForEach(AITranslationPreferences.Mode.allCases) { Text($0.title).tag($0) }
             }
+            .pickerStyle(.segmented)
             if preferences.mode == .direct {
                 Picker("协议", selection: $preferences.directProtocol) {
                     ForEach(AITranslationPreferences.DirectProtocol.allCases) { Text($0.title).tag($0) }
@@ -73,15 +82,16 @@ struct AITranslationSettingsView: View {
         }
     }
 
-    private var connectionSection: some View {
-        Section("接口连接") {
+    @ViewBuilder private var connectionActions: some View {
+        HStack {
             Button("测试连接", action: testConnection).disabled(connectionTask != nil)
+            Spacer()
             if connectionTask != nil {
                 ProgressView().accessibilityLabel("正在测试连接")
             }
-            if let connectionStatus {
-                Text(connectionStatus).font(.footnote).foregroundStyle(HierarchicalShapeStyle.secondary)
-            }
+        }
+        if let connectionStatus {
+            Text(connectionStatus).font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -167,14 +177,12 @@ struct AITranslationSettingsView: View {
         if focusedField != nil { persist(preferences) }
         focusedField = nil
         sync.setPendingPreferences(false, editor: editor)
-        connectionTask?.cancel()
-        connectionTask = nil
+        cancelConnectionTest()
     }
 
     private func preferencesDidChange(_ draft: AITranslationPreferences) {
         if visible, focusedField == nil { persist(draft) }
-        connectionTask?.cancel()
-        connectionTask = nil
+        cancelConnectionTest()
         connectionStatus = nil
     }
 
@@ -217,19 +225,18 @@ struct AITranslationSettingsView: View {
                 LabeledContent("请求参数", value: preferences.requestOptions(for: slot).isEmpty ? "默认" : "自定义")
             }
             .disabled(focusedField != nil || saveIssue != nil)
+            if slot == preferences.slots.last { connectionActions }
         }
     }
 
-    private var profileSection: some View {
-        Section("JSON 配置") {
-            Button("导入翻译配置", systemImage: "square.and.arrow.down") { importingProfile = true }
-                .disabled(focusedField != nil)
-                .fileImporter(isPresented: $importingProfile, allowedContentTypes: [.json], onCompletion: importProfile)
-            Button("导出翻译配置", systemImage: "square.and.arrow.up") { prepareExport() }
-                .fileExporter(isPresented: $exportingProfile, document: exportedProfile,
-                              contentType: .json, defaultFilename: "ViewArc-AI", onCompletion: finishExport)
-            if let profileStatus { Text(profileStatus).font(.footnote).foregroundStyle(.secondary) }
-        }
+    @ViewBuilder private var profileActions: some View {
+        Button("导入翻译配置", systemImage: "square.and.arrow.down") { importingProfile = true }
+            .disabled(focusedField != nil)
+            .fileImporter(isPresented: $importingProfile, allowedContentTypes: [.json], onCompletion: importProfile)
+        Button("导出翻译配置", systemImage: "square.and.arrow.up") { prepareExport() }
+            .fileExporter(isPresented: $exportingProfile, document: exportedProfile,
+                          contentType: .json, defaultFilename: "ViewArc-AI", onCompletion: finishExport)
+        if let profileStatus { Text(profileStatus).font(.footnote).foregroundStyle(.secondary) }
     }
 
     private func importProfile(_ result: Result<URL, any Error>) {
@@ -274,8 +281,16 @@ struct AITranslationSettingsView: View {
     private func testConnection() {
         guard connectionTask == nil else { return }
         let unchanged = preferences
+        let request = UUID()
+        connectionRequest = request
         connectionStatus = nil
         connectionTask = Task {
+            defer {
+                if connectionRequest == request {
+                    connectionTask = nil
+                    connectionRequest = nil
+                }
+            }
             do {
                 try await unchanged.testConnection()
                 try Task.checkCancellation()
@@ -286,8 +301,13 @@ struct AITranslationSettingsView: View {
                 guard !Task.isCancelled else { return }
                 connectionStatus = translationErrorMessage(error)
             }
-            connectionTask = nil
         }
+    }
+
+    private func cancelConnectionTest() {
+        connectionRequest = nil
+        connectionTask?.cancel()
+        connectionTask = nil
     }
 
     private func refreshCacheSize() async {

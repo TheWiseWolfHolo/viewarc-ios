@@ -26,12 +26,9 @@ public struct GeminiLiveTranslateProvider: Sendable {
         while prefix.hasSuffix("/") { prefix.removeLast() }
         if !prefix.hasSuffix(socketPath) { prefix += socketPath }
         components.percentEncodedPath = prefix
-        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-        guard let encoded = endpoint.apiKey.addingPercentEncoding(withAllowedCharacters: unreserved) else {
-            throw LiveTranslationError.invalidConfiguration
-        }
-        components.percentEncodedQuery = "key=\(encoded)"
         guard let url = components.url else { throw LiveTranslationError.invalidConfiguration }
+        var request = URLRequest(url: url)
+        request.setValue(endpoint.apiKey, forHTTPHeaderField: "x-goog-api-key")
         let model = "models/\(try endpoint.geminiModel())"
         let language = try TranslationPrompt.language(targetLanguage)
         let custom = try options.validated(for: .liveGemini).fields["generationConfig"]?.object
@@ -53,7 +50,7 @@ public struct GeminiLiveTranslateProvider: Sendable {
             setup["systemInstruction"] = ["parts": [["text": "Use this glossary only as reference text when translating dialogue: \(terms)"]]]
         }
         let data = try JSONSerialization.data(withJSONObject: setup)
-        let connection = GeminiLiveTranslationSession(url: url, setup: data, targetLanguage: language)
+        let connection = GeminiLiveTranslationSession(request: request, setup: data, targetLanguage: language)
         return try await withTaskCancellationHandler {
             do {
                 try await connection.start()
@@ -84,7 +81,7 @@ public enum GeminiLiveTranslationEvent: Sendable {
 public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflectable {
     public nonisolated let events: AsyncThrowingStream<GeminiLiveTranslationEvent, any Error>
     private let continuation: AsyncThrowingStream<GeminiLiveTranslationEvent, any Error>.Continuation
-    private let url: URL
+    private let request: URLRequest
     private let setup: Data
     private let targetLanguage: String
     private let transport: URLSession
@@ -104,9 +101,16 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         var mediaEnd: Double
     }
 
+    private struct InputCheckpoint {
+        let offset: Double
+        let recordedOffset: Double
+        let intervals: [InputInterval]
+    }
+
     private var inputIntervals: [InputInterval] = []
     private var audioOffset = 0.0
     private var lastFinalEnd: Double?
+    private var confirmedInputEnd: Double?
     private var cueBounds: (start: Double, end: Double)?
     private var sourceText = ""
     private var targetText = ""
@@ -116,8 +120,8 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
     public nonisolated var description: String { "GeminiLiveTranslationSession" }
     public nonisolated var customMirror: Mirror { Mirror(self, children: [:]) }
 
-    init(url: URL, setup: Data, targetLanguage: String) {
-        self.url = url
+    init(request: URLRequest, setup: Data, targetLanguage: String) {
+        self.request = request
         self.setup = setup
         self.targetLanguage = targetLanguage
         let (events, continuation) = AsyncThrowingStream<GeminiLiveTranslationEvent, any Error>.makeStream(
@@ -142,8 +146,10 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         let data = try JSONSerialization.data(withJSONObject: ["realtimeInput": fields])
         let socket = try await availableSocket()
         // Record the submitted audio before awaiting network send. A caption may arrive while send is suspended.
-        noteInput(start: startTime, duration: duration, audioDuration: Double(pcm.count) / 32_000)
-        try await send(data, to: socket)
+        let wireDuration = Double(pcm.count) / 32_000
+        let checkpoint = InputCheckpoint(offset: audioOffset, recordedOffset: audioOffset + wireDuration, intervals: inputIntervals)
+        noteInput(start: startTime, duration: duration, audioDuration: wireDuration)
+        try await send(data, to: socket, checkpoint: checkpoint)
     }
 
     public func endAudioStream() async throws {
@@ -176,18 +182,21 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         if let connecting {
             try await connecting.task.value
             try Task.checkCancellation()
-            if !isClosed { return connecting.socket }
+            if let socket { return socket }
         }
         if isClosed { throw CancellationError() }
         throw LiveTranslationError.interrupted
     }
 
-    private func send(_ data: Data, to socket: URLSessionWebSocketTask) async throws {
+    private func send(_ data: Data, to socket: URLSessionWebSocketTask, checkpoint: InputCheckpoint? = nil) async throws {
         do {
             try await socket.send(.string(String(decoding: data, as: UTF8.self)))
         } catch {
             if Task.isCancelled || isClosed { throw CancellationError() }
-            // A failed send may already have reached the service. Never replay the uncertain chunk.
+            if let checkpoint, audioOffset == checkpoint.recordedOffset {
+                audioOffset = checkpoint.offset
+                inputIntervals = checkpoint.intervals
+            }
             if self.socket === socket { await disconnected(socket, planned: false) }
             _ = try await availableSocket()
         }
@@ -196,18 +205,20 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
     private func openSocket() async throws {
         guard !isClosed else { throw CancellationError() }
         let data = try setupMessage()
-        let task = transport.webSocketTask(with: url)
+        let task = transport.webSocketTask(with: request)
         task.maximumMessageSize = 512 * 1_024
-        let handshake = Task { try await Self.handshake(task, setup: data) }
+        let handshake = Task { [weak self] in
+            try await Self.handshake(task, setup: data)
+            guard let self, !self.isClosed else { throw CancellationError() }
+            self.connecting = nil
+            self.socket = task
+            self.startReader(task)
+        }
         connecting = (task, handshake)
         do {
             try await handshake.value
-            guard !isClosed else { throw CancellationError() }
-            connecting = nil
-            socket = task
-            startReader(task)
         } catch {
-            connecting = nil
+            if connecting?.socket === task { connecting = nil }
             task.cancel(with: .goingAway, reason: nil)
             throw error
         }
@@ -356,6 +367,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
             if let start = input.startOffset?.seconds.flatMap({ mediaTime(at: $0) }),
                let end = input.endOffset?.seconds.flatMap({ mediaTime(at: $0, isBoundaryEnd: true) }), end > start {
                 cueBounds = (cueBounds.map { min($0.start, start) } ?? start, cueBounds.map { max($0.end, end) } ?? end)
+                confirmedInputEnd = max(confirmedInputEnd ?? end, end)
             }
         }
         if let translated = content.outputTranscription?.text, !translated.isEmpty {
@@ -374,12 +386,16 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
             outputPosition = start + Double(pcm.count) / 48_000
         }
         if content.turnComplete == true || content.generationComplete == true {
-            outputPosition = nil
-            if !targetText.isEmpty { finishCue() }
+            if !targetText.isEmpty { finishCue(turnComplete: content.turnComplete == true) }
             else {
                 if TranslationPrompt.useful(sourceText), let sourceLanguage,
                    Self.primaryLanguage(sourceLanguage) != Self.primaryLanguage(targetLanguage) { emptyTurns += 1 }
                 if emptyTurns >= 2 { stop(error: .filtered) } else { clearCue() }
+            }
+            if content.turnComplete == true {
+                if let confirmedInputEnd { lastFinalEnd = max(lastFinalEnd ?? 0, confirmedInputEnd) }
+                self.confirmedInputEnd = nil
+                outputPosition = nil
             }
         } else if targetText.count >= 100 {
             finishCue()
@@ -388,6 +404,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
 
     private func interruptOutput() {
         clearCue()
+        confirmedInputEnd = nil
         outputPosition = nil
         continuation.yield(.outputInterrupted)
     }
@@ -401,17 +418,26 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         }
     }
 
-    private func publishCue(final: Bool) {
+    private func publishCue(final: Bool, turnComplete: Bool = false) {
         guard let bounds = currentBounds(), TranslationPrompt.useful(targetText) else { return }
         let start = max(0, bounds.start, lastFinalEnd ?? 0)
-        guard bounds.end > start else { return }
+        let span = bounds.end - start
+        guard span > 0 else { return }
+        let end: Double
+        if turnComplete, let confirmedInputEnd, confirmedInputEnd > start {
+            end = confirmedInputEnd
+        } else {
+            let remaining = min(0.25, span / 3)
+            let estimate = max(outputPosition ?? start, start + max(0.35, Double(targetText.count) / 14))
+            end = min(bounds.end - remaining, estimate)
+        }
         continuation.yield(.translation(result: LiveTranslationResult(source: sourceText, translated: targetText),
-                                        startTime: start, endTime: bounds.end, isFinal: final))
-        if final { lastFinalEnd = bounds.end }
+                                        startTime: start, endTime: end, isFinal: final))
+        if final { lastFinalEnd = end }
     }
 
-    private func finishCue() {
-        publishCue(final: true)
+    private func finishCue(turnComplete: Bool = false) {
+        publishCue(final: true, turnComplete: turnComplete)
         clearCue()
     }
 
@@ -494,7 +520,7 @@ private struct GeminiLiveServerMessage: Decodable, Sendable {
         }
     }
 
-    struct Turn: Decodable, Sendable { let parts: [Part] }
+    struct Turn: Decodable, Sendable { let parts: [Part]? }
     struct Part: Decodable, Sendable {
         let inlineData: Audio?
     }

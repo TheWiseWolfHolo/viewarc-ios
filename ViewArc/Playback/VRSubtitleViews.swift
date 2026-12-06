@@ -205,7 +205,8 @@ private struct WorldSubtitleView: UIViewRepresentable {
                 let x = direction.x / (direction.z * tangent * Float(bounds.width / bounds.height))
                 let y = direction.y / (direction.z * tangent)
                 let fade = max(0, min(1, (1 - max(abs(x), abs(y))) * 6))
-                let scale = CGFloat(2.4 / preferences.worldDistance * preferences.worldScale)
+                let distance = min(max(preferences.worldDistance, 1.5), 4)
+                let scale = CGFloat(2.4 / distance * preferences.worldScale)
                 box.layer.opacity = fade
                 box.layer.position = CGPoint(x: bounds.width * (0.5 + CGFloat(x) * 0.5), y: bounds.height * (0.5 - CGFloat(y) * 0.5))
                 var perspective = CATransform3DIdentity
@@ -220,24 +221,25 @@ private struct WorldSubtitleView: UIViewRepresentable {
     }
 }
 
-@MainActor
-final class WorldSubtitleMetalOverlay {
+final class WorldSubtitleMetalOverlay: @unchecked Sendable {
     private struct Uniforms {
         var rotation: SIMD4<Float>
         var camera: SIMD4<Float>
         var size: SIMD4<Float>
     }
 
-    private struct Caption: Equatable {
+    private struct Caption: Equatable, Sendable {
         let text: String
         let size: Double
         let color: SubtitleColor
         let opacity: Double
         let outline: Double
         let shadow: Double
+        let italic: Bool
 
-        init(_ text: String, _ settings: SubtitlePreferences) {
+        init(_ text: String, _ settings: SubtitlePreferences, italic: Bool) {
             self.text = text
+            self.italic = italic
             size = min(max(settings.fontSize, 14), 44)
             color = settings.color
             opacity = min(max(settings.backgroundOpacity, 0), 0.9)
@@ -246,30 +248,74 @@ final class WorldSubtitleMetalOverlay {
         }
     }
 
+    private struct State {
+        var caption: Caption?
+        var texture: (any MTLTexture)?
+        var preferences = SubtitlePreferences()
+        var revision: UInt64 = 0
+    }
+
     private let device: any MTLDevice
-    private var pipelines: [MTLPixelFormat: any MTLRenderPipelineState] = [:]
-    private var cached: (caption: Caption, texture: any MTLTexture)?
+    private let raster = DispatchQueue(label: "ViewArc.VR.WorldSubtitle", qos: .userInitiated)
+    private let lock = NSLock()
+    private var state = State()
+    private let sdr: (any MTLRenderPipelineState)?
+    private let hdr: (any MTLRenderPipelineState)?
 
-    init(device: any MTLDevice) { self.device = device }
+    init(device: any MTLDevice) {
+        self.device = device
+        let library = device.makeDefaultLibrary()
+        sdr = Self.pipeline(for: .bgra8Unorm, device: device, library: library)
+        hdr = Self.pipeline(for: .rgba16Float, device: device, library: library)
+    }
 
-    func clear() { cached = nil }
+    var revision: UInt64 { lock.withLock { state.revision } }
 
-    func draw(text: String, preferences: SubtitlePreferences, rotation: SIMD4<Float>, aspect: Float,
-              tangent: Float, anchorYaw: Float, extended: Bool, colorFormat: MTLPixelFormat,
-              encoder: any MTLRenderCommandEncoder) {
-        guard !text.isEmpty, aspect > 0, tangent > 0 else { clear(); return }
-        let caption = Caption(text, preferences)
-        if cached?.caption != caption {
-            cached = makeTexture(caption).map { (caption, $0) }
+    func clear() {
+        lock.withLock {
+            guard state.caption != nil else { return }
+            state.caption = nil
+            state.texture = nil
+            state.revision &+= 1
         }
-        guard let texture = cached?.texture, let pipeline = pipeline(for: colorFormat) else { return }
+    }
+
+    func prepare(text: String, preferences: SubtitlePreferences, italic: Bool) {
+        guard !text.isEmpty else { clear(); return }
+        let caption = Caption(text, preferences, italic: italic)
+        let changed = lock.withLock {
+            if state.preferences != preferences { state.revision &+= 1 }
+            state.preferences = preferences
+            guard state.caption != caption else { return false }
+            state.caption = caption
+            state.texture = nil
+            state.revision &+= 1
+            return true
+        }
+        guard changed else { return }
+        raster.async { [weak self] in
+            guard let self, self.lock.withLock({ self.state.caption == caption && self.state.texture == nil }) else { return }
+            let texture = self.makeTexture(caption)
+            self.lock.withLock {
+                guard self.state.caption == caption else { return }
+                self.state.texture = texture
+                self.state.revision &+= 1
+            }
+        }
+    }
+
+    func drawPrepared(rotation: SIMD4<Float>, aspect: Float, tangent: Float, anchorYaw: Float,
+                      extended: Bool, colorFormat: MTLPixelFormat, wideColor: Bool,
+                      encoder: any MTLRenderCommandEncoder) {
+        let (texture, preferences) = lock.withLock { (state.texture, state.preferences) }
+        guard aspect > 0, tangent > 0, let texture, let pipeline = colorFormat == .rgba16Float ? hdr : sdr else { return }
         let scale = Float(min(max(preferences.worldScale, 0.5), 2))
         let fullWidth = max(0.6, Float(texture.width) / 600) * scale
         let height = fullWidth * Float(texture.height) / Float(texture.width)
         let distance = Float(min(max(preferences.worldDistance, 1.5), 4))
         let pitch = Float(min(max(preferences.worldPitchDegrees, -35), 15) * .pi / 180)
         var uniforms = Uniforms(rotation: rotation, camera: SIMD4(aspect, tangent, anchorYaw, pitch),
-                               size: SIMD4(distance, fullWidth / distance, height, extended ? 1 : 0))
+                               size: SIMD4(distance, fullWidth / distance, height, extended ? 1 : wideColor ? 2 : 0))
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -277,9 +323,9 @@ final class WorldSubtitleMetalOverlay {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 16 * 6)
     }
 
-    private func pipeline(for format: MTLPixelFormat) -> (any MTLRenderPipelineState)? {
-        if let state = pipelines[format] { return state }
-        guard let library = device.makeDefaultLibrary(),
+    private static func pipeline(for format: MTLPixelFormat, device: any MTLDevice,
+                                 library: (any MTLLibrary)?) -> (any MTLRenderPipelineState)? {
+        guard let library,
               let vertex = library.makeFunction(name: "worldSubtitleVertex"),
               let fragment = library.makeFunction(name: "worldSubtitleFragment") else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
@@ -292,9 +338,7 @@ final class WorldSubtitleMetalOverlay {
         color.destinationRGBBlendFactor = .oneMinusSourceAlpha
         color.sourceAlphaBlendFactor = .one
         color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        guard let state = try? device.makeRenderPipelineState(descriptor: descriptor) else { return nil }
-        pipelines[format] = state
-        return state
+        return try? device.makeRenderPipelineState(descriptor: descriptor)
     }
 
     private func makeTexture(_ caption: Caption) -> (any MTLTexture)? {
@@ -312,8 +356,13 @@ final class WorldSubtitleMetalOverlay {
         case .cyan: color = UIColor(red: 0.40, green: 0.91, blue: 0.98, alpha: 1)
         case .green: color = UIColor(red: 0.73, green: 0.97, blue: 0.63, alpha: 1)
         }
+        let regular = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let font = caption.italic
+            ? regular.fontDescriptor.withSymbolicTraits(.traitItalic).map { UIFont(descriptor: $0, size: fontSize) }
+                ?? UIFont.italicSystemFont(ofSize: fontSize)
+            : regular
         let text = NSAttributedString(string: String(caption.text.prefix(800)), attributes: [
-            .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold), .foregroundColor: color,
+            .font: font, .foregroundColor: color,
             .paragraphStyle: paragraph, .strokeColor: UIColor.black, .strokeWidth: -caption.outline * 275 / Double(fontSize),
             .shadow: shadow,
         ])

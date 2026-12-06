@@ -30,7 +30,11 @@ enum ArcTheme {
     static let error = color(0xB91C1C, 0xF87171)
     static let timecode = Font.system(.caption, design: .monospaced, weight: .medium)
     static let hudAnimation = Animation.easeOut(duration: 0.2)
-    static let drawerAnimation = Animation.spring(response: 0.32, dampingFraction: 0.88)
+    static let drawerAnimation = Animation.spring(response: 0.28, dampingFraction: 0.90)
+    static let artworkGloss = LinearGradient(colors: [.white.opacity(0.18), .white.opacity(0.05)],
+                                              startPoint: .top, endPoint: .bottom)
+    static let glassGloss = LinearGradient(colors: [.white.opacity(0.26), .white.opacity(0.08)],
+                                            startPoint: .top, endPoint: .bottom)
 
     static let heroBackdropScrim = LinearGradient(stops: [
         .init(color: .black.opacity(0.35), location: 0), .init(color: .clear, location: 0.22),

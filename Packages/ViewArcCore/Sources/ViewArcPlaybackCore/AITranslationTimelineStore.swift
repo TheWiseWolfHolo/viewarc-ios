@@ -21,7 +21,11 @@ public struct AITranslationTimelineKey: Codable, Hashable, Sendable {
     var diskIdentifier: String {
         let values = [serverID, itemID, mediaSourceID, String(audioStreamIndex), targetLanguage]
         let grouped = values.map { "\($0.utf8.count):\($0)" }.joined()
-        let bytes = Data(grouped.utf8)
+        return Self.diskIdentifier(grouped)
+    }
+
+    fileprivate static func diskIdentifier(_ value: String) -> String {
+        let bytes = Data(value.utf8)
         #if canImport(CryptoKit)
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         #else
@@ -114,12 +118,16 @@ public actor AITranslationTimelineStore {
     private let fileManager = FileManager.default
     private let maxFileSize = 16 * 1024 * 1024
     private var snapshots: [AITranslationTimelineKey: AITranslationTimelineSnapshot] = [:]
+    private var recency: [AITranslationTimelineKey] = []
     private var revision: UInt64 = 0
 
     public init(directory: URL) { self.directory = directory }
 
     public func load(for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
-        if let cached = snapshots[key] { return cached }
+        if let cached = snapshots[key] {
+            touch(key)
+            return cached
+        }
         let file = subtitleFile(for: key)
         guard fileManager.fileExists(atPath: file.path) else {
             var snapshot = AITranslationTimelineSnapshot.empty
@@ -149,12 +157,12 @@ public actor AITranslationTimelineStore {
                 for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
         let current = (try? load(for: key)) ?? .empty
         var next = current.adding(cues, coverage: coverage)
-        revision &+= 1
-        next.revision = revision
-        remember(next, for: key)
+        next.revision = revision &+ 1
         let encoded = try JSONEncoder().encode(FileRecord(key: key, snapshot: next))
         guard encoded.count <= maxFileSize else { throw Failure.invalidTimeline }
         try write(encoded, to: subtitleFile(for: key))
+        revision = next.revision
+        remember(next, for: key)
         return next
     }
 
@@ -175,7 +183,9 @@ public actor AITranslationTimelineStore {
 
     public func clear() throws {
         snapshots.removeAll()
+        recency.removeAll()
         revision &+= 1
+        if fileManager.fileExists(atPath: exportDirectory.path) { try fileManager.removeItem(at: exportDirectory) }
         guard fileManager.fileExists(atPath: directory.path) else { return }
         let files = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         for file in files where Self.isManaged(file) { try fileManager.removeItem(at: file) }
@@ -187,17 +197,26 @@ public actor AITranslationTimelineStore {
         let text = snapshot.cues.enumerated().map { index, cue in
             "\(index + 1)\n\(Self.srtTime(cue.startTime)) --> \(Self.srtTime(cue.endTime))\n\(cue.displayText(bilingual: bilingual))\n"
         }.joined(separator: "\n")
-        let filename = "ViewArc-\(UUID().uuidString)-\(bilingual ? "bilingual" : "translation").srt"
-        let file = directory.appendingPathComponent(filename)
+        let filename = "ViewArc-\(key.diskIdentifier)-\(bilingual ? "bilingual" : "translation").srt"
+        let file = exportDirectory.appendingPathComponent(filename)
         try write(Data(text.utf8), to: file)
         return file
     }
 
     private func remember(_ snapshot: AITranslationTimelineSnapshot, for key: AITranslationTimelineKey) {
-        if snapshots[key] == nil, snapshots.count >= 8, let oldest = snapshots.keys.first {
-            snapshots.removeValue(forKey: oldest)
-        }
+        touch(key)
+        if recency.count > 8 { snapshots.removeValue(forKey: recency.removeFirst()) }
         snapshots[key] = snapshot
+    }
+
+    private func touch(_ key: AITranslationTimelineKey) {
+        recency.removeAll(where: { $0 == key })
+        recency.append(key)
+    }
+
+    private var exportDirectory: URL {
+        let id = AITranslationTimelineKey.diskIdentifier(directory.standardizedFileURL.path)
+        return fileManager.temporaryDirectory.appendingPathComponent("ViewArc-TranslatedSubtitles-\(id)", isDirectory: true)
     }
 
     private func subtitleFile(for key: AITranslationTimelineKey) -> URL {
@@ -211,7 +230,7 @@ public actor AITranslationTimelineStore {
     }
 
     private func write(_ data: Data, to file: URL) throws {
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         #if os(iOS)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else

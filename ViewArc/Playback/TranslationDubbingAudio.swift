@@ -4,7 +4,6 @@ import Foundation
 // AVAudioEngine and all scheduling state are confined to audioQueue.
 final class TranslationDubbingAudio: @unchecked Sendable {
     enum Event: Sendable { case started, drained, unavailable }
-    private enum Failure: Error { case format }
 
     private struct Chunk {
         let pcm: Data
@@ -21,11 +20,40 @@ final class TranslationDubbingAudio: @unchecked Sendable {
     private var pending: [Chunk] = []
     private var scheduledCount = 0
     private var scheduledThrough = 0.0
+    private var outputGeneration: UInt64 = 0
+    private var interrupted = false
     private var position = 0.0
     private var volume: Float = 1
     private var stopped = false
+    private var sessionObservers: [any NSObjectProtocol] = []
+    private var engineObserver: (any NSObjectProtocol)?
 
-    init(onEvent: @escaping @Sendable (Event) -> Void) { self.onEvent = onEvent }
+    init(onEvent: @escaping @Sendable (Event) -> Void) {
+        self.onEvent = onEvent
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        sessionObservers = [center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: nil) { [weak self] note in
+            guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
+            let interrupted = type == .began
+            self?.audioQueue.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.interrupted = interrupted
+                self.resetOutput()
+            }
+        }, center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: nil) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.interrupted = false
+                self.resetOutput()
+            }
+        }]
+    }
+
+    deinit {
+        for observer in sessionObservers { NotificationCenter.default.removeObserver(observer) }
+        if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
+    }
 
     func update(position: Double, volume: Float) {
         audioQueue.async {
@@ -43,7 +71,9 @@ final class TranslationDubbingAudio: @unchecked Sendable {
         audioQueue.async {
             guard !self.stopped, pcm.count >= 2,
                   pcm.count.isMultiple(of: 2), position.isFinite else { return }
-            let chunk = Chunk(pcm: pcm, time: position)
+            let lastEnd = self.pending.last?.end ?? self.scheduledThrough
+            let delay = lastEnd - position
+            let chunk = Chunk(pcm: pcm, time: delay > 0 && delay <= 0.25 ? lastEnd : position)
             guard chunk.end > self.position, position <= self.position + 6, self.pending.count < 60 else { return }
             self.pending.append(chunk)
             self.deliver()
@@ -58,28 +88,40 @@ final class TranslationDubbingAudio: @unchecked Sendable {
         guard !stopped else { return }
         stopped = true
         pending.removeAll()
+        resetOutput()
+    }
+
+    private func resetOutput() {
+        outputGeneration &+= 1
+        if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
+        engineObserver = nil
+        let hadAudio = scheduledCount > 0
+        scheduledCount = 0
+        scheduledThrough = 0
         node?.stop()
         engine?.stop()
         engine = nil
         node = nil
         format = nil
+        if hadAudio { onEvent(.drained) }
     }
 
     private func deliver() {
-        guard position.isFinite else { return }
+        guard !interrupted, position.isFinite else { return }
+        if engine?.isRunning == false { resetOutput() }
         while let next = pending.first, next.time <= position + 0.08 {
             pending.removeFirst()
             let start = max(position, scheduledThrough, next.time)
             guard next.end > start else { continue }
-            if engine == nil {
-                do { try configureOutput() }
-                catch {
-                    stopOutput()
-                    onEvent(.unavailable)
-                    return
-                }
+            if engine == nil, !configureOutput() {
+                stopOutput()
+                onEvent(.unavailable)
+                return
             }
-            guard let format, let node else { return }
+            guard let format, let node, let engine, engine.isRunning else {
+                resetOutput()
+                return
+            }
             let skipped = min(next.frames, Int((max(0, start - next.time) * 24_000).rounded(.down)))
             let frames = next.frames - skipped
             guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
@@ -91,33 +133,43 @@ final class TranslationDubbingAudio: @unchecked Sendable {
                     data[index] = Float(Int16(bitPattern: UInt16(littleEndian: bits))) / 32_768
                 }
             }
-            scheduledThrough = next.end
-            scheduledCount += 1
-            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            let generation = outputGeneration
+            let scheduled = VAScheduleDubbingAudio(engine, node, buffer) { [weak self] in
                 self?.audioQueue.async { [weak self] in
-                    guard let self, !self.stopped else { return }
+                    guard let self, !self.stopped, self.outputGeneration == generation else { return }
                     self.scheduledCount -= 1
                     if self.scheduledCount == 0 { self.onEvent(.drained) }
                 }
             }
-            if !node.isPlaying { node.play() }
+            guard scheduled else { resetOutput(); return }
+            scheduledThrough = next.end
+            scheduledCount += 1
             if scheduledCount == 1 { onEvent(.started) }
         }
     }
 
-    private func configureOutput() throws {
+    private func configureOutput() -> Bool {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) else {
-            throw Failure.format
+            return false
         }
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         node.volume = volume
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        engine.prepare()
-        try engine.start()
+        let generation = outputGeneration
+        let observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                guard let self, !self.stopped, self.outputGeneration == generation else { return }
+                self.resetOutput()
+            }
+        }
+        guard VAStartDubbingOutput(engine, node, format) else {
+            NotificationCenter.default.removeObserver(observer)
+            return false
+        }
+        engineObserver = observer
         self.engine = engine
         self.node = node
         self.format = format
+        return true
     }
 }

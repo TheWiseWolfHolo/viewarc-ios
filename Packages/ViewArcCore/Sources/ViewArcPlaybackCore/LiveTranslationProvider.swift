@@ -44,8 +44,10 @@ public struct LiveTranslationEndpoint: Sendable, CustomStringConvertible, Custom
         var components = try components()
         var path = components.percentEncodedPath
         while path.hasSuffix("/") { path.removeLast() }
-        if !path.hasSuffix("/\(version)/\(resource)") {
-            if !path.hasSuffix("/\(version)") { path += "/\(version)" }
+        if !path.hasSuffix("/\(resource)") {
+            if path.range(of: #"/v[0-9]+(?:[a-z][a-z0-9]*)?(?:/|$)"#, options: [.regularExpression, .caseInsensitive]) == nil {
+                path += "/\(version)"
+            }
             path += "/\(resource)"
         }
         components.percentEncodedPath = path

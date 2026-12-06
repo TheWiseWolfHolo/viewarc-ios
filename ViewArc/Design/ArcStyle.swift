@@ -51,6 +51,7 @@ struct MediaArtwork: View {
     var preferred: [ImageKind] = [.primary]
     var fit = false
     var rounded = true
+    var cornerRadius: CGFloat = 12
     var contentAlignment: Alignment = .center
     var onImageAvailability: ((Bool) -> Void)? = nil
     @Environment(\.displayScale) private var displayScale
@@ -72,6 +73,7 @@ struct MediaArtwork: View {
         let identity = Identity(account: account.profile.id, item: item.id, width: pixels, references: references)
         let cached = references.lazy.compactMap { model.thumbnails.cachedImage(for: account, reference: $0, width: pixels) }.first
         let placeholderHash = fit ? nil : references.compactMap(\.blurHash).first
+        let shape = RoundedRectangle(cornerRadius: rounded ? cornerRadius : 0, style: .continuous)
         GeometryReader { proxy in
             ZStack {
                 if !fit { ArcPalette.surface }
@@ -89,11 +91,22 @@ struct MediaArtwork: View {
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: contentAlignment).clipped()
         }
         .aspectRatio(ratio, contentMode: .fit)
-        .clipShape(.rect(cornerRadius: rounded ? 10 : 0))
-        .overlay { if !fit, rounded { RoundedRectangle(cornerRadius: 10).strokeBorder(ArcTheme.strokeHairline).allowsHitTesting(false) } }
+        .clipShape(shape)
+        .overlay { if !fit, rounded { shape.strokeBorder(ArcTheme.artworkGloss, lineWidth: 0.5).allowsHitTesting(false) } }
         .accessibilityHidden(true)
         .task(id: identity) {
-            if cached != nil { onImageAvailability?(true); return }
+            if let cached {
+                loaded = identity
+                image = cached
+                onImageAvailability?(true)
+                return
+            }
+            if loaded == identity, image != nil {
+                onImageAvailability?(true)
+                return
+            }
+            loaded = nil
+            image = nil
             onImageAvailability?(false)
             guard !references.isEmpty else { return }
             do {
@@ -113,6 +126,36 @@ struct MediaArtwork: View {
                   !Task.isCancelled else { return }
             placeholder = (hash, image)
         }
+    }
+}
+
+struct ArcDetailHero<Title: View>: View {
+    let model: AppModel
+    let account: JellyfinAccount
+    let item: MediaItem
+    let height: CGFloat
+    @ViewBuilder let title: () -> Title
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let motionDisabled = reduceMotion
+        let heroHeight = height
+        GeometryReader { proxy in
+            MediaArtwork(model: model, account: account, item: item, width: 1280,
+                         ratio: max(0.01, proxy.size.width / heroHeight), preferred: [.backdrop, .thumb, .primary], rounded: false)
+                .clipped()
+                .visualEffect { content, geometry in
+                    let y = motionDisabled ? 0 : geometry.frame(in: .scrollView(axis: .vertical)).minY
+                    content
+                        .scaleEffect(1 + max(0, y) / heroHeight, anchor: .bottom)
+                        .offset(y: y < 0 ? -0.25 * y : 0)
+                }
+                .overlay { ArcTheme.heroBackdropScrim.allowsHitTesting(false) }
+                .overlay(alignment: .bottomLeading) {
+                    title().padding(.horizontal, UIDevice.current.userInterfaceIdiom == .pad ? 24 : 16).padding(.bottom, 12)
+                }
+        }
+        .frame(height: height)
     }
 }
 

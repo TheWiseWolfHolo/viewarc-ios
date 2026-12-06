@@ -18,8 +18,9 @@ struct CatalogVideoFilterPills: View {
                 if showsFavorite {
                     ArcFilterPill(title: "已收藏", selected: filters.favorite) { filters.favorite.toggle() }
                 }
-            }
+            }.scrollTargetLayout()
         }
+        .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
         .scrollIndicators(.hidden)
     }
 }
@@ -27,6 +28,7 @@ struct CatalogVideoFilterPills: View {
 struct CatalogSortMenu: View {
     @Binding var sort: MediaSort
     var allowsRelevance = false
+    var iconOnly = false
 
     var body: some View {
         Menu {
@@ -37,7 +39,12 @@ struct CatalogSortMenu: View {
                 }
             }
         } label: {
-            Label("排序", systemImage: "arrow.up.arrow.down")
+            if iconOnly {
+                Label("排序", systemImage: "arrow.up.arrow.down").labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            } else {
+                Label("排序", systemImage: "arrow.up.arrow.down")
+            }
         }
     }
 }

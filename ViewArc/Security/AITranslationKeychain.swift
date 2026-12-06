@@ -23,7 +23,7 @@ actor AITranslationKeychain {
     func store(_ key: String, for slot: AITranslationPreferences.Slot, at url: URL) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 4_096,
-              !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+              trimmed.utf8.allSatisfy({ (0x21...0x7e).contains($0) }) else {
             throw AITranslationConfigurationError.invalidKey
         }
         let query = attributes(for: slot, at: url)

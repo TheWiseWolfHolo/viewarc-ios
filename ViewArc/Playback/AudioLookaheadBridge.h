@@ -17,4 +17,13 @@ int32_t VAAudioLookaheadRead(VAAudioLookahead * _Nonnull decoder, const uint8_t 
                             double * _Nonnull startPTS);
 void VAAudioLookaheadClose(VAAudioLookahead * _Nullable decoder);
 
+#ifdef __OBJC__
+#import <AVFoundation/AVFoundation.h>
+
+BOOL VAStartDubbingOutput(AVAudioEngine * _Nonnull engine, AVAudioPlayerNode * _Nonnull node,
+                          AVAudioFormat * _Nonnull format);
+BOOL VAScheduleDubbingAudio(AVAudioEngine * _Nonnull engine, AVAudioPlayerNode * _Nonnull node,
+                            AVAudioPCMBuffer * _Nonnull buffer, void (^ _Nonnull completion)(void));
+#endif
+
 #endif

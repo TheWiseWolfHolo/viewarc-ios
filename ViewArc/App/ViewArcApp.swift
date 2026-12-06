@@ -53,6 +53,13 @@ struct SearchRequest: Equatable {
     let intent: SearchIntent
 }
 
+enum CatalogRoute: Hashable {
+    case play(item: MediaItem, siblings: [MediaItem] = [])
+    case person(id: String, name: String, initial: MediaItem?, tag: String?)
+    case episode(item: MediaItem, siblings: [MediaItem])
+    case cast(people: [MediaPerson])
+}
+
 struct PlaybackCatalogUpdate: Equatable {
     let id = UUID()
     let accountID: String
@@ -74,7 +81,6 @@ private struct AppRoot: View {
     @State private var addingFromSettings = false
     @State private var libraryTabs: [MediaItem] = []
     @State private var paths: [String: NavigationPath] = [:]
-    @State private var rootRevisions: [String: Int] = [:]
 
     private var loginRequest: Binding<AccountProfile?> {
         Binding(get: { model.reauthenticationProfile }, set: { model.reauthenticationProfile = $0 })
@@ -146,34 +152,34 @@ private struct AppRoot: View {
     private func tabs(_ account: JellyfinAccount) -> some View {
         TabView(selection: tabSelection) {
             Tab("首页", systemImage: "house", value: "home") {
-                stack("home") { HomeView(model: model, account: account) }
+                stack("home", account: account) { HomeView(model: model, account: account) }
             }
             Tab("媒体库", systemImage: "rectangle.stack", value: "libraries") {
-                stack("libraries") { LibrariesView(model: model, account: account) }
+                stack("libraries", account: account) { LibrariesView(model: model, account: account) }
             }
             Tab("演员", systemImage: "person.2", value: "people") {
-                stack("people") { PeopleDirectoryView(model: model, account: account) }
+                stack("people", account: account) { PeopleDirectoryView(model: model, account: account) }
             }
             Tab("收藏", systemImage: "heart", value: "favorites") {
-                stack("favorites") { FavoritesView(model: model, account: account) }
+                stack("favorites", account: account) { FavoritesView(model: model, account: account) }
             }
             if widthClass == .regular {
                 Tab("设置", systemImage: "gearshape", value: "settings") {
-                    stack("settings") { SettingsView(model: model) { showingLogin = true } }
+                    stack("settings", account: account) { SettingsView(model: model) { showingLogin = true } }
                 }
                 if !libraryTabs.isEmpty {
                     TabSection("我的媒体库") {
                         ForEach(libraryTabs, id: \.id) { library in
                             let key = "library/\(library.id)"
                             Tab(library.name, systemImage: "rectangle.stack", value: key) {
-                                stack(key) { DirectoryView(model: model, account: account, folder: library) }
+                                stack(key, account: account) { DirectoryView(model: model, account: account, folder: library) }
                             }
                         }
                     }
                 }
             }
             Tab(value: "search", role: .search) {
-                stack("search") { GlobalSearchView(model: model, account: account) }
+                stack("search", account: account) { GlobalSearchView(model: model, account: account) }
             }
         }
         .tabViewStyle(.sidebarAdaptable)
@@ -189,7 +195,6 @@ private struct AppRoot: View {
         .onChange(of: model.active?.profile.id) { previous, value in
             if previous != value {
                 paths = [:]
-                rootRevisions = [:]
                 libraryTabs = []
                 if selectedTab.hasPrefix("library/") { selectedTab = "libraries" }
             }
@@ -206,7 +211,6 @@ private struct AppRoot: View {
         .onChange(of: model.searchRequest?.id) { _, request in
             guard request != nil else { return }
             paths["search"] = NavigationPath()
-            rootRevisions["search", default: 0] += 1
             selectedTab = "search"
         }
     }
@@ -216,20 +220,31 @@ private struct AppRoot: View {
     }
 
     private func selectTab(_ tab: String) {
-        if tab == selectedTab {
-            if paths[tab]?.isEmpty == false {
-                paths[tab] = NavigationPath()
-            } else {
-                rootRevisions[tab, default: 0] += 1
-            }
+        if tab == selectedTab, paths[tab]?.isEmpty == false {
+            paths[tab] = NavigationPath()
         }
         selectedTab = tab
     }
 
-    private func stack<Content: View>(_ tab: String, @ViewBuilder content: () -> Content) -> some View {
+    private func stack<Content: View>(_ tab: String, account: JellyfinAccount, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack(path: Binding(get: { paths[tab] ?? NavigationPath() }, set: { paths[tab] = $0 })) {
             content()
-        }.id(rootRevisions[tab, default: 0])
+                .navigationDestination(for: MediaItem.self) { item in
+                    CatalogDestination(model: model, account: account, item: item)
+                }
+                .navigationDestination(for: CatalogRoute.self) { route in
+                    switch route {
+                    case let .play(item, siblings):
+                        MediaDetailsView(model: model, account: account, initial: item, siblingEpisodes: siblings, autoplay: true)
+                    case let .person(id, name, initial, tag):
+                        PersonDetailView(model: model, account: account, personID: id, name: name, initial: initial, initialTag: tag)
+                    case let .episode(item, siblings):
+                        MediaDetailsView(model: model, account: account, initial: item, siblingEpisodes: siblings)
+                    case let .cast(people):
+                        CastDirectoryView(model: model, account: account, people: people)
+                    }
+                }
+        }
     }
 
     private struct LibraryTabRequest: Equatable {
@@ -238,7 +253,8 @@ private struct AppRoot: View {
     }
 
     private func loadLibraryTabs(_ account: JellyfinAccount, force: Bool = false) async {
-        if let cache = model.catalogCache.shelf(.libraries, for: account.profile) {
+        if let cache = await model.catalogCache.restoreShelf(.libraries, for: account.profile) {
+            guard !Task.isCancelled, model.isCurrent(account) else { return }
             libraryTabs = cache.value
             if cache.isFresh, !force { return }
         }
@@ -281,6 +297,7 @@ final class AppModel {
     private(set) var searchRequest: SearchRequest?
     var reauthenticationProfile: AccountProfile?
     private(set) var favoritesRevision = 0
+    private(set) var latestFavoriteChange: (item: MediaItem, value: Bool)?
     private(set) var playbackUpdates: PlaybackCatalogUpdate?
     @ObservationIgnored private var retryingPlaybackReport = false
     @ObservationIgnored private var peoplePaging: [String: Bool] = [:]
@@ -324,6 +341,7 @@ final class AppModel {
         selectedProfile = profile
         reauthenticationProfile = nil
         searchRequest = nil
+        latestFavoriteChange = nil
         playbackUpdates = nil
         active = nil
         latestPlaybackDiagnostic = nil
@@ -355,6 +373,10 @@ final class AppModel {
         searchRequest = SearchRequest(intent: intent)
     }
 
+    func consumeSearchRequest(_ id: UUID) {
+        if searchRequest?.id == id { searchRequest = nil }
+    }
+
     func catalogVocabulary(for account: JellyfinAccount) async throws -> LibraryFilters {
         let key = Self.preferenceID(account.profile.id)
         let clock = ContinuousClock()
@@ -370,6 +392,8 @@ final class AppModel {
         let key = Self.preferenceID(account.profile.id)
         if let cached = peoplePaging[key] { return cached }
         let version = try await client.serverVersion(on: account.profile.server)
+        try Task.checkCancellation()
+        guard isCurrent(account) else { throw CancellationError() }
         let components = version.split(separator: ".").prefix(2).compactMap { Int($0) }
         let supported = components.count == 2 && (components[0] > 10 || (components[0] == 10 && components[1] >= 12))
         peoplePaging[key] = supported
@@ -407,6 +431,9 @@ final class AppModel {
             try vault.remove(profile)
             catalogCache.remove(for: profile)
             userData.remove(account: profile.id)
+            let cacheKey = Self.preferenceID(profile.id)
+            vocabularies.removeValue(forKey: cacheKey)
+            peoplePaging.removeValue(forKey: cacheKey)
             profiles = try vault.profiles()
             if !profiles.contains(where: { $0.server == profile.server }) {
                 UserDefaults.standard.removeObject(forKey: Self.httpConsentKey(for: profile.server))
@@ -418,6 +445,7 @@ final class AppModel {
                 selectedProfile = nil
                 reauthenticationProfile = nil
                 searchRequest = nil
+                latestFavoriteChange = nil
                 playbackUpdates = nil
                 clearReportIssue()
                 latestPlaybackDiagnostic = nil
@@ -457,20 +485,26 @@ final class AppModel {
     func updateUserData(_ field: UserDataStore.Field, value: Bool, item: MediaItem, account: JellyfinAccount) async throws {
         guard isCurrent(account) else { throw CancellationError() }
         guard let change = userData.begin(field, value: value, item: item.id, account: account.profile.id) else { return }
+        let confirmed: Bool
         do {
             let state: UserItemData
             switch field {
             case .favorite: state = try await client.setFavorite(for: account, itemID: item.id, isFavorite: value)
             case .watched: state = try await client.setPlayed(for: account, itemID: item.id, isPlayed: value)
             }
-            guard isCurrent(account) else { throw CancellationError() }
-            userData.finish(change, value: (field == .favorite ? state.isFavorite : state.played) ?? value)
-            catalogCache.invalidatePlayback(for: account.profile, itemID: item.id)
-            if field == .favorite { favoritesRevision += 1 }
+            confirmed = (field == .favorite ? state.isFavorite : state.played) ?? value
+            userData.finish(change, value: confirmed)
         } catch {
             userData.finish(change, value: nil)
             handle(error, account: account)
             throw error
+        }
+        if profiles.contains(where: { $0.id == account.profile.id }) {
+            catalogCache.invalidatePlayback(for: account.profile, itemID: item.id)
+        }
+        if isCurrent(account), field == .favorite {
+            latestFavoriteChange = (item, confirmed)
+            favoritesRevision += 1
         }
     }
 

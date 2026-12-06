@@ -1,7 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct AITranslationSyncSettingsView: View {
+struct AITranslationSyncSettingsView<ProfileActions: View>: View {
+    @ViewBuilder let profileActions: () -> ProfileActions
     @State private var sync = AITranslationProfileSync.shared
     @State private var choosingFolder = false
     @State private var setup: Setup?
@@ -37,7 +38,8 @@ struct AITranslationSyncSettingsView: View {
     private var requiresChoice: Bool { !sync.hasSharedVersion || sync.needsResolution }
 
     var body: some View {
-        Section("配置同步") {
+        Section("配置与同步") {
+            profileActions()
             if let destination = sync.destination {
                 LabeledContent("同步位置", value: displayName(destination))
                 if requiresChoice {
@@ -90,6 +92,7 @@ struct AITranslationSyncSettingsView: View {
                 case .s3: AITranslationS3Setup()
                 }
             }
+            .presentationBackground(ArcPalette.background)
         }
         .confirmationDialog("配置同步", isPresented: $confirming, titleVisibility: .visible, presenting: choice) { action in
             Button(action.title, role: .destructive) {
@@ -148,6 +151,7 @@ private struct AITranslationS3Setup: View {
     @State private var accessKeyID = ""
     @State private var secretAccessKey = ""
     @State private var sessionToken = ""
+    @State private var issue: String?
 
     private enum Provider: CaseIterable, Identifiable {
         case s3, r2
@@ -159,10 +163,11 @@ private struct AITranslationS3Setup: View {
         Form {
             destinationSection
             credentialSection
-            if case .error = sync.status {
-                Text(sync.status.title).font(.footnote).foregroundStyle(ArcTheme.warning)
+            if let issue {
+                Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning).listRowBackground(ArcTheme.surfaceCard)
             }
         }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("关联 S3 兼容存储")
         .interactiveDismissDisabled(sync.busy)
         .toolbar {
@@ -171,7 +176,7 @@ private struct AITranslationS3Setup: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("关联", action: connect)
-                    .disabled(sync.busy || endpoint.isEmpty || bucket.isEmpty || accessKeyID.isEmpty || secretAccessKey.isEmpty)
+                    .disabled(sync.busy || requiredFields.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }))
             }
         }
     }
@@ -181,37 +186,61 @@ private struct AITranslationS3Setup: View {
             Picker("服务", selection: $provider) {
                 ForEach(Provider.allCases) { Text($0.title).tag($0) }
             }
+            .pickerStyle(.segmented)
             let example = provider == .r2 ? "https://<账户 ID>.r2.cloudflarestorage.com" : "https://s3.us-east-1.amazonaws.com"
-            TextField("HTTPS 端点", text: $endpoint, prompt: Text(example))
-                .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
-            TextField("桶名", text: $bucket)
-                .autocorrectionDisabled().textInputAutocapitalization(.never)
-            if provider == .s3 {
-                TextField("区域", text: $region)
-                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+            LabeledContent("端点") {
+                TextField("HTTPS 端点", text: $endpoint, prompt: Text(example))
+                    .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
             }
-            TextField("对象键", text: $objectKey)
-                .autocorrectionDisabled().textInputAutocapitalization(.never)
+            LabeledContent("桶名") {
+                TextField("桶名", text: $bucket).autocorrectionDisabled().textInputAutocapitalization(.never)
+            }
+            if provider == .s3 {
+                LabeledContent("区域") {
+                    TextField("区域", text: $region).autocorrectionDisabled().textInputAutocapitalization(.never)
+                }
+            }
+            LabeledContent("对象键") {
+                TextField("对象键", text: $objectKey).autocorrectionDisabled().textInputAutocapitalization(.never)
+            }
         }
+        .multilineTextAlignment(.trailing)
+        .listRowBackground(ArcTheme.surfaceCard)
     }
 
     private var credentialSection: some View {
         Section("存储凭据") {
-            TextField("Access Key ID", text: $accessKeyID)
-                .autocorrectionDisabled().textInputAutocapitalization(.never)
-            SecureField("Secret Access Key", text: $secretAccessKey)
-            SecureField("Session Token（可选）", text: $sessionToken)
+            LabeledContent("Access Key ID") {
+                TextField("Access Key ID", text: $accessKeyID).autocorrectionDisabled().textInputAutocapitalization(.never)
+            }
+            LabeledContent("Secret Access Key") { SecureField("Secret Access Key", text: $secretAccessKey) }
+            LabeledContent("Session Token") { SecureField("可选", text: $sessionToken) }
         }
+        .multilineTextAlignment(.trailing)
+        .listRowBackground(ArcTheme.surfaceCard)
+    }
+
+    private var requiredFields: [String] {
+        [endpoint, bucket, objectKey, accessKeyID, secretAccessKey] + (provider == .s3 ? [region] : [])
     }
 
     private func connect() {
+        issue = nil
         Task {
-            if await sync.linkS3(endpoint: endpoint, bucket: bucket, region: provider == .r2 ? "auto" : region,
-                                 objectKey: objectKey, accessKeyID: accessKeyID, secretAccessKey: secretAccessKey,
-                                 sessionToken: sessionToken.isEmpty ? nil : sessionToken) {
+            do {
+                guard try await sync.linkS3(endpoint: endpoint, bucket: bucket, region: provider == .r2 ? "auto" : region,
+                                          objectKey: objectKey, accessKeyID: accessKeyID, secretAccessKey: secretAccessKey,
+                                          sessionToken: sessionToken.isEmpty ? nil : sessionToken) else {
+                    issue = "已有同步位置或正在同步。"
+                    return
+                }
                 secretAccessKey = ""
                 sessionToken = ""
                 dismiss()
+            } catch is CancellationError { return }
+            catch {
+                issue = (error as? AITranslationS3Failure)?.localizedDescription
+                    ?? (error as? AITranslationSyncFailure)?.localizedDescription ?? AITranslationSyncFailure.network.localizedDescription
             }
         }
     }
@@ -223,22 +252,29 @@ private struct AITranslationWebDAVSetup: View {
     @State private var address = ""
     @State private var username = ""
     @State private var password = ""
+    @State private var issue: String?
 
     var body: some View {
         Form {
             Section {
-                TextField("HTTPS JSON 文件地址", text: $address, prompt: Text("https://example.org/dav/ViewArc-AI.json"))
-                    .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
-                TextField("用户名", text: $username)
-                    .autocorrectionDisabled().textInputAutocapitalization(.never)
-                SecureField("密码", text: $password)
+                LabeledContent("地址") {
+                    TextField("HTTPS JSON 文件地址", text: $address, prompt: Text("https://example.org/dav/ViewArc-AI.json"))
+                        .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
+                }
+                LabeledContent("用户名") {
+                    TextField("用户名", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never)
+                }
+                LabeledContent("密码") { SecureField("密码", text: $password) }
             } footer: {
                 Text("匿名 WebDAV 可将用户名和密码留空。")
             }
-            if case .error = sync.status {
-                Text(sync.status.title).font(.footnote).foregroundStyle(ArcTheme.warning)
+            .multilineTextAlignment(.trailing)
+            .listRowBackground(ArcTheme.surfaceCard)
+            if let issue {
+                Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning).listRowBackground(ArcTheme.surfaceCard)
             }
         }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("关联 WebDAV")
         .interactiveDismissDisabled(sync.busy)
         .toolbar {
@@ -247,13 +283,22 @@ private struct AITranslationWebDAVSetup: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("关联") {
+                    issue = nil
                     Task {
-                        if await sync.linkWebDAV(address: address, username: username, password: password) {
+                        do {
+                            guard try await sync.linkWebDAV(address: address, username: username, password: password) else {
+                                issue = "已有同步位置或正在同步。"
+                                return
+                            }
                             password = ""
                             dismiss()
+                        } catch is CancellationError { return }
+                        catch {
+                            issue = (error as? AITranslationSyncFailure)?.localizedDescription
+                                ?? AITranslationSyncFailure.network.localizedDescription
                         }
                     }
-                }.disabled(address.isEmpty || sync.busy)
+                }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sync.busy)
             }
         }
     }
@@ -262,11 +307,7 @@ private struct AITranslationWebDAVSetup: View {
 struct AITranslationSyncLifecycle: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     @State private var sync = AITranslationProfileSync.shared
-
-    private struct LocalChange: Equatable {
-        let enabled: Bool
-        let version: UInt64
-    }
+    @State private var pendingVersion: UInt64?
 
     func body(content: Content) -> some View {
         let enabled = scenePhase == .active && sync.shouldWatch
@@ -279,11 +320,16 @@ struct AITranslationSyncLifecycle: ViewModifier {
                     catch { return }
                 }
             }
-            .task(id: LocalChange(enabled: enabled, version: sync.preferenceVersion)) {
-                guard enabled, sync.preferenceVersion > 0 else { return }
+            .onChange(of: enabled) { _, value in if !value { pendingVersion = nil } }
+            .onChange(of: sync.preferenceVersion) { _, version in
+                if enabled { pendingVersion = version }
+            }
+            .task(id: pendingVersion) {
+                guard enabled, let version = pendingVersion else { return }
                 do { try await Task.sleep(for: .seconds(2)) }
                 catch { return }
                 await sync.synchronize(.reconcile)
+                if pendingVersion == version { pendingVersion = nil }
             }
     }
 }

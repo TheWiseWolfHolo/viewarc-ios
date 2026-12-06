@@ -10,7 +10,7 @@ struct PersonPortrait: View {
     let tag: String?
     var diameter: CGFloat = 84
     @Environment(\.displayScale) private var displayScale
-    @State private var loaded: UIImage?
+    @State private var loaded: (request: PortraitRequest, image: UIImage)?
 
     private var reference: ImageReference? {
         guard let tag, !tag.isEmpty else { return nil }
@@ -22,16 +22,17 @@ struct PersonPortrait: View {
     var body: some View {
         let reference = reference
         let width = width
+        let request = PortraitRequest(accountID: account.profile.id, reference: reference, width: width)
         let cached = reference.flatMap { model.thumbnails.cachedImage(for: account, reference: $0, width: width) }
         GeometryReader { geometry in
             ZStack {
-                if let image = cached ?? loaded {
+                if let image = cached ?? (loaded?.request == request ? loaded?.image : nil) {
                     Image(uiImage: image)
                         .resizable().scaledToFill()
                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
                 } else {
                     Circle()
-                        .fill(LinearGradient(colors: [.indigo.opacity(0.68), .teal.opacity(0.62)],
+                        .fill(LinearGradient(colors: [Color(hex: 0x242836), Color(hex: 0x151822)],
                                              startPoint: .topLeading, endPoint: .bottomTrailing))
                     Text(String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)))
                         .font(.system(size: diameter * 0.37, weight: .semibold))
@@ -40,17 +41,19 @@ struct PersonPortrait: View {
             }
             .frame(width: diameter, height: diameter)
             .clipShape(Circle())
-            .overlay { Circle().strokeBorder(ArcTheme.strokeHairline) }
+            .overlay { Circle().strokeBorder(ArcTheme.artworkGloss, lineWidth: 0.5) }
         }
         .frame(width: diameter, height: diameter)
         .accessibilityHidden(true)
-        .task(id: PortraitRequest(reference: reference, width: width)) {
-            loaded = cached
-            guard let reference, cached == nil else { return }
+        .task(id: request) {
+            if let cached { loaded = (request, cached); return }
+            if loaded?.request == request { return }
+            loaded = nil
+            guard let reference else { return }
             do {
                 let image = try await model.thumbnails.image(client: model.client, account: account, reference: reference, width: width)
                 guard !Task.isCancelled, model.isCurrent(account) else { return }
-                loaded = image
+                loaded = (request, image)
             } catch is CancellationError {
                 return
             } catch {
@@ -60,6 +63,7 @@ struct PersonPortrait: View {
     }
 
     private struct PortraitRequest: Hashable {
+        let accountID: String
         let reference: ImageReference?
         let width: Int
     }
@@ -83,32 +87,25 @@ struct CastShelf: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     ArcSectionHeader(title: "演职员")
+                    Spacer()
                     if ordered.count > 20 {
-                        NavigationLink("查看全部") {
-                            ScrollView {
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 14)], spacing: 18) {
-                                    ForEach(ordered) { person in card(person) }
-                                }
-                                .padding(16)
-                            }
-                            .navigationTitle("演职员")
-                        }.font(.subheadline).frame(minHeight: 44)
+                        NavigationLink("查看全部", value: CatalogRoute.cast(people: ordered))
+                            .font(.subheadline).frame(minHeight: 44)
                     }
                 }
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(Array(ordered.prefix(20))) { person in card(person) }
                     }
+                    .scrollTargetLayout()
                 }
-                .scrollIndicators(.hidden)
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
             }
         }
     }
 
     private func card(_ person: MediaPerson) -> some View {
-        NavigationLink {
-            PersonDetailView(model: model, account: account, personID: person.id, name: person.name, initialTag: person.primaryImageTag)
-        } label: {
+        NavigationLink(value: CatalogRoute.person(id: person.id, name: person.name, initial: nil, tag: person.primaryImageTag)) {
             VStack(spacing: 5) {
                 PersonPortrait(model: model, account: account, personID: person.id, name: person.name, tag: person.primaryImageTag)
                 Text(person.name).font(.subheadline.weight(.medium)).lineLimit(2)
@@ -120,15 +117,51 @@ struct CastShelf: View {
         .buttonStyle(.plain)
     }
 
-    private func role(for person: MediaPerson) -> String {
-        if let role = person.role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty { return role }
-        return switch person.kind?.lowercased() {
-        case "actor", "gueststar": "演员"
-        case "director": "导演"
-        case "writer": "编剧"
-        case "producer": "制片"
-        case "composer": "作曲"
-        default: person.kind ?? "演职员"
+}
+
+@MainActor
+struct CastDirectoryView: View {
+    let model: AppModel
+    let account: JellyfinAccount
+    let people: [MediaPerson]
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(people) { person in
+                    NavigationLink(value: CatalogRoute.person(id: person.id, name: person.name, initial: nil, tag: person.primaryImageTag)) {
+                        HStack(spacing: 12) {
+                            PersonPortrait(model: model, account: account, personID: person.id, name: person.name,
+                                           tag: person.primaryImageTag, diameter: 56)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(person.name).font(.headline)
+                                Text(role(for: person)).font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(ArcTheme.textTertiary)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.vertical, 8).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    if person.id != people.last?.id {
+                        Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5).padding(.leading, 68)
+                    }
+                }
+            }.padding(.horizontal, 16)
         }
+        .navigationTitle("演职员")
+        .background(ArcPalette.background)
+    }
+}
+
+private func role(for person: MediaPerson) -> String {
+    if let role = person.role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty { return role }
+    return switch person.kind?.lowercased() {
+    case "actor", "gueststar": "演员"
+    case "director": "导演"
+    case "writer": "编剧"
+    case "producer": "制片"
+    case "composer": "作曲"
+    default: person.kind ?? "演职员"
     }
 }

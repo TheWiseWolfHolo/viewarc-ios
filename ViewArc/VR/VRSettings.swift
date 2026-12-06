@@ -6,6 +6,55 @@ import simd
 typealias VRProjection = ViewArcVRCore.VRProjection
 typealias VRStereoLayout = ViewArcVRCore.VRStereoLayout
 typealias StereoPacking = ViewArcVRCore.StereoPacking
+typealias VRFisheyeCurve = ViewArcVRCore.VRFisheyeCurve
+typealias VRFisheyeAspectMode = ViewArcVRCore.VRFisheyeAspectMode
+typealias VRFisheyeLensProfile = ViewArcVRCore.VRFisheyeLensProfile
+typealias VRFisheyeCalibration = ViewArcVRCore.VRFisheyeCalibration
+
+extension VRFisheyeCurve {
+    var title: String {
+        switch self {
+        case .equidistant: "等距"
+        case .equisolid: "等立体角"
+        case .stereographic: "球极投影"
+        case .polynomial: "多项式"
+        }
+    }
+}
+
+extension VRFisheyeAspectMode {
+    var title: String { self == .preserveCircle ? "自动保圆" : "铺满单眼" }
+}
+
+extension VRFisheyeLensProfile {
+    var title: String {
+        switch self {
+        case .rf52: "Canon RF52"
+        case .rf52Raw: "R5 原片"
+        case .mkx200: "MKX200"
+        case .mkx220: "MKX220"
+        case .vrca220: "VRCA220"
+        case .equisolid180: "等立体角 180°"
+        default: projection.title
+        }
+    }
+}
+
+extension VRFisheyeCalibration {
+    var shaderFlags: UInt32 { curve.rawValue | (aspectMode.rawValue << 4) }
+    var shaderParams: SIMD4<Float> {
+        let lens = constrained
+        return SIMD4(Float(lens.fieldOfView * .pi / 360), Float(lens.circleScale), 0.006, 0)
+    }
+    var shaderOffsets: SIMD4<Float> {
+        let lens = constrained
+        return SIMD4(Float(lens.offsetX), Float(lens.offsetY), Float(lens.eyeOffsetX), Float(lens.eyeOffsetY))
+    }
+    var shaderPolynomial: SIMD4<Float> {
+        let warp = Float(constrained.radialWarp)
+        return SIMD4(1 - warp, 0, warp, 0)
+    }
+}
 
 extension VRProjection {
     var title: String {
@@ -101,8 +150,15 @@ enum VRFlatFill: String, CaseIterable, Codable, Identifiable, Sendable {
 }
 
 struct VRSettings: Codable, Hashable, Sendable {
-    var projection: VRProjection = .flat
+    var projection: VRProjection = .flat {
+        didSet {
+            guard projection != oldValue else { return }
+            fisheye = .default(for: projection)
+            fisheyeLens = nil
+        }
+    }
     var stereo: VRStereoLayout = .mono
+    var sourceDeclaresMono = false
     var eye: VREye = .left
     var motionEnabled = true
     var fieldOfView: Double = 80
@@ -118,12 +174,15 @@ struct VRSettings: Codable, Hashable, Sendable {
     var ipdShift: Double = 0
     var distortionK1: Double = 0.22
     var distortionK2: Double = 0.24
+    var fisheye = VRFisheyeCalibration()
+    var fisheyeLens: VRFisheyeLensProfile?
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case projection, stereo, eye, motionEnabled, fieldOfView, sensitivity, packing
+        case projection, stereo, eye, motionEnabled, fieldOfView, sensitivity, packing, sourceDeclaresMono
         case display, eyeSwap, horizontalFlip, verticalFlip, flatFill, horizonLock, tiltOffset, ipdShift, distortionK1, distortionK2
+        case fisheye, fisheyeLens
     }
 
     init(from decoder: any Decoder) throws {
@@ -145,6 +204,9 @@ struct VRSettings: Codable, Hashable, Sendable {
         ipdShift = try fields.decodeIfPresent(Double.self, forKey: .ipdShift) ?? ipdShift
         distortionK1 = try fields.decodeIfPresent(Double.self, forKey: .distortionK1) ?? distortionK1
         distortionK2 = try fields.decodeIfPresent(Double.self, forKey: .distortionK2) ?? distortionK2
+        sourceDeclaresMono = try fields.decodeIfPresent(Bool.self, forKey: .sourceDeclaresMono) ?? false
+        fisheye = try fields.decodeIfPresent(VRFisheyeCalibration.self, forKey: .fisheye) ?? .default(for: projection)
+        fisheyeLens = try fields.decodeIfPresent(VRFisheyeLensProfile.self, forKey: .fisheyeLens)
     }
 
     var usesMetal: Bool {
@@ -170,6 +232,10 @@ struct VRSettings: Codable, Hashable, Sendable {
 
     var constrainedFieldOfView: Double { fieldOfView.isFinite ? min(max(fieldOfView, 35), 115) : 80 }
     var constrainedSensitivity: Double { sensitivity.isFinite ? min(max(sensitivity, 0.25), 3) : 1 }
+    var projectionYawLimit: Double? {
+        if projection.isFisheye { return fisheye.constrainedFieldOfView * .pi / 360 }
+        return projection == .vr180 ? .pi / 2 : nil
+    }
     func suggestsPanorama(width: Int?, height: Int?) -> Bool {
         let canUseFullSideBySide = stereo == .sideBySide && packing != .half
         guard projection == .flat, stereo == .mono || canUseFullSideBySide,
@@ -210,6 +276,11 @@ extension VRSettings {
         settings.stereo = detected.stereo
         settings.packing = detected.packing
         settings.eyeSwap = detected.eyeSwap
+        settings.sourceDeclaresMono = detected.explicitMono
+        if let lens = detected.fisheyeLens {
+            settings.fisheye = lens.calibration
+            settings.fisheyeLens = lens
+        }
         return Detection(settings: settings, unsupportedProjection: detected.unsupportedProjection)
     }
 }
@@ -220,17 +291,19 @@ enum VRPreferences {
         return "vr.media.\(digest)"
     }
 
-    static func load(for mediaKey: String) -> VRSettings? {
-        guard let data = UserDefaults.standard.data(forKey: storageKey(for: mediaKey)) else { return nil }
+    static func load(for formatKey: String, legacyKey: String? = nil) -> VRSettings? {
+        let data = UserDefaults.standard.data(forKey: storageKey(for: formatKey))
+            ?? legacyKey.flatMap { UserDefaults.standard.data(forKey: storageKey(for: $0)) }
+        guard let data else { return nil }
         let decoder = JSONDecoder()
         let local = (try? decoder.decode(PerMediaVROverride.self, from: data))
             ?? (try? decoder.decode(VRSettings.self, from: data)).map(PerMediaVROverride.init)
         return local?.applying(to: GlobalVRPreferences.load().applying(to: VRSettings()))
     }
 
-    static func save(_ settings: VRSettings, for mediaKey: String) {
+    static func save(_ settings: VRSettings, for formatKey: String) {
         guard let data = try? JSONEncoder().encode(PerMediaVROverride(settings)) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey(for: mediaKey))
+        UserDefaults.standard.set(data, forKey: storageKey(for: formatKey))
     }
 }
 
@@ -260,10 +333,16 @@ struct GlobalVRPreferences: Codable, Hashable, Sendable {
         if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
 
-    func applying(to source: VRSettings, libraryKey: String? = nil) -> VRSettings {
+    func applying(to source: VRSettings, libraryKey: String? = nil, width: Int? = nil, height: Int? = nil) -> VRSettings {
         var settings = source
-        if source.projection == .flat, let libraryKey, let projection = libraryProjection[libraryKey] {
-            settings.projection = projection
+        if let libraryKey, let projection = libraryProjection[libraryKey] {
+            if source.projection == .flat { settings.projection = projection }
+            if settings.projection == projection, (projection.isFisheye || projection == .vr180),
+               settings.stereo == .mono, !source.sourceDeclaresMono,
+               let width, let height, height > 0, abs(Double(width) / Double(height) - 2) <= 0.08 {
+                settings.stereo = .sideBySide
+                settings.packing = .full
+            }
         }
         settings.motionEnabled = motionEnabled
         settings.horizonLock = horizonLock
@@ -291,6 +370,8 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
     let verticalFlip: Bool
     let tiltOffset: Double?
     let flatFill: VRFlatFill
+    let fisheye: VRFisheyeCalibration?
+    let fisheyeLens: VRFisheyeLensProfile?
 
     init(_ settings: VRSettings) {
         let global = GlobalVRPreferences.load()
@@ -305,6 +386,8 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         verticalFlip = settings.verticalFlip
         tiltOffset = settings.tiltOffset == global.tiltOffset ? nil : settings.tiltOffset
         flatFill = settings.flatFill
+        fisheye = settings.projection.isFisheye ? settings.fisheye : nil
+        fisheyeLens = settings.fisheyeLens
     }
 
     func applying(to source: VRSettings) -> VRSettings {
@@ -320,6 +403,8 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         settings.verticalFlip = verticalFlip
         if let tiltOffset { settings.tiltOffset = tiltOffset }
         settings.flatFill = flatFill
+        settings.fisheye = fisheye ?? .default(for: projection)
+        settings.fisheyeLens = fisheyeLens
         return settings
     }
 }

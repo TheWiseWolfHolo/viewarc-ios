@@ -8,7 +8,7 @@ struct PanoramaVertex {
 
 struct PanoramaUniforms {
     float4 rotation;
-    float2 viewportScale;
+    float2 toneCurve;   // PQ source and output peak
     float2 eyeSize;
     float2 eyeOrigin;
     uint projection;
@@ -18,7 +18,10 @@ struct PanoramaUniforms {
     float4 geometry;    // viewport aspect, FOV tangent, source width, source height
     float4 optics;      // horizontal lens shift, k1, k2, EDR headroom
     uint4 layout;       // stereo, packing, eye, layout flags
-    uint4 appearance;   // flat fill, transfer, color primaries, reserved
+    uint4 appearance;   // flat fill, transfer, color primaries, fisheye curve and aspect mode
+    float4 fisheyeParams;  // half FOV, circle scale, feather, reserved
+    float4 fisheyeOffsets; // shared center X/Y, stereo offsets X/Y
+    float4 fisheyePoly;
 };
 
 vertex PanoramaVertex panoramaVertex(uint index [[vertex_id]]) {
@@ -39,7 +42,7 @@ struct ArcSample {
     float2 lower;
     float2 upper;
     bool wraps;
-    bool visible;
+    float mask;
 };
 
 constant float arcPi = 3.14159265358979323846;
@@ -104,11 +107,44 @@ ArcSample arcCube(float3 ray, bool equiangular, float2 fullEyePixels) {
     float2 tile = float2((1.0 - padding.x * 2.0) / 3.0, 0.5 - padding.y * 2.0);
     float2 lower = float2(padding.x + grid.x * tile.x, padding.y + grid.y * 0.5);
     float2 upper = lower + tile;
-    return ArcSample{lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, true};
+    return ArcSample{lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, 1.0};
+}
+
+ArcSample arcFisheye(float3 ray, int eye, float2 eyeSize, constant PanoramaUniforms &u) {
+    const float halfFov = u.fisheyeParams.x;
+    const float lengthXY = length(ray.xy);
+    const float theta = atan2(lengthXY, ray.z);
+    const float t = theta / halfFov;
+    if (t >= 1.0) return ArcSample{float2(0.0), float2(0.0), float2(1.0), false, 0.0};
+
+    const uint curve = u.appearance.w & 15u;
+    float radius = t;
+    if (curve == 1u) radius = sin(theta * 0.5) / sin(halfFov * 0.5);
+    else if (curve == 2u) radius = tan(theta * 0.5) / tan(min(halfFov, 2.70526) * 0.5);
+    else if (curve == 3u) {
+        const float4 c = u.fisheyePoly;
+        radius = t * (c.x + t * (c.y + t * (c.z + t * c.w)));
+    }
+
+    const uint stereo = u.layout.x;
+    const bool halfPacking = u.layout.y == 2u;
+    const float2 pack = float2(stereo == 1u && halfPacking ? 2.0 : 1.0, stereo == 2u && halfPacking ? 2.0 : 1.0);
+    const float aspect = (eyeSize.x * pack.x) / max(eyeSize.y * pack.y, 1.0);
+    const bool fillEye = ((u.appearance.w >> 4) & 15u) == 1u;
+    const float2 baseRadius = fillEye ? float2(0.5) : (aspect >= 1.0 ? float2(0.5 / aspect, 0.5) : float2(0.5, 0.5 * aspect));
+    const float direction = eye == 0 ? 1.0 : -1.0;
+    const float2 eyeShift = stereo == 0u ? float2(0.0) : float2(direction, -direction * 0.5) * u.fisheyeOffsets.zw;
+    const float2 center = float2(0.5) + u.fisheyeOffsets.xy + eyeShift;
+    const float2 polar = lengthXY > 1e-6 ? float2(ray.x, -ray.y) / lengthXY : float2(0.0);
+    const float2 uv = center + polar * (radius * u.fisheyeParams.y * baseRadius);
+    const float radialMask = 1.0 - smoothstep(max(0.0, 1.0 - u.fisheyeParams.z), 1.0, t);
+    const float2 edgeDist = min(uv, 1.0 - uv);
+    const float2 rect = smoothstep(float2(0.0), max(float2(0.002), 2.0 / eyeSize), edgeDist);
+    return ArcSample{uv, float2(0.0), float2(1.0), false, radialMask * rect.x * rect.y};
 }
 
 ArcSample arcMap(ArcView view, float4 rotation, int projection, int fill, float tangent, float videoAspect,
-                 bool flipX, bool flipY, float2 fullEyePixels) {
+                 bool flipX, bool flipY, float2 fullEyePixels, constant PanoramaUniforms &u) {
     float2 uv = float2(0.0);
     bool visible = view.visible;
     bool wraps = projection == 2;
@@ -126,15 +162,10 @@ ArcSample arcMap(ArcView view, float4 rotation, int projection, int fill, float 
         float3 ray = local + 2.0 * cross(rotation.xyz, cross(rotation.xyz, local) + rotation.w * local);
         if (flipX) ray.x = -ray.x;
         if (flipY) ray.y = -ray.y;
-        if (!visible) return ArcSample{uv, float2(0.0), float2(1.0), false, false};
+        if (!visible) return ArcSample{uv, float2(0.0), float2(1.0), false, 0.0};
         if (projection >= 8) return arcCube(ray, projection == 9, fullEyePixels);
         if (projection >= 4) {
-            float halfAngle = (projection == 7 ? 110.0 : 90.0 + 5.0 * float(projection - 4)) * arcPi / 180.0;
-            float radius = acos(clamp(ray.z, -1.0, 1.0)) / halfAngle;
-            float lengthXY = length(ray.xy);
-            float2 polar = lengthXY > 0.0 ? float2(ray.x, -ray.y) / lengthXY : float2(0.0);
-            uv = float2(0.5) + polar * (radius * 0.5);
-            visible = radius <= 1.0;
+            return arcFisheye(ray, view.eye, fullEyePixels, u);
         } else if (projection == 3) {
             float halfArc = arcPi * 0.35;
             uv = float2(0.5 + arcLongitude(ray) / (2.0 * halfArc),
@@ -146,7 +177,7 @@ ArcSample arcMap(ArcView view, float4 rotation, int projection, int fill, float 
                       0.5 - asin(clamp(ray.y, -1.0, 1.0)) / arcPi);
         }
     }
-    return ArcSample{uv, float2(0.0), float2(1.0), wraps, visible};
+    return ArcSample{uv, float2(0.0), float2(1.0), wraps, visible ? 1.0 : 0.0};
 }
 
 struct PanoramaSample {
@@ -155,7 +186,7 @@ struct PanoramaSample {
     float2 lower;
     float2 upper;
     float blend;
-    bool visible;
+    float mask;
 };
 
 static PanoramaSample panoramaSample(float2 screen, constant PanoramaUniforms &u) {
@@ -168,8 +199,8 @@ static PanoramaSample panoramaSample(float2 screen, constant PanoramaUniforms &u
     float2 origin = view.eye == 0 ? float2(0.0) : ceil(source * (float2(1.0) - split));
     ArcSample mapped = arcMap(view, u.rotation, int(u.projection), int(u.appearance.x), u.geometry.y,
                               arcFlatAspect(source.x / source.y, int(u.layout.x), int(u.layout.y)),
-                              (flags & 4u) != 0, (flags & 8u) != 0, eyeSize);
-    if (!mapped.visible) return { float2(0), float2(0), float2(0), float2(0), 0, false };
+                              (flags & 4u) != 0, (flags & 8u) != 0, eyeSize, u);
+    if (mapped.mask <= 0.0) return { float2(0), float2(0), float2(0), float2(0), 0, 0 };
 
     float2 lower = origin + ceil(mapped.lower * eyeSize);
     float2 upper = max(lower + 1.0, origin + floor(mapped.upper * eyeSize));
@@ -179,11 +210,11 @@ static PanoramaSample panoramaSample(float2 screen, constant PanoramaUniforms &u
         if (pixel.x < 0.5 || pixel.x > eyeSize.x - 0.5) {
             float y = clamp(origin.y + pixel.y, lower.y + 0.5, upper.y - 0.5);
             float blend = pixel.x < 0.5 ? 0.5 - pixel.x : eyeSize.x + 0.5 - pixel.x;
-            return { float2(lower.x + 0.5, y), float2(upper.x - 0.5, y), lower, upper, blend, true };
+            return { float2(lower.x + 0.5, y), float2(upper.x - 0.5, y), lower, upper, blend, mapped.mask };
         }
     }
     pixel = clamp(origin + pixel, lower + 0.5, upper - 0.5);
-    return { pixel, pixel, lower, upper, 0, true };
+    return { pixel, pixel, lower, upper, 0, mapped.mask };
 }
 
 static float3 toLinearSRGB(float3 gamma) {
@@ -242,30 +273,70 @@ static float3 convertPrimaries(float3 color, uint primaries, bool displayP3) {
     return color;
 }
 
-static float3 toneMap(float3 color, float headroom) {
-    color = max(color, float3(0));
-    float peak = max(color.r, max(color.g, color.b));
-    float knee = headroom * 0.75;
-    if (peak <= knee) return color;
-    float shoulder = headroom - knee;
-    float compressed = knee + shoulder * (1.0 - exp(-(peak - knee) / shoulder));
-    return color * (compressed / peak);
+static float toPQ(float luminance) {
+    constexpr float m1 = 2610.0 / 16384.0;
+    constexpr float m2 = 2523.0 / 32.0;
+    constexpr float c1 = 3424.0 / 4096.0;
+    constexpr float c2 = 2413.0 / 128.0;
+    constexpr float c3 = 2392.0 / 128.0;
+    float p = pow(clamp(luminance * (203.0 / 10000.0), 0.0, 1.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+static float3 lumaWeights(uint primaries) {
+    if (primaries == 2u) return float3(0.2627, 0.6780, 0.0593);
+    if (primaries == 1u) return float3(0.22897, 0.69174, 0.07929);
+    return float3(0.2126, 0.7152, 0.0722);
+}
+
+static float3 toneMap(float3 color, uint primaries, float2 peaks) {
+    if (peaks.x <= peaks.y) return color;
+    float luminance = dot(color, lumaWeights(primaries));
+    if (luminance <= 0.0) return float3(0.0);
+
+    // BT.2390 EETF with a zero black point. Apply the PQ-domain knee to luminance.
+    float target = peaks.y / peaks.x;
+    float knee = max(0.0, 1.5 * target - 0.5);
+    float pq = toPQ(luminance) / peaks.x;
+    if (pq <= knee) return color;
+    float width = 1.0 - knee;
+    float t = min((pq - knee) / width, 1.0);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float mappedPQ = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * width
+        + (3.0 * t2 - 2.0 * t3) * target;
+    float mapped = fromPQ(float3(mappedPQ * peaks.x)).x;
+    return color * (mapped / luminance);
+}
+
+static float3 fitHDRGamut(float3 color, uint primaries, float headroom) {
+    float low = min(color.r, min(color.g, color.b));
+    float high = max(color.r, max(color.g, color.b));
+    if (low >= 0.0 && high <= headroom) return color;
+    float luminance = clamp(dot(color, lumaWeights(primaries)), 0.0, headroom);
+    float dark = low < 0.0 ? luminance / (luminance - low) : 1.0;
+    float bright = high > headroom ? (headroom - luminance) / (high - luminance) : 1.0;
+    return mix(float3(luminance), color, min(dark, bright));
 }
 
 static half4 outputColor(float3 signal, constant PanoramaUniforms &u) {
     bool extended = (u.colorFlags & 1u) != 0;
     bool linearP3 = (u.colorFlags & 2u) != 0;
+    bool displayP3 = extended || (u.colorFlags & 4u) != 0;
     uint transfer = u.appearance.y;
     uint primaries = u.appearance.z;
-    if (transfer == 1u || transfer == 2u) {
+    if (!linearP3 && (transfer == 1u || transfer == 2u)) {
         float3 linear = transfer == 1u ? fromPQ(signal) : fromHLG(signal);
-        linear = toneMap(convertPrimaries(linear, primaries, extended), extended ? max(1.0, u.optics.w) : 1.0);
+        linear = convertPrimaries(toneMap(linear, primaries, u.toneCurve), primaries, displayP3);
+        linear = fitHDRGamut(linear, displayP3 ? 1u : 0u, max(1.0, u.optics.w));
         return half4(half3(extended ? linear : fromLinearSRGB(linear)), half(1.0));
     }
 
-    if (!extended && !linearP3 && primaries == 0u) return half4(half3(clamp(signal, 0.0, 1.0)), half(1.0));
+    if (!extended && !linearP3 && primaries == (displayP3 ? 1u : 0u)) {
+        return half4(half3(clamp(signal, 0.0, 1.0)), half(1.0));
+    }
     float3 linear = linearP3 ? signal : toLinearSRGB(signal);
-    linear = convertPrimaries(linear, linearP3 ? 1u : primaries, extended);
+    linear = convertPrimaries(linear, linearP3 ? 1u : primaries, displayP3);
     return half4(half3(extended ? max(float3(0.0), linear) : fromLinearSRGB(linear)), half(1.0));
 }
 
@@ -274,18 +345,23 @@ fragment half4 panoramaFragment(PanoramaVertex in [[stage_in]],
                                  texture2d<half> frame [[texture(0)]]) {
     constexpr sampler sampleFrame(coord::pixel, address::clamp_to_edge, filter::linear);
     const PanoramaSample location = panoramaSample(in.screen, uniforms);
-    if (!location.visible) return half4(0, 0, 0, 1);
+    if (location.mask <= 0.0) return half4(0, 0, 0, 1);
     float3 rgb = float3(frame.sample(sampleFrame, location.first).rgb);
     if (location.blend > 0.0) {
         rgb = mix(rgb, float3(frame.sample(sampleFrame, location.second).rgb), location.blend);
     }
-    return outputColor(rgb, uniforms);
+    half4 result = outputColor(rgb, uniforms);
+    result.rgb *= half(location.mask);
+    return result;
 }
 
-static float2 chromaCoordinate(float2 lumaPixel, float2 ratio, const PanoramaSample location) {
+static float2 chromaCoordinate(float2 lumaPixel, float2 ratio, const PanoramaSample location, uint flags) {
     const float2 lower = ceil(location.lower * ratio);
     const float2 upper = max(lower + 1.0, floor(location.upper * ratio));
-    return clamp(lumaPixel * ratio, lower + 0.5, upper - 0.5);
+    const uint chromaLocation = (flags >> 3) & 7u;
+    const float x = (chromaLocation == 1u || chromaLocation == 2u || chromaLocation == 4u) ? 0.5 : 0.0;
+    const float y = (chromaLocation == 2u || chromaLocation == 3u) ? 0.5 : (chromaLocation == 4u || chromaLocation == 5u) ? -0.5 : 0.0;
+    return clamp((lumaPixel + float2(x, y)) * ratio, lower + 0.5, upper - 0.5);
 }
 
 fragment half4 panoramaYCbCrFragment(PanoramaVertex in [[stage_in]],
@@ -294,18 +370,20 @@ fragment half4 panoramaYCbCrFragment(PanoramaVertex in [[stage_in]],
                                       texture2d<float> planeUV [[texture(1)]]) {
     constexpr sampler sampleFrame(coord::pixel, address::clamp_to_edge, filter::linear);
     const PanoramaSample location = panoramaSample(in.screen, uniforms);
-    if (!location.visible) return half4(0, 0, 0, 1);
+    if (location.mask <= 0.0) return half4(0, 0, 0, 1);
     const float2 ratio = float2(planeUV.get_width(), planeUV.get_height()) / float2(planeY.get_width(), planeY.get_height());
     float y = planeY.sample(sampleFrame, location.first).r;
-    float2 uv = planeUV.sample(sampleFrame, chromaCoordinate(location.first, ratio, location)).rg;
+    float2 uv = planeUV.sample(sampleFrame, chromaCoordinate(location.first, ratio, location, uniforms.colorFlags)).rg;
     if (location.blend > 0.0) {
         y = mix(y, planeY.sample(sampleFrame, location.second).r, location.blend);
-        uv = mix(uv, planeUV.sample(sampleFrame, chromaCoordinate(location.second, ratio, location)).rg, location.blend);
+        uv = mix(uv, planeUV.sample(sampleFrame, chromaCoordinate(location.second, ratio, location, uniforms.colorFlags)).rg, location.blend);
     }
     y = (y - uniforms.ycbcrLevels.x) * uniforms.ycbcrLevels.y;
     uv = (uv - uniforms.ycbcrLevels.z) * uniforms.ycbcrLevels.w;
     const float4 w = uniforms.ycbcrWeights;
-    return outputColor(float3(y + w.x * uv.y, y + w.y * uv.x + w.z * uv.y, y + w.w * uv.x), uniforms);
+    half4 result = outputColor(float3(y + w.x * uv.y, y + w.y * uv.x + w.z * uv.y, y + w.w * uv.x), uniforms);
+    result.rgb *= half(location.mask);
+    return result;
 }
 
 [[ stitchable ]] float2 viewArcSubtitleLens(float2 position, float2 size, float offset, float k1, float k2) {
@@ -320,7 +398,7 @@ fragment half4 panoramaYCbCrFragment(PanoramaVertex in [[stage_in]],
 struct WorldSubtitleUniforms {
     float4 rotation;
     float4 camera; // aspect, FOV tangent, world yaw, world pitch
-    float4 size;   // distance, angular span, caption height, EDR flag
+    float4 size;   // distance, angular span, caption height, output color mode
 };
 
 struct WorldSubtitleVertex {
@@ -351,7 +429,8 @@ fragment half4 worldSubtitleFragment(WorldSubtitleVertex in [[stage_in]],
     constexpr sampler readCaption(address::clamp_to_edge, filter::linear);
     float4 pixel = caption.sample(readCaption, in.uv);
     if (u.size.w > 0.5 && pixel.a > 0.0) {
-        pixel.rgb = convertPrimaries(toLinearSRGB(pixel.rgb / pixel.a), 0, true) * pixel.a;
+        float3 linear = convertPrimaries(toLinearSRGB(pixel.rgb / pixel.a), 0, true);
+        pixel.rgb = (u.size.w > 1.5 ? fromLinearSRGB(linear) : linear) * pixel.a;
     }
     return half4(pixel * in.opacity);
 }

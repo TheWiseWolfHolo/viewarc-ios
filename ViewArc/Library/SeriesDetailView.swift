@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ViewArcCore
 
 @MainActor
@@ -10,32 +11,44 @@ struct SeriesDetailView: View {
     @State private var seasonID: String?
     @State private var episodes: [MediaItem] = []
     @State private var issue: String?
-    @State private var loading = true
+    @State private var loadingSeasons = true
+    @State private var loadingEpisodes = false
     @State private var detail: MediaItem?
     @State private var episodeRequest = UUID()
+    @State private var seasonRequest = UUID()
     @State private var overviewExpanded = false
+    @State private var scrolledPastHero = false
 
     private var displayedItem: MediaItem { detail ?? item }
+    private var loading: Bool { loadingSeasons || loadingEpisodes }
 
     var body: some View {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let heroHeight: CGFloat = pad ? 480 : 380
         ScrollView {
+            ArcDetailHero(model: model, account: account, item: displayedItem, height: heroHeight) {
+                Text(displayedItem.name).font(.system(size: 28, weight: .bold))
+                    .lineLimit(2).accessibilityAddTraits(.isHeader)
+            }
             LazyVStack(alignment: .leading, spacing: 18) {
-                MediaArtwork(model: model, account: account, item: displayedItem, width: 1200, ratio: 16 / 9,
-                             preferred: [.backdrop, .thumb, .primary])
-                    .overlay(ArcTheme.heroBackdropScrim.allowsHitTesting(false))
-                Text(displayedItem.name).font(.system(size: 32, weight: .bold)).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 7) {
+                    if let year = displayedItem.productionYear { Text(String(year)).foregroundStyle(ArcTheme.textSecondary) }
+                    if let score = displayedItem.catalogRating {
+                        Label(score, systemImage: "star.fill").foregroundStyle(Color(hex: 0xE9B95D))
+                    }
+                }.font(.subheadline.monospacedDigit())
                 if let next = episodes.first(where: { !model.userData.value(.watched, item: $0, account: account) }) ?? episodes.first {
-                    NavigationLink {
-                        MediaDetailsView(model: model, account: account, initial: next, siblingEpisodes: episodes, autoplay: true)
-                    } label: { Label("观看下一集", systemImage: "play.fill") }.buttonStyle(ArcPrimaryButtonStyle())
+                    NavigationLink(value: CatalogRoute.play(item: next, siblings: episodes)) {
+                        Label("观看下一集", systemImage: "play.fill")
+                    }.buttonStyle(ArcPrimaryButtonStyle())
                 }
                 if let overview = displayedItem.overview, !overview.isEmpty {
-                    Text(overview).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4).lineLimit(overviewExpanded ? nil : 3)
-                    if overview.count > 100 { Button(overviewExpanded ? "收起简介" : "展开简介") { overviewExpanded.toggle() } }
+                    MediaSynopsis(text: overview, expanded: $overviewExpanded)
                 }
                 CastShelf(model: model, account: account, people: displayedItem.people)
                 HStack {
                     ArcSectionHeader(title: "剧集")
+                    Spacer()
                     if !seasons.isEmpty {
                         LabeledContent("季") {
                             Picker("季", selection: $seasonID) {
@@ -48,9 +61,7 @@ struct SeriesDetailView: View {
                 if let issue { LoadProblem(message: issue) { Task { await loadSeasons() } } }
                 if !loading, episodes.isEmpty, issue == nil { ContentUnavailableView("没有可见剧集", systemImage: "tv") }
                 ForEach(episodes, id: \.id) { episode in
-                    NavigationLink {
-                        MediaDetailsView(model: model, account: account, initial: episode, siblingEpisodes: episodes)
-                    } label: {
+                    NavigationLink(value: CatalogRoute.episode(item: episode, siblings: episodes)) {
                         HStack(spacing: 12) {
                             MediaArtwork(model: model, account: account, item: episode, width: 300, ratio: 16 / 9,
                                          preferred: [.thumb, .backdrop, .primary]).frame(width: 120)
@@ -66,10 +77,20 @@ struct SeriesDetailView: View {
                     }.buttonStyle(.plain)
                     .contextMenu { CatalogItemActions(model: model, account: account, item: episode) }
                 }
-            }.padding(16).frame(maxWidth: 960).frame(maxWidth: .infinity)
+            }.padding(.horizontal, pad ? 24 : 16).padding(.bottom, 20)
+                .frame(maxWidth: 960).frame(maxWidth: .infinity)
         }
         .background(ArcPalette.background)
-        .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
+        .ignoresSafeArea(.container, edges: .top)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > heroHeight * 0.7
+        } action: { _, visible in
+            withAnimation(.easeOut(duration: 0.2)) { scrolledPastHero = visible }
+        }
+        .navigationTitle(scrolledPastHero ? displayedItem.name : "").navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackground(scrolledPastHero ? .visible : .hidden, for: .navigationBar)
         .task(id: item.id) { await loadSeasons() }
         .task(id: item.id) { await loadDetail() }
         .task(id: seasonID) {
@@ -106,11 +127,14 @@ struct SeriesDetailView: View {
     }
 
     private func loadSeasons() async {
+        let request = UUID()
+        seasonRequest = request
         issue = nil
-        loading = true
+        loadingSeasons = true
+        defer { if seasonRequest == request { loadingSeasons = false } }
         do {
             let entries = try await model.client.seasons(for: account, seriesID: item.id)
-            guard !Task.isCancelled, model.isCurrent(account) else { return }
+            guard !Task.isCancelled, model.isCurrent(account), seasonRequest == request else { return }
             seasons = ordered(entries)
             if let season = seasonID, seasons.contains(where: { $0.id == season }) {
                 await loadEpisodes(season)
@@ -125,8 +149,9 @@ struct SeriesDetailView: View {
             }
         } catch is CancellationError { return }
         catch {
-            guard !Task.isCancelled, model.isCurrent(account) else { return }
-            model.handle(error, account: account); issue = arcMessage(error); loading = false
+            guard !Task.isCancelled, model.isCurrent(account), seasonRequest == request else { return }
+            model.handle(error, account: account)
+            issue = arcMessage(error)
         }
     }
 
@@ -134,9 +159,9 @@ struct SeriesDetailView: View {
         let id = UUID()
         episodeRequest = id
         let revision = model.userData.revision
-        loading = true
+        loadingEpisodes = true
         issue = nil
-        defer { if episodeRequest == id { loading = false } }
+        defer { if episodeRequest == id { loadingEpisodes = false } }
         do {
             let entries = try await model.client.episodes(for: account, seriesID: item.id, seasonID: requested)
             guard !Task.isCancelled, model.isCurrent(account), requested == seasonID, episodeRequest == id else { return }

@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import simd
 
@@ -42,11 +43,44 @@ struct PanoramaSurfaceDiagnostics: Equatable, Sendable {
     }
 }
 
+// Keep the field order and alignment in sync with Panorama.metal (192-byte stride).
+struct PanoramaUniforms: Equatable {
+    var rotation: SIMD4<Float>
+    var toneCurve: SIMD2<Float>
+    var eyeSize: SIMD2<Float>
+    var eyeOrigin: SIMD2<Float>
+    var projection: UInt32
+    var colorFlags: UInt32
+    var ycbcrLevels: SIMD4<Float>
+    var ycbcrWeights: SIMD4<Float>
+    var geometry: SIMD4<Float>
+    var optics: SIMD4<Float>
+    var layout: SIMD4<UInt32>
+    var appearance: SIMD4<UInt32>
+    var fisheyeParams: SIMD4<Float>
+    var fisheyeOffsets: SIMD4<Float>
+    var fisheyePoly: SIMD4<Float>
+}
+
 struct PanoramaYCbCrConversion: Equatable, Sendable {
     enum Matrix { case bt601, bt709, bt2020 }
 
     let levels: SIMD4<Float>
     let weights: SIMD4<Float>
+
+    static func chromaLocationFlags(of buffer: CVPixelBuffer) -> UInt32 {
+        let location = CVBufferCopyAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
+        let code: UInt32
+        switch location {
+        case kCVImageBufferChromaLocation_Left as String: code = 1
+        case kCVImageBufferChromaLocation_TopLeft as String: code = 2
+        case kCVImageBufferChromaLocation_Top as String: code = 3
+        case kCVImageBufferChromaLocation_BottomLeft as String: code = 4
+        case kCVImageBufferChromaLocation_Bottom as String: code = 5
+        default: code = 0
+        }
+        return code << 3
+    }
 
     init(isTenBit: Bool, videoRange: Bool, matrix: Matrix) {
         let codeStep: Float = isTenBit ? 4 : 1
@@ -68,6 +102,36 @@ struct PanoramaYCbCrConversion: Equatable, Sendable {
         let red = 2 * (1 - kr)
         let blue = 2 * (1 - kb)
         weights = SIMD4(red, -kb / kg * blue, -kr / kg * red, blue)
+    }
+}
+
+enum PanoramaHDRMetadata {
+    static func peakNits(of pixelBuffer: CVPixelBuffer) -> UInt32 {
+        if let light = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferContentLightLevelInfoKey, nil) as? Data,
+           light.count == 4 {
+            let maxCLL = light.withUnsafeBytes { UInt16(bigEndian: $0.loadUnaligned(as: UInt16.self)) }
+            if maxCLL > 0, maxCLL <= 10_000 { return UInt32(maxCLL) }
+        }
+        if let display = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferMasteringDisplayColorVolumeKey, nil) as? Data,
+           display.count == 24 {
+            // The 2086 maximum follows three primaries and the white point, in 0.0001 cd/m² units.
+            let encodedMax = display.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self)) }
+            let maxNits = encodedMax / 10_000
+            if maxNits > 0, maxNits <= 10_000 { return maxNits }
+        }
+        return 0
+    }
+
+    static func toneCurve(transfer: UInt32, peakNits: UInt32, headroom: Float) -> SIMD2<Float> {
+        guard transfer == 1 || transfer == 2 else { return .zero }
+        let source = transfer == 2 ? 1_000 : peakNits == 0 ? 10_000 : Float(peakNits)
+        let target = min(10_000, 203 * max(1, headroom))
+        return SIMD2(pqCode(for: source), pqCode(for: target))
+    }
+
+    private static func pqCode(for nits: Float) -> Float {
+        let p = pow(nits / 10_000, 2610 / 16384)
+        return pow(((3424.0 / 4096) + (2413.0 / 128) * p) / (1 + (2392.0 / 128) * p), 2523 / 32)
     }
 }
 

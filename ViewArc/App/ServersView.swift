@@ -106,6 +106,7 @@ struct ServerLoginView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         ArcSectionHeader(title: "局域网服务器")
+                        Spacer()
                         Button("查找", systemImage: "wifi") { searchLAN() }
                             .disabled(discoveryTask != nil || operation != nil).frame(minHeight: 44)
                     }
@@ -152,10 +153,7 @@ struct ServerLoginView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background {
-            RadialGradient(colors: [ArcTheme.accent.opacity(0.15), ArcTheme.canvasPrimary], center: .top, startRadius: 0, endRadius: 420)
-                .ignoresSafeArea()
-        }
+        .background(ArcPalette.background.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .confirmUnencryptedHTTP($pendingHTTP) { action in
             switch action {
@@ -324,7 +322,7 @@ struct SettingsView: View {
                         }
                     } label: {
                         HStack(spacing: 10) {
-                            settingIcon("server.rack", color: .blue)
+                            ArcSettingRowIcon(symbol: "server.rack", tint: .blue)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(profile.serverName).foregroundStyle(.primary)
                                 Text(profile.username).font(.footnote).foregroundStyle(.secondary)
@@ -346,7 +344,7 @@ struct SettingsView: View {
                     Button("退出当前 Jellyfin 会话", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmLogout = true }
                         .disabled(signingOut)
                 }
-            }
+            }.listRowBackground(ArcTheme.surfaceCard)
             Section("播放") {
                 Toggle("自动播放下一段或下一集", isOn: $autoAdvance)
                 if autoAdvance {
@@ -372,12 +370,13 @@ struct SettingsView: View {
                         set: { model.setAllowsExternalMediaRedirects($0, for: server) }
                     ))
                 }
-            }
+            }.listRowBackground(ArcTheme.surfaceCard)
             Section("VR 与字幕默认") {
                 NavigationLink {
                     AITranslationSettingsView()
                 } label: {
-                    Label("AI 实时翻译", systemImage: "waveform.badge.mic")
+                    settingLabel("AI 实时翻译", symbol: "waveform.badge.mic", tint: ArcTheme.accent,
+                                 summary: AITranslationPreferences.load().mode.title)
                 }
                 NavigationLink {
                     List {
@@ -398,7 +397,7 @@ struct SettingsView: View {
                                 ArcLabeledSlider("镜片畸变", value: $vrDefaults.distortionK1, in: 0...0.5)
                                 ArcLabeledSlider("边缘校正", value: $vrDefaults.distortionK2, in: 0...0.5)
                             }
-                        }
+                        }.listRowBackground(ArcTheme.surfaceCard)
                         if let profile = model.active?.profile,
                            let libraries = model.catalogCache.shelf(.libraries, for: profile)?.value, !libraries.isEmpty {
                             Section("每个媒体库的默认投影") {
@@ -410,20 +409,31 @@ struct SettingsView: View {
                                         ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
                                     }
                                 }
-                            }
+                            }.listRowBackground(ArcTheme.surfaceCard)
                         }
-                    }.navigationTitle("VR 默认设置")
-                } label: { Label("VR 默认设置", systemImage: "viewfinder") }
+                    }
+                    .scrollContentBackground(.hidden).background(ArcPalette.background)
+                    .navigationTitle("VR 默认设置")
+                } label: {
+                    settingLabel("VR 默认设置", symbol: "viewfinder", tint: .purple, summary: vrDefaults.display.title)
+                }
                 NavigationLink {
                     List {
                         Section("优先语言") {
                             PreferredLanguagePicker(title: "音轨", language: $subtitleDefaults.preferredAudioLanguage)
                             PreferredLanguagePicker(title: "字幕", language: $subtitleDefaults.preferredSubtitleLanguage)
-                        }
+                        }.listRowBackground(ArcTheme.surfaceCard)
                         Section("字幕样式") { SubtitleOptionsView(preferences: $subtitleDefaults) }
-                    }.navigationTitle("字幕默认设置")
-                } label: { Label("字幕默认设置", systemImage: "captions.bubble") }
-            }
+                            .listRowBackground(ArcTheme.surfaceCard)
+                    }
+                    .scrollContentBackground(.hidden).background(ArcPalette.background)
+                    .navigationTitle("字幕默认设置")
+                } label: {
+                    let language = subtitleDefaults.preferredSubtitleLanguage
+                    settingLabel("字幕默认设置", symbol: "captions.bubble", tint: .blue,
+                                 summary: language.isEmpty ? "自动" : (Locale.current.localizedString(forLanguageCode: language) ?? language))
+                }
+            }.listRowBackground(ArcTheme.surfaceCard)
             Section("外观与存储") {
                 Picker("外观", selection: $appearance) {
                     ForEach(ArcAppearance.allCases) { Text($0.title).tag($0) }
@@ -444,20 +454,28 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(clearingCache)
-            }
+            }.listRowBackground(ArcTheme.surfaceCard)
             Section("诊断与关于") {
                 NavigationLink {
                     DiagnosticsDetailView(diagnostic: model.latestPlaybackDiagnostic ?? "", notice: model.playbackReportIssue, canSave: true)
-                } label: { Label("播放诊断", systemImage: "waveform.path.ecg") }
+                } label: {
+                    settingLabel("播放诊断", symbol: "waveform.path.ecg", tint: .green)
+                }
                 NavigationLink {
                     SavedDiagnosticsView()
-                } label: { Label("已保存的诊断", systemImage: "folder") }
-                NavigationLink("隐私") {
+                } label: { settingLabel("已保存的诊断", symbol: "folder", tint: .blue) }
+                NavigationLink {
                     List {
-                        Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
-                        Label("Jellyfin 凭据仅发送给已配置的服务器", systemImage: "server.rack")
-                        Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
-                    }.navigationTitle("隐私")
+                        Group {
+                            Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
+                            Label("Jellyfin 凭据仅发送给已配置的服务器", systemImage: "server.rack")
+                            Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
+                        }.listRowBackground(ArcTheme.surfaceCard)
+                    }
+                    .scrollContentBackground(.hidden).background(ArcPalette.background)
+                    .navigationTitle("隐私")
+                } label: {
+                    settingLabel("隐私", symbol: "lock", tint: .orange)
                 }
                 let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
                 let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
@@ -465,7 +483,7 @@ struct SettingsView: View {
                 if let commit = Bundle.main.object(forInfoDictionaryKey: "ViewArcGitCommit") as? String {
                     LabeledContent("Git 提交", value: commit).monospacedDigit().textSelection(.enabled)
                 }
-            }
+            }.listRowBackground(ArcTheme.surfaceCard)
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden).background(ArcPalette.background)
@@ -499,10 +517,15 @@ struct SettingsView: View {
         } message: { Text(issue ?? "") }
     }
 
-    private func settingIcon(_ symbol: String, color: Color) -> some View {
-        Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.white).frame(width: 28, height: 28).background(color, in: .rect(cornerRadius: 7))
-            .accessibilityHidden(true)
+    private func settingLabel(_ title: String, symbol: String, tint: Color, summary: String? = nil) -> some View {
+        HStack(spacing: 10) {
+            ArcSettingRowIcon(symbol: symbol, tint: tint)
+            Text(title)
+            if let summary {
+                Spacer(minLength: 6)
+                Text(summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
     }
 
     private func logout() async {
@@ -548,8 +571,10 @@ private struct SavedDiagnosticsView: View {
             if reports.isEmpty, issue == nil { ContentUnavailableView("暂无已保存的诊断", systemImage: "doc.text") }
             ForEach(reports, id: \.self) { url in
                 ShareLink(item: url) { Label(url.deletingPathExtension().lastPathComponent, systemImage: "square.and.arrow.up") }
+                    .listRowBackground(ArcTheme.surfaceCard)
             }
         }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("已保存的诊断")
         .task {
             do { reports = try await DiagnosticsRecorder.shared.savedReports() }
