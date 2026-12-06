@@ -68,18 +68,25 @@ struct PanoramaYCbCrConversion: Equatable, Sendable {
     let levels: SIMD4<Float>
     let weights: SIMD4<Float>
 
+    private static let chromaLocationCodes: [String: UInt32] = [
+        (kCVImageBufferChromaLocation_Left as String): 1,
+        (kCVImageBufferChromaLocation_TopLeft as String): 2,
+        (kCVImageBufferChromaLocation_Top as String): 3,
+        (kCVImageBufferChromaLocation_BottomLeft as String): 4,
+        (kCVImageBufferChromaLocation_Bottom as String): 5,
+    ]
+
     static func chromaLocationFlags(of buffer: CVPixelBuffer) -> UInt32 {
-        let location = CVBufferCopyAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
-        let code: UInt32
-        switch location {
-        case kCVImageBufferChromaLocation_Left as String: code = 1
-        case kCVImageBufferChromaLocation_TopLeft as String: code = 2
-        case kCVImageBufferChromaLocation_Top as String: code = 3
-        case kCVImageBufferChromaLocation_BottomLeft as String: code = 4
-        case kCVImageBufferChromaLocation_Bottom as String: code = 5
-        default: code = 0
-        }
-        return code << 3
+        guard let location = CVBufferCopyAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, nil) as? String else { return 0 }
+        return (chromaLocationCodes[location] ?? 0) << 3
+    }
+
+    static func matrixAttachment(of buffer: CVPixelBuffer) -> Matrix? {
+        let attachment = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) { return .bt601 }
+        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) { return .bt2020 }
+        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) { return .bt709 }
+        return nil
     }
 
     init(isTenBit: Bool, videoRange: Bool, matrix: Matrix) {

@@ -279,7 +279,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
                                          width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 0), height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 0), plane: 0),
                   let chroma = makeTexture(from: pixelBuffer, format: tenBit ? .rg16Unorm : .rg8Unorm,
                                            width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 1), height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 1), plane: 1) else { return false }
-            let conversion = PanoramaYCbCrConversion(isTenBit: tenBit, videoRange: !fullRange, matrix: ycbcrMatrix(of: pixelBuffer, height: height))
+            let matrix = PanoramaYCbCrConversion.matrixAttachment(of: pixelBuffer) ?? (height <= 576 ? .bt601 : .bt709)
+            let conversion = PanoramaYCbCrConversion(isTenBit: tenBit, videoRange: !fullRange, matrix: matrix)
             frame = Frame(pixelBuffer: pixelBuffer, color: luma, chroma: chroma, conversion: conversion, linearP3: false,
                           transfer: transfer, primaries: primaries, peakNits: peakNits,
                           chromaFlags: PanoramaYCbCrConversion.chromaLocationFlags(of: pixelBuffer), generation: generation)
@@ -306,14 +307,6 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             return nil
         }
         return Plane(metalReference: reference, texture: texture)
-    }
-
-    private func ycbcrMatrix(of buffer: CVPixelBuffer, height: Int) -> PanoramaYCbCrConversion.Matrix {
-        let attachment = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
-        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) { return .bt601 }
-        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) { return .bt2020 }
-        if attachment == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) { return .bt709 }
-        return height <= 576 ? .bt601 : .bt709
     }
 
     private func colorTransfer(of buffer: CVPixelBuffer) -> UInt32 {

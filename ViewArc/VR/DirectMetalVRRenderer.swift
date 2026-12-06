@@ -245,20 +245,13 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
               let luma = plane(buffer, at: 0, format: tenBit ? .r16Unorm : .r8Unorm),
               let chroma = plane(buffer, at: 1, format: tenBit ? .rg16Unorm : .rg8Unorm) else { return nil }
         let fullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-        let attachment = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
-        let matrix: PanoramaYCbCrConversion.Matrix
-        switch attachment {
-        case kCVImageBufferYCbCrMatrix_ITU_R_2020 as String: matrix = .bt2020
-        case kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String: matrix = .bt709
-        case kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String: matrix = .bt601
-        default:
-            switch frame.timing.matrix {
-            case 3: matrix = .bt2020
-            case 2: matrix = .bt709
-            case 1: matrix = .bt601
-            default: matrix = luma.texture.height <= 576 ? .bt601 : .bt709
-            }
+        let decodedMatrix: PanoramaYCbCrConversion.Matrix = switch frame.timing.matrix {
+        case 3: .bt2020
+        case 2: .bt709
+        case 1: .bt601
+        default: luma.texture.height <= 576 ? .bt601 : .bt709
         }
+        let matrix = PanoramaYCbCrConversion.matrixAttachment(of: buffer) ?? decodedMatrix
         let transfer = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String
         let primaries = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, nil) as? String
         let transferCode: UInt32 = transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String ? 1
