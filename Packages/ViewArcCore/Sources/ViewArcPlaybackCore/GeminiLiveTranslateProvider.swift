@@ -209,10 +209,8 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         task.maximumMessageSize = 512 * 1_024
         let handshake = Task { [weak self] in
             try await Self.handshake(task, setup: data)
-            guard let self, !self.isClosed else { throw CancellationError() }
-            self.connecting = nil
-            self.socket = task
-            self.startReader(task)
+            guard let self else { throw CancellationError() }
+            try await self.finishHandshake(task)
         }
         connecting = (task, handshake)
         do {
@@ -222,6 +220,13 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
             task.cancel(with: .goingAway, reason: nil)
             throw error
         }
+    }
+
+    private func finishHandshake(_ task: URLSessionWebSocketTask) throws {
+        guard !isClosed, connecting?.socket === task else { throw CancellationError() }
+        connecting = nil
+        socket = task
+        startReader(task)
     }
 
     private func setupMessage() throws -> Data {
