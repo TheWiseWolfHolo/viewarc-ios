@@ -52,21 +52,24 @@ final class NativeVRAudioTests: XCTestCase {
         XCTAssertFalse(gate.audioRebuffering)
     }
 
-    func testVideoSyncPolicyUsesHysteresisAndPeriodicCadence() {
+    func testVideoSyncPolicyUsesHysteresisWithoutDroppingMildLag() {
         var policy = NativeVRVideoSyncPolicy()
-        XCTAssertEqual(policy.evaluate(lag: 0.01, uptime: 1.0, canJumpToKeyframe: true), .present)
+        XCTAssertEqual(policy.evaluate(lag: 0.01, canJumpToKeyframe: true), .present)
         XCTAssertFalse(policy.skipNonReference)
 
-        XCTAssertEqual(policy.evaluate(lag: 0.09, uptime: 1.05, canJumpToKeyframe: true), .dropLateFrame)
-        XCTAssertTrue(policy.skipNonReference)
-
-        XCTAssertEqual(policy.evaluate(lag: 0.06, uptime: 1.13, canJumpToKeyframe: true), .present)
-        XCTAssertTrue(policy.skipNonReference)
-
-        XCTAssertEqual(policy.evaluate(lag: 0.019, uptime: 1.18, canJumpToKeyframe: true), .present)
+        XCTAssertEqual(policy.evaluate(lag: 0.10, canJumpToKeyframe: true), .present)
         XCTAssertFalse(policy.skipNonReference)
 
-        XCTAssertEqual(policy.evaluate(lag: 1.2, uptime: 1.25, canJumpToKeyframe: true), .seekKeyframe)
+        XCTAssertEqual(policy.evaluate(lag: 0.30, canJumpToKeyframe: true), .present)
+        XCTAssertTrue(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 0.10, canJumpToKeyframe: true), .present)
+        XCTAssertTrue(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 0.05, canJumpToKeyframe: true), .present)
+        XCTAssertFalse(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 1.6, canJumpToKeyframe: true), .seekKeyframe)
         XCTAssertTrue(policy.skipNonReference)
     }
 

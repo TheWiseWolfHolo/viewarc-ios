@@ -1,8 +1,11 @@
 #include "NativeVRMediaBridge.h"
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 @import Libavutil;
 @import Libavcodec;
@@ -11,10 +14,27 @@
 @import CoreMedia;
 @import VideoToolbox;
 
+#define VA_VT_QUEUE_CAP 16
+#define VA_VT_META_CAP 32
+
+typedef struct {
+    CVPixelBufferRef buffer;
+    double pts;
+    double duration;
+} VAVTQueuedFrame;
+
+typedef struct {
+    uint64_t epoch;
+    double pts;
+    double duration;
+    bool inFlight;
+} VAVTFrameMeta;
+
 struct VANativeVRSession {
     AVFormatContext *format;
     AVIOContext *io;
     atomic_uint_fast64_t requested;
+    atomic_bool disableDirectVT;
     uint64_t reading;
     double origin;
     double videoDuration;
@@ -37,6 +57,32 @@ struct VANativeVRDecoder {
     double nextTime;
     double videoDuration;
     bool hasAudioPTS;
+    // Direct asynchronous VideoToolbox pipeline for length-prefixed H.264/HEVC streams.
+    VTDecompressionSessionRef vtSession;
+    CMVideoFormatDescriptionRef vtFormat;
+    atomic_bool *vtDisableFlag;
+    pthread_mutex_t vtLock;
+    pthread_cond_t vtCond;
+    bool vtSyncInitialized;
+    VAVTQueuedFrame vtQueue[VA_VT_QUEUE_CAP];
+    VAVTFrameMeta vtMetaRing[VA_VT_META_CAP];
+    uint32_t vtMetaSeq;
+    int vtCount;
+    int vtInFlight;
+    int vtReorderDepth;
+    int vtMaxInFlight;
+    uint64_t vtEpoch;
+    int vtConsecutiveBadFrames;
+    bool vtIsHEVC;
+    bool vtNeedsReset;
+    bool vtDropHEVCRASL;
+    bool vtHasContainerPrimaries;
+    bool vtHasContainerMatrix;
+    bool vtFlushing;
+    bool vtDraining;
+    bool vtSkipNonRef;
+    OSStatus vtError;
+    VANativeVRVideoInfo vtBaseInfo;
 };
 
 static const int VAPCMRate = 48000;
@@ -49,7 +95,10 @@ static int VAReadInterrupted(void *opaque) {
 
 VANativeVRSession *VANativeVRCreate(void) {
     VANativeVRSession *session = av_mallocz(sizeof(*session));
-    if (session) atomic_init(&session->requested, 0);
+    if (session) {
+        atomic_init(&session->requested, 0);
+        atomic_init(&session->disableDirectVT, false);
+    }
     return session;
 }
 
@@ -222,7 +271,347 @@ static enum AVPixelFormat VAHardwareFormat(AVCodecContext *codec, const enum AVP
     return AV_PIX_FMT_NONE;
 }
 
+static void VAVTClearQueueLocked(VANativeVRDecoder *decoder) {
+    for (int i = 0; i < decoder->vtCount; i++) {
+        if (decoder->vtQueue[i].buffer) CVPixelBufferRelease(decoder->vtQueue[i].buffer);
+        decoder->vtQueue[i].buffer = NULL;
+    }
+    decoder->vtCount = 0;
+}
+
+static int32_t VAMapVTError(OSStatus status) {
+    if (status == kVTVideoDecoderUnsupportedDataFormatErr || status == kVTCouldNotFindVideoDecoderErr) {
+        return VA_NATIVE_VR_FALLBACK_REQUIRED;
+    }
+    if (status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr) {
+        return AVERROR_EXTERNAL;
+    }
+    return AVERROR_UNKNOWN;
+}
+
+static int32_t VAHandleDirectVTError(VANativeVRDecoder *decoder, OSStatus status) {
+    // Keep direct VT eligible after iOS background session invalidation; fall back to FFmpeg for stream errors.
+    if (status != kVTInvalidSessionErr && decoder->vtDisableFlag) {
+        atomic_store_explicit(decoder->vtDisableFlag, true, memory_order_relaxed);
+    }
+    return VAMapVTError(status);
+}
+
+static int VAClassifyHEVCPacket(const uint8_t *data, int size) {
+    // Returns 1 for RASL leading frames (drop after open-GOP CRA seek), 2 for IDR/trailing VCL (end RASL window), 0 otherwise.
+    int pos = 0;
+    bool sawRASL = false;
+    bool sawClosingVCL = false;
+    while (pos + 4 < size) {
+        uint32_t nalLen = ((uint32_t)data[pos] << 24)
+            | ((uint32_t)data[pos + 1] << 16)
+            | ((uint32_t)data[pos + 2] << 8)
+            | (uint32_t)data[pos + 3];
+        pos += 4;
+        if (nalLen == 0 || nalLen > (uint32_t)(size - pos)) break;
+        uint8_t nalType = (data[pos] >> 1) & 0x3F;
+        if (nalType == 8 || nalType == 9) {
+            sawRASL = true;
+        } else if (nalType <= 5 || (nalType >= 18 && nalType <= 20)) {
+            sawClosingVCL = true;
+        }
+        pos += (int)nalLen;
+    }
+    if (sawRASL) return 1;
+    if (sawClosingVCL) return 2;
+    return 0;
+}
+
+static void VAFillVTColorInfo(VANativeVRVideoInfo *info,
+                              CVPixelBufferRef buffer,
+                              bool hasContainerPrimaries,
+                              bool hasContainerMatrix) {
+    if (!buffer) return;
+    CFTypeRef tf = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, NULL);
+    if (tf) {
+        if (CFGetTypeID(tf) == CFStringGetTypeID()) {
+            if (CFEqual(tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) info->transfer = 1;
+            else if (CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) info->transfer = 2;
+        }
+        CFRelease(tf);
+    }
+    if (!hasContainerPrimaries) {
+        CFTypeRef cp = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, NULL);
+        if (cp) {
+            if (CFGetTypeID(cp) == CFStringGetTypeID()) {
+                if (CFEqual(cp, kCVImageBufferColorPrimaries_ITU_R_2020)) info->primaries = 2;
+                else if (CFEqual(cp, kCVImageBufferColorPrimaries_P3_D65)) info->primaries = 1;
+            }
+            CFRelease(cp);
+        }
+    }
+    if (!hasContainerMatrix) {
+        CFTypeRef mx = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, NULL);
+        if (mx) {
+            if (CFGetTypeID(mx) == CFStringGetTypeID()) {
+                if (CFEqual(mx, kCVImageBufferYCbCrMatrix_ITU_R_2020)) info->matrix = 3;
+                else if (CFEqual(mx, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) info->matrix = 2;
+                else if (CFEqual(mx, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) info->matrix = 1;
+            }
+            CFRelease(mx);
+        }
+    }
+    if (info->transfer == 1 && info->peakNits == 0) {
+        CFTypeRef cll = CVBufferCopyAttachment(buffer, kCVImageBufferContentLightLevelInfoKey, NULL);
+        if (cll) {
+            if (CFGetTypeID(cll) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)cll) >= 4) {
+                const uint8_t *b = CFDataGetBytePtr((CFDataRef)cll);
+                uint32_t maxCLL = ((uint32_t)b[0] << 8) | (uint32_t)b[1];
+                if (maxCLL > 0 && maxCLL <= 10000) info->peakNits = maxCLL;
+            }
+            CFRelease(cll);
+        }
+        if (info->peakNits == 0) {
+            CFTypeRef mdcv = CVBufferCopyAttachment(buffer, kCVImageBufferMasteringDisplayColorVolumeKey, NULL);
+            if (mdcv) {
+                if (CFGetTypeID(mdcv) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)mdcv) >= 24) {
+                    const uint8_t *b = CFDataGetBytePtr((CFDataRef)mdcv);
+                    uint32_t maxLumRaw = ((uint32_t)b[16] << 24) | ((uint32_t)b[17] << 16)
+                        | ((uint32_t)b[18] << 8) | (uint32_t)b[19];
+                    uint32_t peak = (uint32_t)llround((double)maxLumRaw / 10000.0);
+                    if (peak >= 1 && peak <= 10000) info->peakNits = peak;
+                }
+                CFRelease(mdcv);
+            }
+        }
+    }
+}
+
+static void VAVTOutputCallback(void *decompressionOutputRefCon,
+                               void *sourceFrameRefCon,
+                               OSStatus status,
+                               VTDecodeInfoFlags infoFlags,
+                               CVImageBufferRef imageBuffer,
+                               CMTime presentationTimeStamp,
+                               CMTime presentationDuration) {
+    VANativeVRDecoder *decoder = (VANativeVRDecoder *)decompressionOutputRefCon;
+    uint32_t slot = (uint32_t)((uintptr_t)sourceFrameRefCon & (VA_VT_META_CAP - 1));
+
+    pthread_mutex_lock(&decoder->vtLock);
+    VAVTFrameMeta meta = decoder->vtMetaRing[slot];
+    if (meta.epoch == decoder->vtEpoch && !decoder->vtFlushing) {
+        if (meta.inFlight) {
+            decoder->vtMetaRing[slot].inFlight = false;
+            if (decoder->vtInFlight > 0) decoder->vtInFlight--;
+        }
+        if (status == noErr && imageBuffer != NULL) {
+            decoder->vtConsecutiveBadFrames = 0;
+            double pts = meta.pts;
+            double duration = meta.duration;
+            if (!isfinite(pts) && CMTIME_IS_NUMERIC(presentationTimeStamp)) {
+                pts = CMTimeGetSeconds(presentationTimeStamp);
+            }
+            if ((!isfinite(duration) || duration <= 0) && CMTIME_IS_NUMERIC(presentationDuration)) {
+                duration = CMTimeGetSeconds(presentationDuration);
+            }
+            if (!isfinite(duration) || duration <= 0) duration = decoder->videoDuration;
+            if (isfinite(pts) && decoder->vtCount < VA_VT_QUEUE_CAP) {
+                CVPixelBufferRetain(imageBuffer);
+                int pos = decoder->vtCount;
+                while (pos > 0 && decoder->vtQueue[pos - 1].pts > pts) {
+                    decoder->vtQueue[pos] = decoder->vtQueue[pos - 1];
+                    pos--;
+                }
+                decoder->vtQueue[pos] = (VAVTQueuedFrame){ .buffer = imageBuffer, .pts = pts, .duration = duration };
+                decoder->vtCount++;
+            }
+        } else if (!(infoFlags & kVTDecodeInfo_FrameDropped) && status != noErr) {
+            if (status == kVTVideoDecoderReferenceMissingErr || status == kVTVideoDecoderBadDataErr) {
+                decoder->vtConsecutiveBadFrames++;
+                if (decoder->vtConsecutiveBadFrames > 12 && decoder->vtError == noErr) {
+                    decoder->vtError = status;
+                }
+            } else if (decoder->vtError == noErr) {
+                decoder->vtError = status;
+            }
+        }
+    }
+    pthread_cond_broadcast(&decoder->vtCond);
+    pthread_mutex_unlock(&decoder->vtLock);
+}
+
+static uint32_t VAPeakNitsFromSideData(const AVPacketSideData *sideData, int count) {
+    if (!sideData || count <= 0) return 0;
+    const AVPacketSideData *codedLight = av_packet_side_data_get(sideData, count, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    if (codedLight && codedLight->size >= sizeof(AVContentLightMetadata)) {
+        const AVContentLightMetadata *cll = (const AVContentLightMetadata *)codedLight->data;
+        if (cll->MaxCLL > 0 && cll->MaxCLL <= 10000) return cll->MaxCLL;
+    }
+    const AVPacketSideData *codedDisplay = av_packet_side_data_get(sideData, count, AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    if (codedDisplay && codedDisplay->size >= sizeof(AVMasteringDisplayMetadata)) {
+        const AVMasteringDisplayMetadata *mastering = (const AVMasteringDisplayMetadata *)codedDisplay->data;
+        if (mastering->has_luminance && mastering->max_luminance.den > 0) {
+            double peak = av_q2d(mastering->max_luminance);
+            if (peak >= 1 && peak <= 10000) return (uint32_t)round(peak);
+        }
+    }
+    return 0;
+}
+
+static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *session, const AVStream *stream) {
+    if (atomic_load_explicit(&session->disableDirectVT, memory_order_relaxed)) return false;
+    const AVCodecParameters *par = stream->codecpar;
+    bool isHEVC = par->codec_id == AV_CODEC_ID_HEVC;
+    bool isH264 = par->codec_id == AV_CODEC_ID_H264;
+    if (!isHEVC && !isH264) return false;
+    if (par->width <= 0 || par->height <= 0 || !par->extradata) return false;
+    if (par->color_space == AVCOL_SPC_BT2020_CL) return false;
+    if (par->bits_per_raw_sample > 10) return false;
+    if (par->format != AV_PIX_FMT_NONE
+        && par->format != AV_PIX_FMT_YUV420P
+        && par->format != AV_PIX_FMT_YUVJ420P
+        && par->format != AV_PIX_FMT_YUV420P10LE
+        && par->format != AV_PIX_FMT_NV12
+        && par->format != AV_PIX_FMT_P010LE) {
+        return false;
+    }
+    // Require MP4/MKV length-prefixed avcC/hvcC extradata with 4-byte NAL length field and populated parameter sets.
+    bool tenBit = par->format == AV_PIX_FMT_YUV420P10LE || par->format == AV_PIX_FMT_P010LE || par->bits_per_raw_sample == 10;
+    if (isHEVC) {
+        if (par->extradata_size < 23 || par->extradata[0] != 1 || (par->extradata[21] & 0x03) != 3) return false;
+        if (par->extradata[22] == 0) return false;
+        int chromaFormat = par->extradata[16] & 0x03;
+        int lumaDepthMinus8 = par->extradata[17] & 0x07;
+        int chromaDepthMinus8 = par->extradata[18] & 0x07;
+        if (chromaFormat != 1 || lumaDepthMinus8 > 2 || chromaDepthMinus8 > 2) return false;
+        if (lumaDepthMinus8 == 2 || chromaDepthMinus8 == 2) tenBit = true;
+    } else {
+        if (par->extradata_size < 7 || par->extradata[0] != 1 || (par->extradata[4] & 0x03) != 3) return false;
+        if ((par->extradata[5] & 0x1F) == 0) return false;
+        uint8_t profile = par->extradata[1];
+        if (profile != 66 && profile != 77 && profile != 88 && profile != 100) return false;
+        if (tenBit) return false;
+    }
+
+    bool fullRange = par->color_range == AVCOL_RANGE_JPEG || par->format == AV_PIX_FMT_YUVJ420P;
+    OSType pixelFormat = tenBit
+        ? (fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        : (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+
+    CFMutableDictionaryRef atoms = CFDictionaryCreateMutable(kCFAllocatorDefault, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDataRef extra = CFDataCreate(kCFAllocatorDefault, par->extradata, par->extradata_size);
+    CFMutableDictionaryRef extensions = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 3,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef ioProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFNumberRef pixFmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
+    if (!atoms || !extra || !extensions || !attrs || !ioProps || !pixFmtNum) {
+        if (atoms) CFRelease(atoms);
+        if (extra) CFRelease(extra);
+        if (extensions) CFRelease(extensions);
+        if (attrs) CFRelease(attrs);
+        if (ioProps) CFRelease(ioProps);
+        if (pixFmtNum) CFRelease(pixFmtNum);
+        return false;
+    }
+
+    CFDictionarySetValue(atoms, isHEVC ? CFSTR("hvcC") : CFSTR("avcC"), extra);
+    CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, atoms);
+    CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, pixFmtNum);
+    CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, ioProps);
+
+    CMVideoFormatDescriptionRef format = NULL;
+    OSStatus status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
+        isHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+        par->width, par->height, extensions, &format);
+
+    CFRelease(atoms);
+    CFRelease(extra);
+    CFRelease(extensions);
+    CFRelease(ioProps);
+    CFRelease(pixFmtNum);
+
+    if (status != noErr || !format) {
+        CFRelease(attrs);
+        if (format) CFRelease(format);
+        return false;
+    }
+
+    pthread_mutex_init(&decoder->vtLock, NULL);
+    pthread_cond_init(&decoder->vtCond, NULL);
+    decoder->vtSyncInitialized = true;
+
+    VTDecompressionOutputCallbackRecord cb = {
+        .decompressionOutputCallback = VAVTOutputCallback,
+        .decompressionOutputRefCon = decoder,
+    };
+    VTDecompressionSessionRef vtSession = NULL;
+    status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, NULL, attrs, &cb, &vtSession);
+    CFRelease(attrs);
+    if (status != noErr || !vtSession) {
+        CFRelease(format);
+        pthread_cond_destroy(&decoder->vtCond);
+        pthread_mutex_destroy(&decoder->vtLock);
+        decoder->vtSyncInitialized = false;
+        return false;
+    }
+
+    VTSessionSetProperty(vtSession, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    decoder->vtFormat = format;
+    decoder->vtSession = vtSession;
+    decoder->vtDisableFlag = &session->disableDirectVT;
+    decoder->vtEpoch = 1;
+    decoder->vtIsHEVC = isHEVC;
+    decoder->vtNeedsReset = false;
+    decoder->vtDropHEVCRASL = isHEVC;
+    decoder->vtConsecutiveBadFrames = 0;
+    decoder->vtHasContainerPrimaries = par->color_primaries != AVCOL_PRI_UNSPECIFIED;
+    decoder->vtHasContainerMatrix = par->color_space != AVCOL_SPC_UNSPECIFIED;
+    bool ultraHighRes = par->width >= 5000;
+    int maxDepth = ultraHighRes ? 4 : 6;
+    int delay = par->video_delay > 0 ? par->video_delay : 3;
+    if (delay < 1) delay = 1;
+    if (delay > maxDepth) delay = maxDepth;
+    decoder->vtReorderDepth = delay;
+    decoder->vtMaxInFlight = ultraHighRes ? 3 : 6;
+    decoder->vtBaseInfo = (VANativeVRVideoInfo){
+        .pts = 0,
+        .duration = decoder->videoDuration,
+        .transfer = par->color_trc == AVCOL_TRC_SMPTE2084 ? 1 : par->color_trc == AVCOL_TRC_ARIB_STD_B67 ? 2 : 0,
+        .primaries = par->color_primaries == AVCOL_PRI_BT2020 ? 2 : par->color_primaries == AVCOL_PRI_SMPTE432 ? 1 : 0,
+        .matrix = par->color_space == AVCOL_SPC_BT2020_NCL ? 3 : par->color_space == AVCOL_SPC_BT709 ? 2
+            : par->color_space == AVCOL_SPC_BT470BG || par->color_space == AVCOL_SPC_SMPTE170M ? 1 : 0,
+        .peakNits = VAPeakNitsFromSideData(par->coded_side_data, par->nb_coded_side_data),
+        .fullRange = fullRange,
+    };
+    return true;
+}
+
 void VANativeVRFreeDecoder(VANativeVRDecoder *decoder) {
+    if (decoder->vtSession) {
+        pthread_mutex_lock(&decoder->vtLock);
+        decoder->vtFlushing = true;
+        decoder->vtEpoch++;
+        VAVTClearQueueLocked(decoder);
+        pthread_cond_broadcast(&decoder->vtCond);
+        pthread_mutex_unlock(&decoder->vtLock);
+
+        VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+        VTDecompressionSessionInvalidate(decoder->vtSession);
+        CFRelease(decoder->vtSession);
+        decoder->vtSession = NULL;
+    }
+    if (decoder->vtFormat) {
+        CFRelease(decoder->vtFormat);
+        decoder->vtFormat = NULL;
+    }
+    if (decoder->vtSyncInitialized) {
+        pthread_mutex_lock(&decoder->vtLock);
+        VAVTClearQueueLocked(decoder);
+        pthread_mutex_unlock(&decoder->vtLock);
+        pthread_cond_destroy(&decoder->vtCond);
+        pthread_mutex_destroy(&decoder->vtLock);
+        decoder->vtSyncInitialized = false;
+    }
     avcodec_free_context(&decoder->codec);
     av_frame_free(&decoder->frame);
     avsubtitle_free(&decoder->subtitle);
@@ -233,6 +622,34 @@ void VANativeVRFreeDecoder(VANativeVRDecoder *decoder) {
 }
 
 void VANativeVRFlushDecoder(VANativeVRDecoder *decoder, double startTime) {
+    if (decoder->vtSession) {
+        pthread_mutex_lock(&decoder->vtLock);
+        decoder->vtFlushing = true;
+        decoder->vtEpoch++;
+        decoder->vtSkipNonRef = false;
+        VAVTClearQueueLocked(decoder);
+        pthread_cond_broadcast(&decoder->vtCond);
+        pthread_mutex_unlock(&decoder->vtLock);
+
+        VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+        VTSessionSetProperty(decoder->vtSession,
+            kVTDecompressionPropertyKey_OnlyTheseFrames,
+            kVTDecompressionProperty_OnlyTheseFrames_AllFrames);
+
+        pthread_mutex_lock(&decoder->vtLock);
+        VAVTClearQueueLocked(decoder);
+        decoder->vtInFlight = 0;
+        decoder->vtConsecutiveBadFrames = 0;
+        decoder->vtNeedsReset = true;
+        decoder->vtDropHEVCRASL = decoder->vtIsHEVC;
+        decoder->vtFlushing = false;
+        decoder->vtDraining = false;
+        decoder->vtError = noErr;
+        pthread_cond_broadcast(&decoder->vtCond);
+        pthread_mutex_unlock(&decoder->vtLock);
+        decoder->nextTime = startTime;
+        return;
+    }
     avcodec_flush_buffers(decoder->codec);
     av_frame_unref(decoder->frame);
     avsubtitle_free(&decoder->subtitle);
@@ -243,7 +660,18 @@ void VANativeVRFlushDecoder(VANativeVRDecoder *decoder, double startTime) {
 }
 
 void VANativeVRSetSkipNonReference(VANativeVRDecoder *decoder, bool skip) {
-    if (decoder && decoder->codec) {
+    if (!decoder) return;
+    if (decoder->vtSession) {
+        pthread_mutex_lock(&decoder->vtLock);
+        decoder->vtSkipNonRef = skip;
+        pthread_mutex_unlock(&decoder->vtLock);
+        VTSessionSetProperty(decoder->vtSession,
+            kVTDecompressionPropertyKey_OnlyTheseFrames,
+            skip ? kVTDecompressionProperty_OnlyTheseFrames_NonDroppableFrames
+                 : kVTDecompressionProperty_OnlyTheseFrames_AllFrames);
+        return;
+    }
+    if (decoder->codec) {
         decoder->codec->skip_frame = skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
     }
 }
@@ -265,7 +693,7 @@ static bool VAHardwareSupported(enum AVCodecID codec) {
     }
 }
 
-VANativeVRDecoder *VANativeVRMakeDecoder(const VANativeVRSession *session, int32_t index, double startTime, int32_t *result) {
+VANativeVRDecoder *VANativeVRMakeDecoder(VANativeVRSession *session, int32_t index, double startTime, int32_t *result) {
     *result = AVERROR_STREAM_NOT_FOUND;
     if (index < 0 || index >= session->format->nb_streams) return NULL;
     const AVStream *stream = session->format->streams[index];
@@ -276,15 +704,19 @@ VANativeVRDecoder *VANativeVRMakeDecoder(const VANativeVRSession *session, int32
     VANativeVRDecoder *decoder = av_mallocz(sizeof(*decoder));
     *result = AVERROR(ENOMEM);
     if (!decoder) return NULL;
+    decoder->timeBase = stream->time_base;
+    decoder->origin = session->origin;
+    decoder->nextTime = startTime;
+    decoder->videoDuration = session->videoDuration;
+    if (video && VASetupDirectVT(decoder, session, stream)) {
+        *result = 0;
+        return decoder;
+    }
     decoder->codec = avcodec_alloc_context3(codec);
     decoder->frame = av_frame_alloc();
     if (!decoder->codec || !decoder->frame) goto failed;
     *result = avcodec_parameters_to_context(decoder->codec, stream->codecpar);
     if (*result < 0) goto failed;
-    decoder->timeBase = stream->time_base;
-    decoder->origin = session->origin;
-    decoder->nextTime = startTime;
-    decoder->videoDuration = session->videoDuration;
     decoder->codec->pkt_timebase = stream->time_base;
     decoder->codec->thread_count = 1;
     if (video) {
@@ -305,32 +737,194 @@ failed:
 }
 
 int32_t VANativeVRSendPacket(VANativeVRDecoder *decoder, const VANativeVRPacket *packet) {
+    if (decoder->vtSession) {
+        if (!packet) {
+            VTDecompressionSessionFinishDelayedFrames(decoder->vtSession);
+            VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+            pthread_mutex_lock(&decoder->vtLock);
+            decoder->vtDraining = true;
+            pthread_cond_broadcast(&decoder->vtCond);
+            pthread_mutex_unlock(&decoder->vtLock);
+            return 0;
+        }
+        AVPacket *pkt = packet->value;
+        if (!pkt || !pkt->data || pkt->size <= 0) return 0;
+        if (av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, NULL) != NULL) {
+            if (decoder->vtDisableFlag) atomic_store_explicit(decoder->vtDisableFlag, true, memory_order_relaxed);
+            return AVERROR_EXTERNAL;
+        }
+        if (decoder->vtDropHEVCRASL) {
+            int cls = VAClassifyHEVCPacket(pkt->data, pkt->size);
+            if (cls == 1) return 0;
+            if (cls == 2) decoder->vtDropHEVCRASL = false;
+        }
+
+        int64_t rawPTS = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+        double pktPTS = VAStreamTime(rawPTS, decoder->timeBase, decoder->origin, decoder->nextTime);
+        double pktDur = pkt->duration > 0 ? pkt->duration * av_q2d(decoder->timeBase) : decoder->videoDuration;
+        if (!isfinite(pktDur) || pktDur <= 0) pktDur = decoder->videoDuration;
+
+        pthread_mutex_lock(&decoder->vtLock);
+        if (decoder->vtSkipNonRef && (pkt->flags & AV_PKT_FLAG_DISPOSABLE)) {
+            pthread_mutex_unlock(&decoder->vtLock);
+            return 0;
+        }
+        int waitTimeouts = 0;
+        while (decoder->vtError == noErr
+               && !decoder->vtFlushing
+               && decoder->vtInFlight > 0
+               && (decoder->vtInFlight >= decoder->vtMaxInFlight
+                   || (decoder->vtInFlight + decoder->vtCount) >= VA_VT_QUEUE_CAP - 1)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 200L * 1000L * 1000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            int waitErr = pthread_cond_timedwait(&decoder->vtCond, &decoder->vtLock, &ts);
+            if (waitErr == ETIMEDOUT) {
+                waitTimeouts++;
+                pthread_mutex_unlock(&decoder->vtLock);
+                if (waitTimeouts == 1) {
+                    VTDecompressionSessionFinishDelayedFrames(decoder->vtSession);
+                } else {
+                    VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+                }
+                pthread_mutex_lock(&decoder->vtLock);
+                if (waitTimeouts >= 2) {
+                    if (decoder->vtInFlight > 0) decoder->vtInFlight = 0;
+                    break;
+                }
+            }
+        }
+        if (decoder->vtError != noErr) {
+            OSStatus err = decoder->vtError;
+            decoder->vtError = noErr;
+            pthread_mutex_unlock(&decoder->vtLock);
+            return VAHandleDirectVTError(decoder, err);
+        }
+        if (decoder->vtFlushing) {
+            pthread_mutex_unlock(&decoder->vtLock);
+            return 0;
+        }
+        uint64_t epoch = decoder->vtEpoch;
+        uint32_t slot = decoder->vtMetaSeq & (VA_VT_META_CAP - 1);
+        decoder->vtMetaSeq++;
+        decoder->vtMetaRing[slot] = (VAVTFrameMeta){
+            .epoch = epoch,
+            .pts = pktPTS,
+            .duration = pktDur,
+            .inFlight = true,
+        };
+        decoder->vtInFlight++;
+        decoder->vtDraining = false;
+        bool needsReset = decoder->vtNeedsReset;
+        decoder->vtNeedsReset = false;
+        pthread_mutex_unlock(&decoder->vtLock);
+
+        CMBlockBufferRef block = NULL;
+        OSStatus status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, (size_t)pkt->size,
+            kCFAllocatorDefault, NULL, 0, (size_t)pkt->size, kCMBlockBufferAssureMemoryNowFlag, &block);
+        if (status == noErr && block) {
+            status = CMBlockBufferReplaceDataBytes(pkt->data, block, 0, (size_t)pkt->size);
+        }
+        decoder->nextTime = pktPTS + pktDur;
+
+        CMSampleBufferRef sample = NULL;
+        if (status == noErr && block) {
+            size_t sampleSize = (size_t)pkt->size;
+            CMSampleTimingInfo timing = {
+                .duration = CMTimeMakeWithSeconds(pktDur, 90000),
+                .presentationTimeStamp = CMTimeMakeWithSeconds(pktPTS, 90000),
+                .decodeTimeStamp = pkt->dts != AV_NOPTS_VALUE
+                    ? CMTimeMakeWithSeconds(VAStreamTime(pkt->dts, decoder->timeBase, decoder->origin, pktPTS), 90000)
+                    : kCMTimeInvalid
+            };
+            status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, decoder->vtFormat,
+                1, 1, &timing, 1, &sampleSize, &sample);
+        }
+        if (block) CFRelease(block);
+
+        if (status == noErr && sample) {
+            if (needsReset) {
+                CMSetAttachment(sample, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding,
+                                kCFBooleanTrue, kCMAttachmentMode_ShouldPropagate);
+            }
+            VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+            VTDecodeInfoFlags infoFlags = 0;
+            status = VTDecompressionSessionDecodeFrame(decoder->vtSession, sample, flags,
+                (void *)(uintptr_t)slot, &infoFlags);
+        } else if (status == noErr) {
+            status = kVTParameterErr;
+        }
+        if (sample) CFRelease(sample);
+        if (status != noErr) {
+            pthread_mutex_lock(&decoder->vtLock);
+            if (epoch == decoder->vtEpoch && decoder->vtMetaRing[slot].epoch == epoch && decoder->vtMetaRing[slot].inFlight) {
+                decoder->vtMetaRing[slot].inFlight = false;
+                if (decoder->vtInFlight > 0) decoder->vtInFlight--;
+            }
+            if (needsReset) decoder->vtNeedsReset = true;
+            pthread_cond_broadcast(&decoder->vtCond);
+            pthread_mutex_unlock(&decoder->vtLock);
+            return VAHandleDirectVTError(decoder, status);
+        }
+        return 0;
+    }
     int status = avcodec_send_packet(decoder->codec, packet ? packet->value : NULL);
     return status == AVERROR_EOF ? 0 : status;
 }
 
 static uint32_t VAPeakNits(AVCodecContext *codec, AVFrame *frame) {
     const AVFrameSideData *light = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
-    const AVPacketSideData *codedLight = av_packet_side_data_get(codec->coded_side_data, codec->nb_coded_side_data,
-                                                                AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
-    const AVContentLightMetadata *cll = NULL;
-    if (light && light->size >= sizeof(*cll)) cll = (const AVContentLightMetadata *)light->data;
-    else if (codedLight && codedLight->size >= sizeof(*cll)) cll = (const AVContentLightMetadata *)codedLight->data;
-    if (cll && cll->MaxCLL > 0 && cll->MaxCLL <= 10000) return cll->MaxCLL;
-    const AVFrameSideData *display = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
-    const AVPacketSideData *codedDisplay = av_packet_side_data_get(codec->coded_side_data, codec->nb_coded_side_data,
-                                                                  AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
-    const AVMasteringDisplayMetadata *mastering = NULL;
-    if (display && display->size >= sizeof(*mastering)) mastering = (const AVMasteringDisplayMetadata *)display->data;
-    else if (codedDisplay && codedDisplay->size >= sizeof(*mastering)) mastering = (const AVMasteringDisplayMetadata *)codedDisplay->data;
-    if (mastering && mastering->has_luminance && mastering->max_luminance.den > 0) {
-        double peak = av_q2d(mastering->max_luminance);
-        if (peak >= 1 && peak <= 10000) return (uint32_t)round(peak);
+    if (light && light->size >= sizeof(AVContentLightMetadata)) {
+        const AVContentLightMetadata *cll = (const AVContentLightMetadata *)light->data;
+        if (cll->MaxCLL > 0 && cll->MaxCLL <= 10000) return cll->MaxCLL;
     }
-    return 0;
+    const AVFrameSideData *display = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    if (display && display->size >= sizeof(AVMasteringDisplayMetadata)) {
+        const AVMasteringDisplayMetadata *mastering = (const AVMasteringDisplayMetadata *)display->data;
+        if (mastering->has_luminance && mastering->max_luminance.den > 0) {
+            double peak = av_q2d(mastering->max_luminance);
+            if (peak >= 1 && peak <= 10000) return (uint32_t)round(peak);
+        }
+    }
+    return VAPeakNitsFromSideData(codec->coded_side_data, codec->nb_coded_side_data);
 }
 
 CVPixelBufferRef VANativeVRReceiveVideo(VANativeVRDecoder *decoder, VANativeVRVideoInfo *info, int32_t *result) {
+    if (decoder->vtSession) {
+        pthread_mutex_lock(&decoder->vtLock);
+        if (decoder->vtError != noErr) {
+            OSStatus err = decoder->vtError;
+            decoder->vtError = noErr;
+            pthread_mutex_unlock(&decoder->vtLock);
+            *result = VAHandleDirectVTError(decoder, err);
+            return NULL;
+        }
+        int threshold = decoder->vtDraining ? 1 : (decoder->vtReorderDepth + 1);
+        if (decoder->vtCount < threshold) {
+            pthread_mutex_unlock(&decoder->vtLock);
+            *result = 0;
+            return NULL;
+        }
+        VAVTQueuedFrame out = decoder->vtQueue[0];
+        for (int i = 1; i < decoder->vtCount; i++) {
+            decoder->vtQueue[i - 1] = decoder->vtQueue[i];
+        }
+        decoder->vtCount--;
+        pthread_cond_broadcast(&decoder->vtCond);
+        pthread_mutex_unlock(&decoder->vtLock);
+
+        *info = decoder->vtBaseInfo;
+        info->pts = out.pts;
+        info->duration = out.duration;
+        VAFillVTColorInfo(info, out.buffer, decoder->vtHasContainerPrimaries, decoder->vtHasContainerMatrix);
+        if (info->transfer != 1) info->peakNits = 0;
+        *result = 1;
+        return out.buffer;
+    }
     AVFrame *frame = decoder->frame;
     int status = avcodec_receive_frame(decoder->codec, frame);
     if (status < 0) {

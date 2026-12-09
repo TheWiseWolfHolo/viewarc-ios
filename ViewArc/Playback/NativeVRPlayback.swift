@@ -485,8 +485,7 @@ final class NativeVRWorker: @unchecked Sendable {
                     let clockNow = clock.mediaTime
                     if clockNow.isFinite {
                         let lag = clockNow - (timing.pts + timing.duration)
-                        let uptime = ProcessInfo.processInfo.systemUptime
-                        let action = syncPolicy.evaluate(lag: lag, uptime: uptime, canJumpToKeyframe: true)
+                        let action = syncPolicy.evaluate(lag: lag, canJumpToKeyframe: true)
                         if syncPolicy.skipNonReference != lastSkipNonRef {
                             lastSkipNonRef = syncPolicy.skipNonReference
                             VANativeVRSetSkipNonReference(decoder, lastSkipNonRef)
@@ -501,18 +500,11 @@ final class NativeVRWorker: @unchecked Sendable {
                             if let keyPacket = jumped.element {
                                 generation.recordDroppedFrames(jumped.skipped + 1)
                                 VANativeVRFlushDecoder(decoder, keyPacket.pts)
-                                syncPolicy.reset(uptime: uptime)
+                                syncPolicy.reset()
                                 lastSkipNonRef = false
                                 pendingPacket = keyPacket
                                 break
                             }
-                            if syncPolicy.evaluate(lag: lag, uptime: uptime, canJumpToKeyframe: false) == .dropLateFrame {
-                                generation.recordDroppedFrames(1)
-                                continue
-                            }
-                        } else if action == .dropLateFrame {
-                            generation.recordDroppedFrames(1)
-                            continue
                         }
                     }
                 } else if lastSkipNonRef {
@@ -757,31 +749,24 @@ final class NativeVRPlayback: PlaybackEngine {
 struct NativeVRVideoSyncPolicy {
     enum Action: Equatable {
         case present
-        case dropLateFrame
         case seekKeyframe
     }
 
     private(set) var skipNonReference = false
-    private var lastPresentedUptime = -Double.infinity
 
-    mutating func reset(uptime: Double = -Double.infinity) {
+    mutating func reset() {
         skipNonReference = false
-        lastPresentedUptime = uptime
     }
 
-    mutating func evaluate(lag: Double, uptime: Double, canJumpToKeyframe: Bool) -> Action {
+    mutating func evaluate(lag: Double, canJumpToKeyframe: Bool) -> Action {
         if skipNonReference {
-            if lag < 0.020 { skipNonReference = false }
-        } else if lag > 0.085 {
+            if lag < 0.06 { skipNonReference = false }
+        } else if lag > 0.25 {
             skipNonReference = true
         }
-        if canJumpToKeyframe && lag > 1.0 {
+        if canJumpToKeyframe && lag > 1.5 {
             return .seekKeyframe
         }
-        if lag > 0.045 && (uptime - lastPresentedUptime) < 0.12 {
-            return .dropLateFrame
-        }
-        lastPresentedUptime = uptime
         return .present
     }
 }

@@ -70,7 +70,7 @@ int32_t VANativeVRSeek(VANativeVRSession * _Nonnull session, double seconds, boo
 VANativeVRPacket * _Nullable VANativeVRReadPacket(VANativeVRSession * _Nonnull session,
     VANativeVRPacketInfo * _Nonnull info, int32_t * _Nonnull result);
 void VANativeVRFreePacket(VANativeVRPacket * _Nonnull packet);
-VANativeVRDecoder * _Nullable VANativeVRMakeDecoder(const VANativeVRSession * _Nonnull session,
+VANativeVRDecoder * _Nullable VANativeVRMakeDecoder(VANativeVRSession * _Nonnull session,
     int32_t index, double startTime, int32_t * _Nonnull result);
 void VANativeVRFreeDecoder(VANativeVRDecoder * _Nonnull decoder);
 void VANativeVRFlushDecoder(VANativeVRDecoder * _Nonnull decoder, double startTime);
