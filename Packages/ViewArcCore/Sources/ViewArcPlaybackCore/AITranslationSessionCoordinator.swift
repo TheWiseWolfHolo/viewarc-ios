@@ -23,12 +23,17 @@ public enum AITranslationSessionStatus: Equatable, Sendable {
     case buffering, ready, cacheHit, degraded, failed
 }
 
-public enum AITranslationSessionEvent: Sendable {
-    case status(AITranslationSessionStatus)
-    case timeline([AITranslationCue])
-    case draft(AITranslationCue?)
-    case audio(pcm: Data, startTime: Double)
-    case audioInterrupted
+public struct AITranslationSessionEvent: Sendable {
+    public enum Payload: Sendable {
+        case status(AITranslationSessionStatus)
+        case timeline([AITranslationCue])
+        case draft(AITranslationCue?)
+        case audio(pcm: Data, startTime: Double)
+        case audioInterrupted
+    }
+
+    public let generation: UInt64
+    public let payload: Payload
 }
 
 public actor AITranslationSessionCoordinator {
@@ -95,7 +100,7 @@ public actor AITranslationSessionCoordinator {
         let cached = (try? await store.load(for: key)) ?? .empty
         guard !stopped, generation == loadingGeneration else { return loadingGeneration }
         snapshot = cached
-        continuation.yield(.timeline(snapshot.cues))
+        emit(.timeline(snapshot.cues))
         publish(snapshot.contains(at: minimumPosition) ? .cacheHit : .buffering)
         return loadingGeneration
     }
@@ -107,14 +112,15 @@ public actor AITranslationSessionCoordinator {
         let current = generation
         minimumPosition = seconds.isFinite ? max(0, seconds) : 0
         lastFailure = nil
+        status = nil
         let connection = cancelWork(shortFirst: true)
-        continuation.yield(.draft(nil))
+        emit(.draft(nil))
         if let connection { await connection.close() }
         guard isCurrent(current) else { return current }
         let cached = (try? await store.load(for: key)) ?? snapshot
         guard isCurrent(current) else { return current }
         snapshot = cached
-        continuation.yield(.timeline(snapshot.cues))
+        emit(.timeline(snapshot.cues))
         publish(snapshot.contains(at: minimumPosition) ? .cacheHit : .buffering)
         return current
     }
@@ -287,7 +293,7 @@ public actor AITranslationSessionCoordinator {
             }
             let failure = (error as? LiveTranslationError) ?? .network
             switch failure {
-            case .filtered, .invalidResponse, .network, .timedOut, .interrupted, .httpStatus(500...599):
+            case .filtered, .outputLimit, .invalidResponse, .network, .timedOut, .interrupted, .httpStatus(500...599):
                 consecutiveRESTFailures += 1
                 if consecutiveRESTFailures < 3 {
                     scheduleREST(provider, generation: generation)
@@ -395,17 +401,17 @@ public actor AITranslationSessionCoordinator {
     private func handle(_ event: GeminiLiveTranslationEvent, generation: UInt64) async {
         guard isCurrent(generation), !Task.isCancelled else { return }
         switch event {
-        case .translation(let result, let startTime, let endTime, let isFinal):
+        case .translation(let result, let startTime, let endTime, let isFinal, let hasInputCoverage):
             let range = AITranslationTimeRange(start: max(minimumPosition, startTime), end: endTime)
-            guard range.isValid, !snapshot.uncovered(range).isEmpty else { return }
+            guard range.isValid, !hasInputCoverage || !snapshot.uncovered(range).isEmpty else { return }
             let polished = SubtitleCuePolisher.cues(source: result.source, translated: result.translated,
                                                       startTime: range.start, endTime: range.end)
             if isFinal {
-                await persist(polished, covered: range, generation: generation)
+                await persist(polished, covered: hasInputCoverage ? range : nil, generation: generation)
                 guard isCurrent(generation), !Task.isCancelled else { return }
-                continuation.yield(.draft(nil))
+                emit(.draft(nil))
             } else {
-                continuation.yield(.draft(polished.first))
+                emit(.draft(polished.first))
             }
             if !polished.isEmpty { publish(.ready) }
         case .audio(let pcm, let startTime):
@@ -413,12 +419,12 @@ public actor AITranslationSessionCoordinator {
                 let delay = (lastDubEnd ?? startTime) - startTime
                 let position = delay > 0 && delay <= 0.25 ? startTime + delay : startTime
                 lastDubEnd = max(lastDubEnd ?? 0, position + Double(pcm.count) / 48_000)
-                continuation.yield(.audio(pcm: pcm, startTime: position))
+                emit(.audio(pcm: pcm, startTime: position))
             }
         case .outputInterrupted:
             lastDubEnd = nil
-            continuation.yield(.draft(nil))
-            if options.playLiveAudio { continuation.yield(.audioInterrupted) }
+            emit(.draft(nil))
+            if options.playLiveAudio { emit(.audioInterrupted) }
         case .reconnecting:
             publish(.buffering)
         }
@@ -428,21 +434,22 @@ public actor AITranslationSessionCoordinator {
         guard isCurrent(generation), status != .degraded else { return }
         let connection = cancelWork(shortFirst: true)
         lastFailure = (error as? LiveTranslationError) ?? .interrupted
-        continuation.yield(.draft(nil))
+        emit(.draft(nil))
         publish(.degraded)
         if let connection { await connection.close() }
     }
 
-    private func persist(_ cues: [AITranslationCue], covered: AITranslationTimeRange, generation: UInt64) async {
+    private func persist(_ cues: [AITranslationCue], covered: AITranslationTimeRange?, generation: UInt64) async {
+        let coverage = covered.map { [$0] } ?? []
         let saved: AITranslationTimelineSnapshot
         do {
-            saved = try await store.append(cues, coverage: [covered], for: key)
+            saved = try await store.append(cues, coverage: coverage, for: key)
         } catch {
-            saved = snapshot.adding(cues, coverage: [covered])
+            saved = (try? await store.load(for: key)) ?? snapshot.adding(cues, coverage: coverage)
         }
         guard isCurrent(generation), saved.revision >= snapshot.revision else { return }
         snapshot = saved
-        continuation.yield(.timeline(snapshot.cues))
+        emit(.timeline(snapshot.cues))
     }
 
     private func cancelWork(shortFirst: Bool) -> GeminiLiveTranslationSession? {
@@ -469,7 +476,11 @@ public actor AITranslationSessionCoordinator {
     private func publish(_ newStatus: AITranslationSessionStatus) {
         guard status != newStatus else { return }
         status = newStatus
-        continuation.yield(.status(newStatus))
+        emit(.status(newStatus))
+    }
+
+    private func emit(_ payload: AITranslationSessionEvent.Payload) {
+        continuation.yield(.init(generation: generation, payload: payload))
     }
 
     private func isCurrent(_ value: UInt64) -> Bool { started && !stopped && generation == value }

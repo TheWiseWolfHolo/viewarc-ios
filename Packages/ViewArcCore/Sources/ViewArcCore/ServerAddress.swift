@@ -9,8 +9,8 @@ public struct ServerAddress: Hashable, Sendable, Codable {
         guard !trimmed.isEmpty, raw.utf8.count <= 2_048,
               !raw.unicodeScalars.contains(where: CharacterSet.whitespacesAndNewlines.contains),
               var components = URLComponents(string: raw) else { throw JellyfinError.invalidServerAddress }
-        let webSuffix = "/web/index.html"
-        if components.percentEncodedPath.lowercased().hasSuffix(webSuffix) {
+        let path = components.percentEncodedPath.lowercased()
+        if let webSuffix = ["/web/index.html", "/web/", "/web"].first(where: { path.hasSuffix($0) }) {
             components.percentEncodedPath.removeLast(webSuffix.count)
             components.query = nil
             components.fragment = nil

@@ -103,8 +103,8 @@ public actor AITranslationTimelineStore {
     }
 
     private struct PendingWrite {
-        var appendCount: Int
-        let timer: Task<Void, any Error>
+        var appendCount = 0
+        var timer: Task<Void, any Error>?
     }
 
     public enum Failure: LocalizedError, Sendable {
@@ -165,20 +165,18 @@ public actor AITranslationTimelineStore {
         var next = current.adding(cues, coverage: coverage)
         next.revision = revision &+ 1
         let appendCount = (pendingWrites[key]?.appendCount ?? 0) + max(1, cues.count)
+        pendingWrites[key, default: PendingWrite()].appendCount = appendCount
+        revision = next.revision
+        remember(next, for: key)
         if appendCount >= 25 {
-            try save(next, for: key)
-        } else if pendingWrites[key] != nil {
-            pendingWrites[key]?.appendCount = appendCount
-        } else {
-            let timer = Task<Void, any Error> { [weak self] in
+            try flushPending(for: key)
+        } else if pendingWrites[key]?.timer == nil {
+            pendingWrites[key]?.timer = Task<Void, any Error> { [weak self] in
                 try await Task.sleep(for: .seconds(15))
                 guard let self else { return }
                 try await self.flushAfterDelay(for: key)
             }
-            pendingWrites[key] = PendingWrite(appendCount: appendCount, timer: timer)
         }
-        revision = next.revision
-        remember(next, for: key)
         return next
     }
 
@@ -210,7 +208,7 @@ public actor AITranslationTimelineStore {
             guard attributes.isRegularFile == true else { throw Failure.invalidTimeline }
             try fileManager.removeItem(at: file)
         } catch where Self.isMissing(error) || (error as? CocoaError)?.code == .fileNoSuchFile {}
-        pendingWrites.removeValue(forKey: key)?.timer.cancel()
+        pendingWrites.removeValue(forKey: key)?.timer?.cancel()
         snapshots.removeValue(forKey: key)
         recency.removeAll { $0 == key }
         revision &+= 1
@@ -232,7 +230,7 @@ public actor AITranslationTimelineStore {
     }
 
     public func clear() throws {
-        for pending in pendingWrites.values { pending.timer.cancel() }
+        for pending in pendingWrites.values { pending.timer?.cancel() }
         pendingWrites.removeAll()
         snapshots.removeAll()
         recency.removeAll()
@@ -297,6 +295,7 @@ public actor AITranslationTimelineStore {
 
     private func flushAfterDelay(for key: AITranslationTimelineKey) async throws {
         try Task.checkCancellation()
+        pendingWrites[key]?.timer = nil
         try flushPending(for: key)
     }
 
@@ -304,7 +303,7 @@ public actor AITranslationTimelineStore {
         let encoded = try JSONEncoder().encode(FileRecord(key: key, snapshot: snapshot))
         guard encoded.count <= maxFileSize else { throw Failure.invalidTimeline }
         try write(encoded, to: subtitleFile(for: key))
-        pendingWrites.removeValue(forKey: key)?.timer.cancel()
+        pendingWrites.removeValue(forKey: key)?.timer?.cancel()
     }
 
     private static func isManaged(_ file: URL) -> Bool {

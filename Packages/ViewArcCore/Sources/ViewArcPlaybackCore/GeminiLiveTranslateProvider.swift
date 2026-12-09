@@ -72,7 +72,8 @@ public struct GeminiLiveTranslateProvider: Sendable {
 }
 
 public enum GeminiLiveTranslationEvent: Sendable {
-    case translation(result: LiveTranslationResult, startTime: Double, endTime: Double, isFinal: Bool)
+    case translation(result: LiveTranslationResult, startTime: Double, endTime: Double, isFinal: Bool,
+                     hasInputCoverage: Bool = true)
     case audio(pcm: Data, startTime: Double)
     case outputInterrupted
     case reconnecting
@@ -448,9 +449,12 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
               let range = Self.cueRange(bounds: bounds, lastFinalEnd: lastFinalEnd, confirmedInputEnd: confirmedInputEnd,
                                         outputPosition: outputPosition, textCount: targetText.count,
                                         turnComplete: turnComplete) else { return false }
+        let hasInputCoverage = range.start < bounds.end
         continuation.yield(.translation(result: LiveTranslationResult(source: sourceText, translated: targetText),
-                                        startTime: range.start, endTime: range.end, isFinal: final))
-        if final { lastFinalEnd = range.end }
+                                        startTime: range.start, endTime: range.end, isFinal: final,
+                                        hasInputCoverage: hasInputCoverage))
+        // Display time for a tail must not advance the input boundary past the next sentence.
+        if final { lastFinalEnd = hasInputCoverage ? range.end : range.start.nextUp }
         return true
     }
 
@@ -461,7 +465,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         let end: Double
         if span <= 0 {
             guard turnComplete else { return nil }
-            end = max(start.nextUp, start + 0.02)
+            end = max(start.nextUp, start + max(1.2, Double(textCount) / 14.0))
         } else if turnComplete, let confirmedInputEnd, confirmedInputEnd > start {
             end = confirmedInputEnd
         } else {

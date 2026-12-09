@@ -205,7 +205,28 @@ final class PlaybackPropertyTests: XCTestCase {
                 outputPosition: end, textCount: textCount, turnComplete: true
             ))
             XCTAssertEqual(final.start, priorEnd)
-            XCTAssertEqual(final.end - final.start, 0.02, accuracy: 0.000_001)
+            XCTAssertEqual(final.end - final.start, max(1.2, Double(textCount) / 14.0), accuracy: 0.000_001)
+        }
+    }
+
+    @MainActor
+    func testQueuedTranslationEventsRetainTheirGenerationAcrossSeek() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let store = AITranslationTimelineStore(directory: directory)
+        let key = AITranslationTimelineKey(serverID: "server", itemID: "item", mediaSourceID: "movie",
+                                           audioStreamIndex: 1, targetLanguage: "zh")
+        let session = AITranslationSessionCoordinator(store: store, key: key, engine: .rest(UnusedTranslationProvider()),
+                                                      options: .init(targetLanguage: "zh"))
+        let initial = await session.start()
+        let afterSeek = await session.seek(to: 90)
+        await session.stop()
+
+        var events: [AITranslationSessionEvent] = []
+        for await event in session.events { events.append(event) }
+        XCTAssertEqual(afterSeek, initial + 1)
+        XCTAssertEqual(events.map(\.generation), [initial, initial, afterSeek, afterSeek, afterSeek])
+        guard let last = events.last, case .status(.buffering) = last.payload else {
+            return XCTFail("The seek must emit its own buffering status")
         }
     }
 
@@ -273,6 +294,11 @@ final class PlaybackPropertyTests: XCTestCase {
             XCTAssertLessThanOrEqual(cue.endTime, end, file: file, line: line)
             previousEnd = cue.endTime
         }
+    }
+
+    private struct UnusedTranslationProvider: LiveTranslationProvider {
+        func translate(_ request: LiveTranslationRequest) async throws -> LiveTranslationResult? { nil }
+        func testConnection() async throws {}
     }
 }
 

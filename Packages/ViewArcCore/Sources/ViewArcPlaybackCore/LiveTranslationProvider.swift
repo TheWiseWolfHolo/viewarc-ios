@@ -81,7 +81,7 @@ public struct LiveTranslationRequest: Sendable {
 }
 
 public enum LiveTranslationError: LocalizedError, Equatable, Sendable {
-    case invalidConfiguration, invalidAudio, invalidResponse, redirected, network, timedOut, filtered, interrupted
+    case invalidConfiguration, invalidAudio, invalidResponse, redirected, network, timedOut, filtered, outputLimit, interrupted
     case httpStatus(Int)
 
     public var errorDescription: String? {
@@ -93,6 +93,7 @@ public enum LiveTranslationError: LocalizedError, Equatable, Sendable {
         case .network: "无法连接翻译服务。"
         case .timedOut: "等待翻译服务响应超时。"
         case .filtered: "翻译服务停止了当前输出。"
+        case .outputLimit: "翻译服务已达到单次输出的 token 上限。"
         case .interrupted: "同传连接已中断。"
         case .httpStatus(401), .httpStatus(403): "翻译服务拒绝访问，请检查 API Key 和模型权限。"
         case .httpStatus(404): "找不到此模型或服务端点。"
@@ -369,6 +370,7 @@ enum TranslationTransport {
         if let delay = Double(value), delay.isFinite, delay >= 0 { return delay }
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
+        format.calendar = Calendar(identifier: .gregorian)
         format.timeZone = TimeZone(secondsFromGMT: 0)
         format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
         return format.date(from: value).map { max(0, $0.timeIntervalSinceNow) }

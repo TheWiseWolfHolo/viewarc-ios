@@ -6,6 +6,11 @@ final class RoutesTests: XCTestCase {
     func testPastedWebPagePreservesReverseProxyPrefixAndRecognizesLAN() throws {
         let page = try ServerAddress("https://Media.Example/jellyfin/web/index.html#!/login.html?serverId=fixture")
         XCTAssertEqual(page.url.absoluteString, "https://media.example/jellyfin")
+        for suffix in ["/web", "/web/", "/web/#/home.html", "/WEB/?serverId=fixture#/home.html"] {
+            XCTAssertEqual(try ServerAddress("https://Media.Example/jellyfin\(suffix)").url.absoluteString,
+                           "https://media.example/jellyfin")
+        }
+        XCTAssertEqual(try ServerAddress("https://Media.Example/web/#/home.html").url.absoluteString, "https://media.example")
         XCTAssertEqual(try ServerAddress("192.168.1.7/share").url.absoluteString, "http://192.168.1.7/share")
         XCTAssertEqual(try ServerAddress("media.example:8096/jellyfin").url.absoluteString, "http://media.example:8096/jellyfin")
         XCTAssertEqual(try ServerAddress("https://192.168.1.7:8096").url.scheme, "https")
@@ -61,12 +66,13 @@ final class RoutesTests: XCTestCase {
         let directAndCopy = try info("""
             {"Id":"fallback","SupportsTranscoding":true,"TranscodingUrl":"/Videos/show/master.m3u8?ApiKey=fixture-secret",
              "MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":1,"Type":"Audio","Codec":"aac"}]},
-            {"Id":"original","Container":"mp4","SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}
+            {"Id":"original","Container":"mov,mp4,m4a,3gp,3g2,mj2","SupportsDirectPlay":true,
+             "MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}
             """)
         let direct = try client.playbackRoute(for: account, itemID: "show", info: directAndCopy)
         XCTAssertEqual(direct.mode, .directPlay)
         XCTAssertEqual(direct.source.id, "original")
-        XCTAssertEqual(direct.url.pathExtension, "mp4")
+        XCTAssertEqual(direct.url.pathExtension, "mov")
         XCTAssertTrue(direct.url.absoluteString.contains("Static=true"))
 
         let copy = try client.playbackRoute(for: account, itemID: "show", info: directAndCopy, excludingModes: [.directPlay])
@@ -98,6 +104,26 @@ final class RoutesTests: XCTestCase {
         XCTAssertEqual(compatible["MaxHeight"], "2160")
         XCTAssertEqual(compatible["MaxFramerate"], "30")
         XCTAssertEqual(compatible["VideoBitRate"], "19500000")
+    }
+
+    func testNegotiatedHLSMatchesBothUUIDSpellingsForTheSameItem() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        let compact = "a1b2c3d4e5f640078123456789abcdef"
+        let hyphenated = "A1B2C3D4-E5F6-4007-8123-456789ABCDEF"
+        for (itemID, offeredID) in [(compact, hyphenated), (hyphenated, compact)] {
+            let hls = try info("""
+                {"Id":"hls","SupportsDirectStream":true,
+                 "TranscodingUrl":"/jellyfin/videos/\(offeredID)/master.m3u8?AudioStreamIndex=1",
+                 "MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":1,"Type":"Audio","Codec":"aac"}]}
+                """)
+            let route = try client.playbackRoute(for: account, itemID: itemID, info: hls)
+            XCTAssertEqual(route.mode, .remux)
+            XCTAssertEqual(route.url.path, "/jellyfin/videos/\(offeredID)/master.m3u8")
+            XCTAssertThrowsError(try client.playbackRoute(for: account, itemID: "a1b2c3d4e5f640078123456789abcdee", info: hls)) {
+                XCTAssertEqual($0 as? JellyfinError, .invalidMediaRoute)
+            }
+        }
     }
 
     func testVideoIncompatibilityReasonsNeverNegotiateCopyOrLeakTokens() throws {
@@ -215,6 +241,35 @@ final class RoutesTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try client.playbackRoute(for: account, itemID: "show", info: variant,
                                                           audioStreamIndex: 2, subtitleStreamIndex: 7)) {
+                XCTAssertEqual($0 as? JellyfinError, .transcodingRequired)
+            }
+        }
+    }
+
+    func testRemuxUsesExternalSubtitleMetadataWhenTheHLSURLHasNoBinding() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        func source(codec: String = "subrip", isExternal: Bool = true, delivery: String = "External",
+                    extraQuery: String = "") throws -> PlaybackInfo {
+            try info("""
+                {"Id":"hls","SupportsTranscoding":true,"DefaultSubtitleStreamIndex":7,
+                 "TranscodingUrl":"/Videos/show/master.m3u8?AudioStreamIndex=2\(extraQuery)",
+                 "MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":2,"Type":"Audio","Codec":"aac"},
+                   {"Index":7,"Type":"Subtitle","Codec":"\(codec)","IsTextSubtitleStream":true,
+                    "IsExternal":\(isExternal),"DeliveryMethod":"\(delivery)"}]}
+                """)
+        }
+
+        let route = try client.playbackRoute(for: account, itemID: "show", info: source())
+        XCTAssertEqual(route.mode, .remux)
+        XCTAssertEqual(route.subtitleStreamIndex, 7)
+        XCTAssertEqual(route.subtitleDelivery, .external)
+        XCTAssertNil(route.boundSubtitleStreamIndex)
+
+        for variant in [try source(codec: "mov_text"), try source(isExternal: false),
+                        try source(delivery: "Hls"), try source(extraQuery: "&SubtitleMethod=Encode"),
+                        try source(extraQuery: "&SubtitleStreamIndex=8")] {
+            XCTAssertThrowsError(try client.playbackRoute(for: account, itemID: "show", info: variant)) {
                 XCTAssertEqual($0 as? JellyfinError, .transcodingRequired)
             }
         }

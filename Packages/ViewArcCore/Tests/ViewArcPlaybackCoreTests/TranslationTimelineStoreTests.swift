@@ -84,6 +84,36 @@ final class TranslationTimelineStoreTests: XCTestCase {
         XCTAssertTrue(afterDelete.cues.isEmpty)
     }
 
+    @MainActor
+    func testFailedBatchKeepsTheThresholdCuePendingForFlush() async throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        let store = AITranslationTimelineStore(directory: directory)
+        let key = key(1)
+        for index in 0..<24 {
+            _ = try await store.append([cue(index)], coverage: [], for: key)
+        }
+        let blocked = file(for: key, in: directory)
+        try fileManager.createDirectory(at: blocked, withIntermediateDirectories: true)
+        let thresholdCue = cue(24)
+        let coverage = AITranslationTimeRange(start: thresholdCue.startTime, end: thresholdCue.endTime)
+        do {
+            _ = try await store.append([thresholdCue], coverage: [coverage], for: key)
+            XCTFail("The batch write must fail while a directory occupies the output path")
+        } catch {
+            let pending = try await store.load(for: key)
+            XCTAssertEqual(pending.cues, (0..<25).map(cue))
+            XCTAssertEqual(pending.coverage, [coverage])
+        }
+
+        try fileManager.removeItem(at: blocked)
+        try await store.flush(for: key)
+        let reloaded = try await AITranslationTimelineStore(directory: directory).load(for: key)
+        XCTAssertEqual(reloaded.cues, (0..<25).map(cue))
+        XCTAssertEqual(reloaded.coverage, [coverage])
+    }
+
     private func key(_ index: Int) -> AITranslationTimelineKey {
         AITranslationTimelineKey(serverID: "server", itemID: "item-\(index)", mediaSourceID: "movie",
                                  audioStreamIndex: 1, targetLanguage: "zh")

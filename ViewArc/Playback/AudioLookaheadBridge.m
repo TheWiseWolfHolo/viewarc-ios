@@ -206,9 +206,21 @@ VAAudioLookahead *VAAudioLookaheadOpen(void *opaque, VAAudioCacheRead read, VAAu
         double absolute = (startTime + decoder->origin) * AV_TIME_BASE;
         status = AVERROR(EINVAL);
         if (!isfinite(absolute) || absolute <= (double)INT64_MIN || absolute >= (double)INT64_MAX) goto failed;
-        int64_t target = av_rescale_q((int64_t)llround(absolute), AV_TIME_BASE_Q, stream->time_base);
-        status = av_seek_frame(decoder->format, streamIndex, target, AVSEEK_FLAG_BACKWARD);
+        int64_t targetUS = (int64_t)llround(absolute);
+        // Matroska cues commonly index video only. Re-enable video for the global seek.
+        for (unsigned int index = 0; index < decoder->format->nb_streams; index++) {
+            AVStream *candidate = decoder->format->streams[index];
+            if (candidate->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) candidate->discard = AVDISCARD_DEFAULT;
+        }
+        status = avformat_seek_file(decoder->format, -1, INT64_MIN, targetUS, targetUS, 0);
+        if (status < 0) {
+            int64_t target = av_rescale_q(targetUS, AV_TIME_BASE_Q, stream->time_base);
+            status = av_seek_frame(decoder->format, streamIndex, target, AVSEEK_FLAG_BACKWARD);
+        }
         if (status < 0) goto failed;
+        for (unsigned int index = 0; index < decoder->format->nb_streams; index++) {
+            if (index != (unsigned int)streamIndex) decoder->format->streams[index]->discard = AVDISCARD_ALL;
+        }
         avcodec_flush_buffers(decoder->codec);
     }
     *error = 0;

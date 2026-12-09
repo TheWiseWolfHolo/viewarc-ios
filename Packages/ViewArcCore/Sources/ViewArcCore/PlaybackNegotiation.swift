@@ -51,8 +51,9 @@ extension JellyfinClient {
                     ]
                     if let sessionID = info.playSessionID { query.append(.init(name: "PlaySessionId", value: sessionID)) }
                     let nativeContainers: Set<String> = ["mp4", "m4v", "mov"]
-                    let container = source.container?.lowercased()
-                    let endpoint = container.flatMap { nativeContainers.contains($0) ? "stream.\($0)" : nil } ?? "stream"
+                    let container = source.container?.lowercased().split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }.first(where: nativeContainers.contains)
+                    let endpoint = container.map { "stream.\($0)" } ?? "stream"
                     url = try server.apiURL(["Videos", itemID, endpoint], query: query)
                 case .remux:
                     guard let offered = source.transcodingURL,
@@ -75,8 +76,8 @@ extension JellyfinClient {
                 let boundSubtitle = urlFields?.index("SubtitleStreamIndex")
                 let delivery: PlaybackSubtitleDelivery? = if subtitle == -1 || boundSubtitle == -1 {
                     .dropped
-                } else if let urlFields {
-                    urlFields.value("SubtitleMethod").flatMap(PlaybackSubtitleDelivery.init)
+                } else if let method = urlFields?.value("SubtitleMethod") {
+                    PlaybackSubtitleDelivery(method)
                 } else {
                     source.subtitleStreams.first { $0.index == subtitle }?.delivery
                 }
@@ -124,7 +125,17 @@ extension JellyfinClient {
     private static func hlsURL(_ supplied: String, server: ServerAddress, itemID: String) throws -> URL {
         let resolved = try server.playbackURL(supplied)
         let expected = try server.apiURL(["Videos", itemID, "master.m3u8"])
-        guard resolved.path.caseInsensitiveCompare(expected.path) == .orderedSame else { throw JellyfinError.invalidMediaRoute }
+        let actualPath = resolved.pathComponents
+        let expectedPath = expected.pathComponents
+        let itemOffset = expectedPath.count - 2
+        guard !resolved.hasDirectoryPath, actualPath.count == expectedPath.count, expectedPath.indices.allSatisfy({ offset in
+            let actual = actualPath[offset]
+            let intended = expectedPath[offset]
+            if actual.caseInsensitiveCompare(intended) == .orderedSame { return true }
+            guard offset == itemOffset, let actualID = JellyfinUUID.normalized(actual),
+                  let intendedID = JellyfinUUID.normalized(intended) else { return false }
+            return actualID == intendedID
+        }) else { throw JellyfinError.invalidMediaRoute }
         return resolved
     }
 
@@ -138,12 +149,16 @@ extension JellyfinClient {
 
         let chosenSubtitle = subtitleStreamIndex ?? boundSubtitle
         if let chosenSubtitle, chosenSubtitle >= 0 {
-            guard chosenSubtitle == boundSubtitle,
-                  let stream = source.subtitleStreams.first(where: { $0.index == chosenSubtitle && $0.isTextSubtitleStream }),
-                  let method = query.value("SubtitleMethod").flatMap(PlaybackSubtitleDelivery.init),
-                  method == .hls || (method == .external && stream.isExternal && stream.codec.map {
-                      ApplePlaybackProfile.externalSubtitleFormats.contains($0.lowercased())
-                  } == true) else { return nil }
+            guard let stream = source.subtitleStreams.first(where: { $0.index == chosenSubtitle && $0.isTextSubtitleStream })
+            else { return nil }
+            let urlMethod = query.value("SubtitleMethod")
+            let method = urlMethod.flatMap(PlaybackSubtitleDelivery.init)
+            let supportedExternal = stream.isExternal && stream.codec.map {
+                ApplePlaybackProfile.externalSubtitleFormats.contains($0.lowercased())
+            } == true
+            let matchesBound = chosenSubtitle == boundSubtitle && (method == .hls || (method == .external && supportedExternal))
+            let unboundExternal = boundSubtitle == nil && urlMethod == nil && supportedExternal && stream.delivery == .external
+            guard matchesBound || unboundExternal else { return nil }
         }
         if subtitleStreamIndex == -1, let boundSubtitle, boundSubtitle >= 0 { return nil }
 

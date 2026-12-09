@@ -49,6 +49,7 @@ final class AITranslationPlayback {
 
     @ObservationIgnored private var input: Input?
     @ObservationIgnored private var session: AITranslationSessionCoordinator?
+    @ObservationIgnored private var activeSessionGeneration: UInt64?
     @ObservationIgnored private var extractorRevision: UInt64 = 0
     @ObservationIgnored private var isSeekingSession = false
     @ObservationIgnored private var extractor: AudioLookaheadExtractor?
@@ -60,6 +61,7 @@ final class AITranslationPlayback {
     @ObservationIgnored private var draft: AITranslationCue?
     @ObservationIgnored private var preferences = AITranslationPreferences.load()
     @ObservationIgnored private var position = 0.0
+    @ObservationIgnored private var lastPlayingPosition = 0.0
     @ObservationIgnored private var playing = false
     @ObservationIgnored private var pauseRevision: UInt64 = 0
     @ObservationIgnored private var audioAvailable = true
@@ -137,6 +139,8 @@ final class AITranslationPlayback {
         guard enabled else { return }
         if position.isFinite { self.position = max(0, position) }
         let changed = self.playing != playing
+        let resumeJump = changed && playing && abs(self.position - lastPlayingPosition) > min(8, mode.lookahead)
+        if playing { lastPlayingPosition = self.position }
         let wasRequestingDubbing = requestsDubbing
         self.playing = playing
         if changed {
@@ -148,12 +152,15 @@ final class AITranslationPlayback {
         if self.rate != rate { self.rate = rate }
         if requestsDubbing != wasRequestingDubbing, let input {
             start(input, at: self.position, preserveTimeline: true)
-        } else if changed, let session {
-            let id = generation
-            let revision = pauseRevision
-            Task { [weak self] in
-                guard let self, self.isCurrent(id), self.pauseRevision == revision else { return }
-                await session.setPaused(!playing, revision: revision)
+        } else {
+            if resumeJump { seek(to: self.position) }
+            if changed, !isSeekingSession, let session {
+                let id = generation
+                let revision = pauseRevision
+                Task { [weak self] in
+                    guard let self, self.isCurrent(id), self.pauseRevision == revision else { return }
+                    await session.setPaused(!playing, revision: revision)
+                }
             }
         }
         extractor?.updatePlaybackTime(self.position, playing: playing)
@@ -175,7 +182,9 @@ final class AITranslationPlayback {
         let previous = worker
         stopExtractor()
         isSeekingSession = true
+        activeSessionGeneration = nil
         self.position = offset
+        lastPlayingPosition = offset
         draft = nil
         issue = nil
         audioAvailable = true
@@ -188,9 +197,15 @@ final class AITranslationPlayback {
         worker = Task { [weak self] in
             await previous?.value
             guard let self, self.isCurrent(generation) else { return }
+            let sessionGeneration = await session.generation
+            guard self.isCurrent(generation) else { return }
+            // The previous worker has finished. Register this seek before it publishes events.
+            self.activeSessionGeneration = sessionGeneration &+ 1
             let requestGeneration = await session.seek(to: offset)
             guard self.isCurrent(generation) else { return }
             self.isSeekingSession = false
+            await session.setPaused(!self.playing, revision: self.pauseRevision)
+            guard self.isCurrent(generation) else { return }
             await self.extract(input, at: offset, lookahead: lookahead, session: session,
                                generation: generation, requestGeneration: requestGeneration)
         }
@@ -221,6 +236,7 @@ final class AITranslationPlayback {
         let key = preserveTimeline ? timelineKey : nil
         stop()
         self.position = max(0, position)
+        lastPlayingPosition = self.position
         timeline = retained
         timelineKey = key
         canExport = !retained.isEmpty
@@ -265,6 +281,7 @@ final class AITranslationPlayback {
             let requestGeneration = await job.start(at: offset)
             guard isCurrent(generation) else { await job.stop(); return }
             session = job
+            activeSessionGeneration = requestGeneration
             reader = Task { [weak self] in
                 for await event in job.events {
                     guard let self, self.isCurrent(generation) else { return }
@@ -349,17 +366,16 @@ final class AITranslationPlayback {
     }
 
     private func consume(_ event: AITranslationSessionEvent, from job: AITranslationSessionCoordinator, generation: UInt64) async {
-        switch event {
+        guard event.generation == activeSessionGeneration else { return }
+        switch event.payload {
         case .status(let value):
             switch value {
             case .buffering: status = .buffering
             case .ready: status = .ready
             case .cacheHit: status = .cacheHit
             case .degraded, .failed:
-                guard !isSeekingSession else { return }
-                let revision = extractorRevision
                 let failure = await job.lastFailure
-                guard isCurrent(generation), revision == extractorRevision else { return }
+                guard isCurrent(generation), event.generation == activeSessionGeneration else { return }
                 status = value == .degraded ? .degraded : .unavailable
                 issue = failure.map(translationErrorMessage) ?? "翻译未完成，可切换引擎。"
                 stopExtractor()
@@ -371,7 +387,6 @@ final class AITranslationPlayback {
             canExport = !cues.isEmpty
             updateCaption()
         case .draft(let cue):
-            guard !isSeekingSession || cue == nil else { return }
             draft = cue
             updateCaption()
         case .audio(let pcm, let startTime):
@@ -502,6 +517,7 @@ final class AITranslationPlayback {
             }
         }
         self.session = nil
+        activeSessionGeneration = nil
         timelineKey = nil
         timeline.removeAll()
         draft = nil

@@ -206,6 +206,7 @@ actor AITranslationS3Transport {
         request.httpMethod = method
         request.httpBody = body
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if method == "GET" { request.setValue("identity", forHTTPHeaderField: "Accept-Encoding") }
         // Foundation derives Host or :authority from the same URL used to build the canonical request.
         for (name, value) in sortedHeaders where name != "host" { request.setValue(value, forHTTPHeaderField: name) }
         let credential = "\(credentials.accessKeyID)/\(scope)"

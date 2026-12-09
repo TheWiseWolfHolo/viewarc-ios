@@ -30,23 +30,23 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
         let prompt = try TranslationPrompt.contextualInstruction(targetLanguage: request.targetLanguage, context: request.context,
                                                                    vocabulary: request.vocabulary, hasAudio: true)
         let audio = request.wav.base64EncodedString()
-        let text: String
+        let result: LiveTranslationResult
         switch protocolKind {
         case .gemini:
-            text = try await gemini(prompt: prompt, audio: audio, retries: retries)
+            result = try await gemini(prompt: prompt, audio: audio, retries: retries)
         case .openAI:
             let content: [[String: Any]] = [["type": "input_audio", "input_audio": ["format": "wav", "data": audio]]]
-            text = try await OpenAITranslationChat.request(endpoint: endpoint, prompt: prompt, content: content,
-                                                           audioInput: true, options: options, retries: retries)
+            let text = try await OpenAITranslationChat.request(endpoint: endpoint, prompt: prompt, content: content,
+                                                               audioInput: true, options: options, retries: retries)
+            result = try TranslationOutput.decode(text)
         }
-        let result: LiveTranslationResult = try TranslationOutput.decode(text)
         let source = result.source.trimmingCharacters(in: .whitespacesAndNewlines)
         let translated = result.translated.trimmingCharacters(in: .whitespacesAndNewlines)
         guard TranslationPrompt.useful(source), TranslationPrompt.useful(translated) else { return nil }
         return LiveTranslationResult(source: source, translated: translated)
     }
 
-    private func gemini(prompt: String, audio: String, retries: Int) async throws -> String {
+    private func gemini(prompt: String, audio: String, retries: Int) async throws -> LiveTranslationResult {
         let model = try endpoint.geminiModel()
         let url = try endpoint.restURL(version: "v1beta", resource: "models/\(model):generateContent")
         let parts: [[String: Any]] = [["text": prompt], ["inlineData": ["mimeType": "audio/wav", "data": audio]]]
@@ -55,7 +55,7 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
                                              "required": ["source", "translated"]]
         let custom = try options.validated(for: .directGemini).fields["generationConfig"]?.object ?? [:]
         let chosenThinking = custom["thinkingConfig"]
-        func send(includeThinking: Bool, retries: Int) async throws -> String {
+        func send(includeThinking: Bool, retries: Int) async throws -> LiveTranslationResult {
             var generation: [String: Any] = ["responseMimeType": "application/json", "responseSchema": responseSchema, "maxOutputTokens": 2_048]
             for (key, value) in custom where key != "thinkingConfig" { generation[key] = value.wireValue }
             if case .object(let configuration)? = chosenThinking {
@@ -74,9 +74,11 @@ public struct DirectAudioTranslationProvider: LiveTranslationProvider {
             if ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "RECITATION"].contains(choice.finishReason ?? "") {
                 throw LiveTranslationError.filtered
             }
-            let text = choice.content?.parts.filter { $0.thought != true }.compactMap(\.text).joined() ?? ""
-            guard !text.isEmpty else { throw LiveTranslationError.invalidResponse }
-            return text
+            let text = (choice.content?.parts ?? []).filter { $0.thought != true }.compactMap(\.text).joined()
+            do { return try TranslationOutput.decode(text) }
+            catch LiveTranslationError.invalidResponse where choice.finishReason == "MAX_TOKENS" {
+                throw LiveTranslationError.outputLimit
+            }
         }
         let includeThinking = await thinking.enabled
         do {
@@ -268,7 +270,7 @@ private struct GeminiGenerateContentReply: Decodable {
         let content: Content?
         let finishReason: String?
     }
-    struct Content: Decodable { let parts: [Part] }
+    struct Content: Decodable { let parts: [Part]? }
     struct Part: Decodable {
         let text: String?
         let thought: Bool?
