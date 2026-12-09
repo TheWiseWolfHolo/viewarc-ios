@@ -27,11 +27,15 @@ struct PeopleDirectoryView: View {
     @State private var error: String?
     @State private var pagingSupport: Bool?
     @State private var consecutiveEmptyPages = 0
-    @State private var activeIndex: String?
-    @State private var activeIndexY: CGFloat = 0
+    @GestureState private var activeIndex: IndexDrag? = nil
     @State private var selectionFeedback = UISelectionFeedbackGenerator()
     @State private var favoritesRequest: (revision: Int, task: Task<Void, Error>)?
     @State private var loadedFavoritesRevision: Int?
+
+    private struct IndexDrag {
+        let letter: String
+        let y: CGFloat
+    }
 
     init(model: AppModel, account: JellyfinAccount, initialLibrary: MediaItem? = nil) {
         self.model = model
@@ -209,6 +213,7 @@ struct PeopleDirectoryView: View {
                         .foregroundStyle(letter == (fromLetter ?? "全") ? ArcTheme.accent : ArcTheme.textSecondary)
                         .accessibilityLabel(letter == "全" ? "所有首字母" : letter)
                         .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { selectIndex(letter) }
                 }
             }
             .frame(height: height)
@@ -216,22 +221,29 @@ struct PeopleDirectoryView: View {
             .overlay { Capsule().strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false) }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    guard rowHeight > 0 else { return }
-                    if activeIndex == nil { selectionFeedback.prepare() }
-                    let index = min(letters.count - 1, max(0, Int(value.location.y / rowHeight)))
-                    let letter = letters[index]
-                    activeIndexY = min(max(22, value.location.y), max(22, height - 22))
-                    if activeIndex != letter {
-                        activeIndex = letter
-                        selectionFeedback.selectionChanged()
+                .updating($activeIndex) { value, index, _ in
+                    guard let letter = indexLetter(at: value.location.y, rowHeight: rowHeight, letters: letters) else { return }
+                    index = IndexDrag(letter: letter, y: min(max(22, value.location.y), max(22, height - 22)))
+                }
+                .onEnded { value in
+                    if let letter = indexLetter(at: value.location.y, rowHeight: rowHeight, letters: letters) {
                         selectIndex(letter)
                     }
-                }
-                .onEnded { _ in activeIndex = nil })
+                })
+            .onChange(of: activeIndex?.letter) { old, letter in
+                guard letter != nil else { return }
+                if old == nil { selectionFeedback.prepare() }
+                selectionFeedback.selectionChanged()
+            }
+            .task(id: activeIndex?.letter) {
+                guard let letter = activeIndex?.letter else { return }
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+                guard !Task.isCancelled, showsAlphabet, activeIndex?.letter == letter else { return }
+                selectIndex(letter)
+            }
             .overlay(alignment: .topLeading) {
                 if let activeIndex {
-                    Text(activeIndex).font(.title3.bold())
+                    Text(activeIndex.letter).font(.title3.bold())
                         .foregroundStyle(ArcTheme.accent)
                         .frame(width: 44, height: 44)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous))
@@ -240,7 +252,7 @@ struct PeopleDirectoryView: View {
                                 .strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
                         }
                         .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 2)
-                        .offset(x: -52, y: activeIndexY - 22)
+                        .offset(x: -52, y: activeIndex.y - 22)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
@@ -255,6 +267,12 @@ struct PeopleDirectoryView: View {
     private func selectIndex(_ letter: String) {
         fromLetter = letter == "全" ? nil : letter
         if fromLetter != nil, sort != .nameAscending { sort = .nameAscending }
+    }
+
+    private func indexLetter(at y: CGFloat, rowHeight: CGFloat, letters: [String]) -> String? {
+        guard rowHeight > 0 else { return nil }
+        let index = min(letters.count - 1, max(0, Int(y / rowHeight)))
+        return letters[index]
     }
 
     private func reload(debounce: Bool) async {

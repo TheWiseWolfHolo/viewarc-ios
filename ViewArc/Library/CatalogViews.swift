@@ -16,6 +16,8 @@ struct HomeView: View {
     @State private var pendingServerChange: AccountProfile?
     @State private var perLibrary: [String: [MediaItem]] = [:]
     @State private var viewportHeight: CGFloat = 844
+    @State private var topSafeArea: CGFloat = 0
+    @State private var serverHeadingHeight: CGFloat = 44
 
     private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
     private var pageInset: CGFloat { ArcLayout.pageInset(regularWidth: regularWidth) }
@@ -52,7 +54,7 @@ struct HomeView: View {
                 HomeHeroCarousel(model: model, account: account, items: heroItems)
                     .frame(height: heroHeight)
             } else {
-                Color.clear.frame(height: regularWidth ? 24 : 64)
+                Color.clear.frame(height: regularWidth ? 24 : topSafeArea + serverHeadingHeight)
             }
             LazyVStack(alignment: .leading, spacing: 28) {
                 shelf("继续观看", content: Shelf(items: home.resume.items?.filter {
@@ -77,7 +79,14 @@ struct HomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .ignoresSafeArea(.container, edges: .top)
-        .overlay(alignment: .top) { if !regularWidth { serverHeading } }
+        .overlay(alignment: .top) {
+            if !regularWidth {
+                serverHeading.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) {
+                    serverHeadingHeight = $0
+                }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self, of: { $0.safeAreaInsets.top }) { topSafeArea = $0 }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
             if height.isFinite && height > 0 { viewportHeight = height }
         }
@@ -354,7 +363,10 @@ private struct HomeHeroCarousel: View {
     let model: AppModel
     let account: JellyfinAccount
     let items: [MediaItem]
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selection: String?
+
+    private var compactHeight: Bool { verticalSizeClass == .compact }
 
     var body: some View {
         TabView(selection: $selection) {
@@ -405,56 +417,78 @@ private struct HomeHeroCarousel: View {
                     .allowsHitTesting(false)
                 }
                 .overlay(alignment: .bottom) {
-                    VStack(spacing: 9) {
-                        if resume {
-                            HStack(spacing: 6) {
-                                Circle().fill(ArcTheme.accent).frame(width: 6, height: 6)
-                                Text("继续观看").font(.caption.weight(.semibold))
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .environment(\.colorScheme, .dark)
-                            .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
-                        }
-                        HomeHeroTitle(model: model, account: account, item: item)
-                        Text([item.productionYear.map { String($0) }, item.catalogDuration,
-                              item.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
-                            .font(.footnote.monospacedDigit()).foregroundStyle(.white.opacity(0.84)).lineLimit(1)
-                            .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 1)
-                        HStack(spacing: 10) {
-                            NavigationLink(value: item.isPlayable ? CatalogRoute.play(item: item) : nil) {
-                                Label(resume ? "继续观看" : "播放", systemImage: "play.fill")
-                            }.buttonStyle(ArcPrimaryButtonStyle(width: 168, height: 46, onDarkMedia: true))
-                            .disabled(!item.isPlayable)
-                            ArcGlassCircleButton(title: favorite ? "取消收藏" : "收藏",
-                                                 symbol: favorite ? "heart.fill" : "heart",
-                                                 size: 46,
-                                                 foreground: favorite ? ArcTheme.favorite : .white) {
-                                Task {
-                                    do { try await model.updateUserData(.favorite, value: !favorite, item: item, account: account) }
-                                    catch is CancellationError { return }
-                                    catch { model.accountIssue = arcMessage(error) }
+                    Group {
+                        if compactHeight {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.name).font(.headline).lineLimit(2)
+                                    metadata(for: item)
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                actions(for: item, resume: resume, favorite: favorite)
                             }
-                            .symbolEffect(.bounce, value: favorite)
-                            .disabled(model.userData.isPending(.favorite, item: item, account: account))
-                            NavigationLink(value: item) {
-                                Label("详情", systemImage: "info").labelStyle(.iconOnly)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 46, height: 46)
-                                    .background(.ultraThinMaterial, in: Circle())
-                                    .environment(\.colorScheme, .dark)
-                                    .overlay { Circle().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
-                                    .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
-                            }.buttonStyle(ArcSpringPressStyle())
-                        }.padding(.top, 4)
+                        } else {
+                            VStack(spacing: 9) {
+                                HomeHeroTitle(model: model, account: account, item: item)
+                                metadata(for: item)
+                                actions(for: item, resume: resume, favorite: favorite).padding(.top, 4)
+                            }
+                        }
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16).padding(.bottom, items.count > 1 ? 26 : 16)
                 }
         }
         .clipped()
+    }
+
+    private func metadata(for item: MediaItem) -> some View {
+        Text([item.productionYear.map { String($0) }, item.catalogDuration,
+              item.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
+            .font(.footnote.monospacedDigit()).foregroundStyle(.white.opacity(0.84)).lineLimit(1)
+            .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 1)
+    }
+
+    private func actions(for item: MediaItem, resume: Bool, favorite: Bool) -> some View {
+        let size: CGFloat = compactHeight ? 44 : 46
+        return HStack(spacing: compactHeight ? 6 : 10) {
+            Group {
+                if item.isPlayable {
+                    NavigationLink(value: CatalogRoute.play(item: item)) {
+                        Label(resume ? "继续观看" : "播放", systemImage: "play.fill")
+                    }
+                } else {
+                    NavigationLink(value: item) {
+                        Label("查看详情", systemImage: "info.circle")
+                    }
+                }
+            }
+            .buttonStyle(ArcPrimaryButtonStyle(width: compactHeight ? 132 : 168, height: size, onDarkMedia: true))
+            ArcGlassCircleButton(title: favorite ? "取消收藏" : "收藏",
+                                 symbol: favorite ? "heart.fill" : "heart",
+                                 size: size, foreground: favorite ? ArcTheme.favorite : .white) {
+                Task {
+                    do { try await model.updateUserData(.favorite, value: !favorite, item: item, account: account) }
+                    catch is CancellationError { return }
+                    catch { model.accountIssue = arcMessage(error) }
+                }
+            }
+            .symbolEffect(.bounce, value: favorite)
+            .disabled(model.userData.isPending(.favorite, item: item, account: account))
+            if item.isPlayable {
+                NavigationLink(value: item) {
+                    Label("详情", systemImage: "info").labelStyle(.iconOnly)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: size, height: size)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .environment(\.colorScheme, .dark)
+                        .overlay { Circle().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+                        .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
+                }.buttonStyle(ArcSpringPressStyle())
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -659,8 +693,6 @@ struct MediaCard: View {
         return Double(min(position, duration)) / Double(duration)
     }
 
-    private var artworkWidth: Int { max(88, min(expectedWidth ?? cardWidth ?? 180, 1_600)) * 2 }
-
     private var episodeContext: String? {
         guard item.kind == "Episode" else { return nil }
         let season = item.parentIndexNumber.map { "第 \($0) 季" }
@@ -707,14 +739,22 @@ struct MediaCard: View {
     }
 
     private var artwork: some View {
-        MediaArtwork(model: model, account: account, item: item, width: artworkWidth, ratio: ratio,
-                     preferred: ratio > 1 ? [.thumb, .backdrop, .primary] : [.primary],
-                     cornerRadius: ArcRadius.md)
-            .overlay(alignment: .topLeading) {
-                if let badge = item.catalogBadges.first(where: { $0 == "VR" || $0 == "8K" || $0.hasSuffix(" 段") }) {
-                    ArcBadge(title: badge, isVR: badge == "VR").padding(6)
-                }
+        Group {
+            if let width = expectedWidth ?? cardWidth {
+                MediaArtwork(model: model, account: account, item: item, width: max(88, min(width, 1_600)) * 2, ratio: ratio,
+                             preferred: ratio > 1 ? [.thumb, .backdrop, .primary] : [.primary],
+                             cornerRadius: ArcRadius.md)
+            } else {
+                ArcTheme.surfaceCard
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .clipShape(.rect(cornerRadius: ArcRadius.md))
             }
+        }
+        .overlay(alignment: .topLeading) {
+            if let badge = item.catalogBadges.first(where: { $0 == "VR" || $0 == "8K" || $0.hasSuffix(" 段") }) {
+                ArcBadge(title: badge, isVR: badge == "VR").padding(6)
+            }
+        }
     }
 }
 

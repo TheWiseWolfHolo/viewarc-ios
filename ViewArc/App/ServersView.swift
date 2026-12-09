@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import ViewArcCore
@@ -305,6 +306,7 @@ struct SettingsView: View {
     @State private var issue: String?
     @State private var vrDefaults = GlobalVRPreferences.load()
     @State private var subtitleDefaults = SubtitlePreferences.load()
+    @State private var translationMode = AITranslationPreferences.load().mode
     @AppStorage("appearance.viewarc") private var appearance = ArcAppearance.theater
     @AppStorage("artwork.diskMiB") private var diskMiB = 256
     @AppStorage("playback.autoAdvance") private var autoAdvance = true
@@ -315,6 +317,28 @@ struct SettingsView: View {
     @AppStorage("playback.doubleTapAction") private var doubleTapReset = true
     @AppStorage("playback.doubleTapSeconds") private var doubleTapSeconds = 10
     @AppStorage("playback.backgroundAudio") private var backgroundAudio = false
+
+    private var vrPreferences: Binding<GlobalVRPreferences> {
+        Binding(get: { vrDefaults }, set: { value in
+            guard value != vrDefaults else { return }
+            vrDefaults = value
+            value.save()
+        })
+    }
+
+    private var subtitlePreferences: Binding<SubtitlePreferences> {
+        Binding(get: { subtitleDefaults }, set: { value in
+            guard value != subtitleDefaults else { return }
+            subtitleDefaults = value
+            value.save()
+        })
+    }
+
+    private func refreshPreferences() {
+        vrDefaults = GlobalVRPreferences.load()
+        subtitleDefaults = SubtitlePreferences.load()
+        translationMode = AITranslationPreferences.load().mode
+    }
 
     var body: some View {
         List {
@@ -382,26 +406,26 @@ struct SettingsView: View {
                     AITranslationSettingsView()
                 } label: {
                     settingLabel("AI 实时翻译", symbol: "waveform.badge.mic", tint: ArcTheme.accent,
-                                 summary: AITranslationPreferences.load().mode.title)
+                                 summary: translationMode.title)
                 }
                 NavigationLink {
                     List {
                         Section("观看方式") {
-                            Picker("显示方式", selection: $vrDefaults.display) {
+                            Picker("显示方式", selection: vrPreferences.display) {
                                 ForEach(VRDisplayMode.allCases) { Text($0.title).tag($0) }
                             }
-                            Toggle("陀螺仪", isOn: $vrDefaults.motionEnabled)
-                            Toggle("地平线锁定", isOn: $vrDefaults.horizonLock)
-                            ArcLabeledSlider("默认视野", value: $vrDefaults.fieldOfView, in: 35...115, step: 1) { "\(Int($0))°" }
-                            ArcLabeledSlider("拖动灵敏度", value: $vrDefaults.sensitivity, in: 0.25...3)
-                            ArcLabeledSlider("躺看仰角", value: $vrDefaults.tiltOffset, in: -45...45, step: 1) { "\(Int($0))°" }
-                            Picker("默认眼位", selection: $vrDefaults.eye) {
+                            Toggle("陀螺仪", isOn: vrPreferences.motionEnabled)
+                            Toggle("地平线锁定", isOn: vrPreferences.horizonLock)
+                            ArcLabeledSlider("默认视野", value: vrPreferences.fieldOfView, in: 35...115, step: 1) { "\(Int($0))°" }
+                            ArcLabeledSlider("拖动灵敏度", value: vrPreferences.sensitivity, in: 0.25...3)
+                            ArcLabeledSlider("躺看仰角", value: vrPreferences.tiltOffset, in: -45...45, step: 1) { "\(Int($0))°" }
+                            Picker("默认眼位", selection: vrPreferences.eye) {
                                 ForEach(VREye.allCases) { Text($0.title).tag($0) }
                             }
                             if vrDefaults.display == .headset {
-                                ArcLabeledSlider("瞳距偏移", value: $vrDefaults.ipdShift, in: -0.15...0.15)
-                                ArcLabeledSlider("镜片畸变", value: $vrDefaults.distortionK1, in: 0...0.5)
-                                ArcLabeledSlider("边缘校正", value: $vrDefaults.distortionK2, in: 0...0.5)
+                                ArcLabeledSlider("瞳距偏移", value: vrPreferences.ipdShift, in: -0.15...0.15)
+                                ArcLabeledSlider("镜片畸变", value: vrPreferences.distortionK1, in: 0...0.5)
+                                ArcLabeledSlider("边缘校正", value: vrPreferences.distortionK2, in: 0...0.5)
                             }
                         }.listRowBackground(ArcTheme.surfaceCard)
                         if let profile = model.active?.profile,
@@ -410,7 +434,7 @@ struct SettingsView: View {
                                 ForEach(libraries, id: \.id) { library in
                                     let key = AppModel.preferenceID(library.id)
                                     Picker(library.name, selection: Binding(get: { vrDefaults.libraryProjection[key] },
-                                                                          set: { vrDefaults.libraryProjection[key] = $0 })) {
+                                                                          set: { vrPreferences.wrappedValue.libraryProjection[key] = $0 })) {
                                         Text("自动识别").tag(nil as VRProjection?)
                                         ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
                                     }
@@ -426,10 +450,10 @@ struct SettingsView: View {
                 NavigationLink {
                     List {
                         Section("优先语言") {
-                            PreferredLanguagePicker(title: "音轨", language: $subtitleDefaults.preferredAudioLanguage)
-                            PreferredLanguagePicker(title: "字幕", language: $subtitleDefaults.preferredSubtitleLanguage)
+                            PreferredLanguagePicker(title: "音轨", language: subtitlePreferences.preferredAudioLanguage)
+                            PreferredLanguagePicker(title: "字幕", language: subtitlePreferences.preferredSubtitleLanguage)
                         }.listRowBackground(ArcTheme.surfaceCard)
-                        Section("字幕样式") { SubtitleOptionsView(preferences: $subtitleDefaults) }
+                        Section("字幕样式") { SubtitleOptionsView(preferences: subtitlePreferences) }
                             .listRowBackground(ArcTheme.surfaceCard)
                     }
                     .scrollContentBackground(.hidden).background(ArcPalette.background)
@@ -505,8 +529,9 @@ struct SettingsView: View {
             await model.thumbnails.setDiskLimit(diskMiB * 1024 * 1024)
             cacheBytes = await model.thumbnails.totalBytes()
         }
-        .onChange(of: vrDefaults) { _, value in value.save() }
-        .onChange(of: subtitleDefaults) { _, value in value.save() }
+        .onAppear(perform: refreshPreferences)
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+            .receive(on: DispatchQueue.main)) { _ in refreshPreferences() }
         .confirmUnencryptedHTTP($pendingHTTP) { profile in
             model.allowHTTP(to: profile.server)
             model.select(profile)

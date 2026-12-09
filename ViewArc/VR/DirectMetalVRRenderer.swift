@@ -7,6 +7,46 @@ import UIKit
 import os
 import simd
 
+final class MetalApplicationActivity: @unchecked Sendable {
+    struct Snapshot: Equatable, Sendable {
+        var applicationIsActive: Bool
+        var revision: UInt64 = 0
+    }
+
+    private let status: OSAllocatedUnfairLock<Snapshot>
+    private var observers: [NSObjectProtocol] = []
+
+    @MainActor init() {
+        let status = OSAllocatedUnfairLock(initialState: Snapshot(applicationIsActive: UIApplication.shared.applicationState == .active))
+        self.status = status
+        let notifications: [(Notification.Name, Bool)] = [
+            (UIApplication.willResignActiveNotification, false),
+            (UIApplication.didEnterBackgroundNotification, false),
+            (UIApplication.didBecomeActiveNotification, true)
+        ]
+        observers = notifications.map { name, active in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                status.withLock {
+                    guard $0.applicationIsActive != active else { return }
+                    $0.applicationIsActive = active
+                    $0.revision &+= 1
+                }
+            }
+        }
+    }
+
+    deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    var snapshot: Snapshot { status.withLock { $0 } }
+
+    static func isNotPermitted(_ error: (any Error)?) -> Bool {
+        guard let error = error as NSError? else { return false }
+        return error.domain == MTLCommandBufferErrorDomain && error.code == MTLCommandBufferError.notPermitted.rawValue
+    }
+}
+
 final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
     struct Configuration: Sendable {
         var active = false
@@ -27,12 +67,21 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         var pixelFormat: MTLPixelFormat { extended ? .rgba16Float : .bgra8Unorm }
     }
 
-    private struct DrawState: Equatable {
+    private struct DrawState {
         let frame: UInt64
         let uniforms: PanoramaUniforms
         let layer: LayerConfiguration
         let captionRevision: UInt64
         let captionAnchorYaw: Float
+
+        func matches(_ previous: Self) -> Bool {
+            guard frame == previous.frame, layer == previous.layer, captionRevision == previous.captionRevision,
+                  captionAnchorYaw == previous.captionAnchorYaw else { return false }
+            var uniforms = self.uniforms
+            uniforms.rotation = previous.uniforms.rotation
+            return uniforms == previous.uniforms && !VRViewportMotion.rotationChanged(
+                simd_quatf(vector: self.uniforms.rotation), simd_quatf(vector: previous.uniforms.rotation))
+        }
     }
 
     private struct State {
@@ -40,7 +89,12 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         var running = true
         var presented = false
         var appliedLayerRevision: UInt64 = 0
+        var needsRedraw = false
         var runLoop: CFRunLoop?
+    }
+
+    private enum Cadence: Float {
+        case idle = 30, video = 60, motion = 120
     }
 
     private struct Plane {
@@ -61,9 +115,11 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
 
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
     private let layer: CAMetalLayer
+    private let applicationActivity: MetalApplicationActivity
     private let worker: NativeVRWorker
     private let clock: NativeVRAudioClock
     private let viewport: DirectVRViewport
+    private let edrActivated: @MainActor @Sendable () -> Void
     private let event: @MainActor @Sendable (PanoramaSurfaceEvent) -> Void
     private let commands: any MTLCommandQueue
     private let sdr: any MTLRenderPipelineState
@@ -77,11 +133,17 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
     private var layerRevision: UInt64 = 0
     private var frameRevision: UInt64 = 0
     private var lastDraw: DrawState?
+    private var activityRevision: UInt64?
+    private var lastSignificantRotation: simd_quatf?
+    private var lastMotionTime: CFTimeInterval = -.infinity
+    private var lastFrameTime: CFTimeInterval = -.infinity
+    private var cadence: Cadence = .video
     private var drawableFailures = 0
     private var reportedDisplaySupport: Bool?
 
-    init?(layer: CAMetalLayer, device: any MTLDevice, worker: NativeVRWorker, clock: NativeVRAudioClock,
-          viewport: DirectVRViewport, event: @escaping @MainActor @Sendable (PanoramaSurfaceEvent) -> Void) {
+    @MainActor init?(layer: CAMetalLayer, device: any MTLDevice, worker: NativeVRWorker, clock: NativeVRAudioClock,
+          viewport: DirectVRViewport, edrActivated: @escaping @MainActor @Sendable () -> Void,
+          event: @escaping @MainActor @Sendable (PanoramaSurfaceEvent) -> Void) {
         guard let commands = device.makeCommandQueue(), let library = device.makeDefaultLibrary(),
               let vertex = library.makeFunction(name: "panoramaVertex"),
               let fragment = library.makeFunction(name: "panoramaYCbCrFragment") else { return nil }
@@ -96,9 +158,11 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         guard let sdr = pipeline(.bgra8Unorm),
               CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess, let cache else { return nil }
         self.layer = layer
+        applicationActivity = MetalApplicationActivity()
         self.worker = worker
         self.clock = clock
         self.viewport = viewport
+        self.edrActivated = edrActivated
         self.event = event
         self.commands = commands
         self.sdr = sdr
@@ -133,7 +197,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
     private func renderLoop() {
         let runLoop = CFRunLoopGetCurrent()!
         let link = CADisplayLink(target: self, selector: #selector(display(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .current, forMode: .common)
         state.withLockUnchecked { $0.runLoop = runLoop }
         while state.withLockUnchecked({ $0.running }) {
@@ -147,12 +211,29 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
     }
 
     @objc private func display(_ link: CADisplayLink) {
-        let configuration = state.withLockUnchecked { $0.running ? $0.configuration : nil }
-        guard let configuration, configuration.active, configuration.drawableSize.width > 0, configuration.drawableSize.height > 0 else {
+        let activity = applicationActivity.snapshot
+        let configuration = state.withLockUnchecked { state -> Configuration? in
+            if state.needsRedraw {
+                lastDraw = nil
+                state.needsRedraw = false
+            }
+            return state.running ? state.configuration : nil
+        }
+        if activityRevision != activity.revision {
+            activityRevision = activity.revision
+            lastDraw = nil
+            drawableFailures = 0
+        }
+        guard let configuration, activity.applicationIsActive, configuration.active,
+              configuration.drawableSize.width > 0, configuration.drawableSize.height > 0 else {
+            updateCadence(.idle, for: link)
             if timestamp != nil {
                 viewport.stop()
                 timestamp = nil
                 lastDraw = nil
+                lastSignificantRotation = nil
+                lastMotionTime = -.infinity
+                lastFrameTime = -.infinity
             }
             return
         }
@@ -160,23 +241,60 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
             let target = link.targetTimestamp
             let interval = timestamp.map { link.timestamp - $0 } ?? target - link.timestamp
             timestamp = link.timestamp
-            render(configuration, target: target, interval: interval)
+            render(configuration, activity: activity, link: link, target: target, interval: interval)
         }
+    }
+
+    private func updateCadence(_ next: Cadence, for link: CADisplayLink) {
+        guard next != cadence else { return }
+        cadence = next
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: next == .motion ? 60 : 30,
+                                                       maximum: max(60, next.rawValue), preferred: next.rawValue)
     }
 
     private func emit(_ value: PanoramaSurfaceEvent) {
         Task { @MainActor [event] in event(value) }
     }
 
-    private func render(_ configuration: Configuration, target: CFTimeInterval, interval: CFTimeInterval) {
+    private func report(_ issue: PanoramaRenderIssue, during activity: MetalApplicationActivity.Snapshot) {
+        Task { @MainActor [weak self] in
+            guard let self, self.applicationActivity.snapshot == activity,
+                  self.state.withLockUnchecked({ $0.running && $0.configuration.active }) else { return }
+            self.event(.issue(issue))
+        }
+    }
+
+    private func render(_ configuration: Configuration, activity: MetalApplicationActivity.Snapshot,
+                        link: CADisplayLink, target: CFTimeInterval, interval: CFTimeInterval) {
         let pose = viewport.frame(settings: configuration.settings, orientation: configuration.orientation,
                                   targetTimestamp: target, interval: interval)
         let (_, generation, _) = worker.snapshot()
         let time = clock.mediaTime(forHostTime: target, audioDelay: configuration.audioDelay)
-        if let generation, let next = generation.nextFrame(at: generation.metrics().clockPrepared ? time : -.infinity) {
+        let next = generation.flatMap { $0.nextFrame(at: $0.metrics().clockPrepared ? time : -.infinity) }
+        if let next {
             guard let mapped = map(next) else { emit(.issue(.unsupportedFrame)); return }
             frame = mapped
             frameRevision &+= 1
+            lastFrameTime = target
+            if frameRevision % 30 == 0 { CVMetalTextureCacheFlush(textureCache, 0) }
+        }
+        if let previous = lastSignificantRotation {
+            if VRViewportMotion.rotationChanged(pose.rotation, previous) {
+                lastSignificantRotation = pose.rotation
+                lastMotionTime = target
+            }
+        } else {
+            lastSignificantRotation = pose.rotation
+        }
+        let playing = clock.isRunning
+        let highFrameRate = target - lastFrameTime < 0.2
+            && frame.map { $0.decoded.timing.duration > 0 && $0.decoded.timing.duration < 1.0 / 65 } == true
+        if configuration.settings.projection == .flat || ProcessInfo.processInfo.isLowPowerModeEnabled {
+            updateCadence(.video, for: link)
+        } else if target - lastMotionTime < 0.2 || (playing && highFrameRate) {
+            updateCadence(.motion, for: link)
+        } else {
+            updateCadence(playing || next != nil ? .video : .idle, for: link)
         }
         guard let frame else { return }
         let supportsEDR = configuration.supportsEDR && hdr != nil
@@ -192,13 +310,14 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         let draw = DrawState(frame: frameRevision, uniforms: uniforms, layer: layerConfiguration,
                              captionRevision: captions.revision, captionAnchorYaw: pose.subtitleAnchorYaw)
         // The overlay's revision also changes when the asynchronous raster finishes.
-        guard prepareLayer(layerConfiguration), draw != lastDraw,
+        guard prepareLayer(layerConfiguration), lastDraw.map({ !draw.matches($0) }) ?? true,
+              applicationActivity.snapshot == activity,
               inFlight.wait(timeout: .now()) == .success else { return }
         var committed = false
         defer { if !committed { inFlight.signal() } }
         guard let drawable = layer.nextDrawable() else {
             drawableFailures += 1
-            if drawableFailures == 20 { emit(.issue(.drawable)) }
+            if drawableFailures == 20 { report(.drawable, during: activity) }
             return
         }
         drawableFailures = 0
@@ -208,7 +327,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
         guard let command = commands.makeCommandBuffer(), let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
-            emit(.issue(.command))
+            report(.command, during: activity)
             return
         }
         encoder.setRenderPipelineState(extended ? hdr ?? sdr : sdr)
@@ -220,6 +339,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
                               anchorYaw: pose.subtitleAnchorYaw, extended: extended, colorFormat: layerConfiguration.pixelFormat,
                               wideColor: wide, encoder: encoder)
         encoder.endEncoding()
+        guard applicationActivity.snapshot == activity else { return }
         if !state.withLockUnchecked({ $0.presented }) {
             var diagnostics = PanoramaSurfaceDiagnostics(displayTick: true)
             diagnostics.pixelFormat = CVPixelBufferGetPixelFormatType(frame.decoded.pixelBuffer)
@@ -239,7 +359,11 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         command.present(drawable)
         command.addCompletedHandler { [weak self, frame, inFlight] command in
             withExtendedLifetime(frame) { inFlight.signal() }
-            if command.status == .error { self?.emit(.issue(.command)) }
+            guard command.status == .error, let self else { return }
+            self.state.withLockUnchecked { $0.needsRedraw = true }
+            if !MetalApplicationActivity.isNotPermitted(command.error) {
+                self.report(.command, during: activity)
+            }
         }
         lastDraw = draw
         committed = true
@@ -254,6 +378,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
             let revision = layerRevision
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.state.withLockUnchecked({ $0.running }) else { return }
+                let enablingEDR = configuration.extended && !self.layer.wantsExtendedDynamicRangeContent
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.layer.pixelFormat = configuration.pixelFormat
@@ -263,6 +388,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
                 self.layer.drawableSize = configuration.size
                 CATransaction.commit()
                 self.state.withLockUnchecked { $0.appliedLayerRevision = revision }
+                if enablingEDR { self.edrActivated() }
             }
             return false
         }

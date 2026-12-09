@@ -34,8 +34,11 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     private let worldSubtitles: WorldSubtitleMetalOverlay
     private let onEvent: @MainActor (PanoramaSurfaceEvent, Int) -> Void
     private let inFlight = DispatchSemaphore(value: 2)
+    private let applicationActivity = MetalApplicationActivity()
     private var active = false
     private var frame: Frame?
+    private var framesSinceCacheFlush = 0
+    private var activityRevision: UInt64?
     private var output: AVPlayerItemVideoOutput?
     private var settings = VRSettings()
     private var resetGeneration = 0
@@ -100,6 +103,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             self.mediaGeneration = mediaGeneration
             if changedMedia || output == nil {
                 frame = nil
+                framesSinceCacheFlush = 0
                 CVMetalTextureCacheFlush(textureCache, 0)
             }
             lastDisplaySupportsEDR = nil
@@ -135,7 +139,8 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
 
     func displayTick(in view: MTKView, hostTime: CFTimeInterval, frameInterval: CFTimeInterval, player: AVPlayer) {
         let size = view.drawableSize
-        guard active, let scene = view.window?.windowScene, size.width > 0, size.height > 0 else { return }
+        guard active, applicationActivity.snapshot.applicationIsActive,
+              let scene = view.window?.windowScene, size.width > 0, size.height > 0 else { return }
         self.hostTime = hostTime
         playerAdvances = player.timeControlStatus == .playing
         playerTime = !playerAdvances || frame?.generation != outputGeneration ? player.currentTime() : .invalid
@@ -162,6 +167,14 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { lastUniforms = nil }
 
     func draw(in view: MTKView) {
+        let activity = applicationActivity.snapshot
+        guard activity.applicationIsActive else { return }
+        if activityRevision != activity.revision {
+            activityRevision = activity.revision
+            lastUniforms = nil
+            lastSize = .zero
+            consecutiveDrawableFailures = 0
+        }
         updateDisplayColor(for: view, extended: extendedRange)
         reportDisplayIfChanged(for: view)
         let size = view.drawableSize
@@ -226,7 +239,12 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         command.addCompletedHandler { [weak self, frame, inFlight] command in
             withExtendedLifetime(frame) { inFlight.signal() }
             guard command.status == .error else { return }
-            Task { @MainActor in self?.handleCommandFailure(generation: generation) }
+            let notPermitted = MetalApplicationActivity.isNotPermitted(command.error)
+            Task { @MainActor in
+                guard let self else { return }
+                self.handleCommandFailure(generation: generation,
+                    interrupted: notPermitted || self.applicationActivity.snapshot != activity || !self.active)
+            }
         }
         submitted = true
         command.commit()
@@ -288,6 +306,11 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
             reportFrameFailure(.unsupportedFrame)
             return false
         }
+        framesSinceCacheFlush += 1
+        if framesSinceCacheFlush == 30 {
+            CVMetalTextureCacheFlush(textureCache, 0)
+            framesSinceCacheFlush = 0
+        }
         consecutiveFrameFailures = 0
         if diagnostics.textureError != nil {
             diagnostics.textureError = nil
@@ -337,10 +360,11 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         onEvent(.frameDisplayed, generation)
     }
 
-    private func handleCommandFailure(generation: Int) {
+    private func handleCommandFailure(generation: Int, interrupted: Bool) {
         guard generation == outputGeneration else { return }
         lastUniforms = nil
-        report(.command)
+        lastSize = .zero
+        if !interrupted { report(.command) }
     }
 
     private func reportFrameFailure(_ issue: PanoramaRenderIssue) {

@@ -62,6 +62,7 @@ final class DirectVRViewport: @unchecked Sendable {
             case .recenter:
                 viewport.recenter()
                 motion.reset()
+                current = ProjectionMath.orientation(yaw: 0, pitch: 0)
                 previousDeviceYaw = nil
                 subtitleAnchorYaw = 0
             case .calibrate:

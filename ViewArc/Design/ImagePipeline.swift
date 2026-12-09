@@ -207,15 +207,17 @@ final class ThumbnailStore {
             try Task.checkCancellation()
             guard let self else { throw CancellationError() }
             let image = remember(fetched, for: key)
-            let storeData: Data
-            if data.count > 120_000, Self.isOpaque(fetched.image),
-               let compressed = UIImage(cgImage: fetched.image).jpegData(compressionQuality: 0.85),
-               compressed.count < data.count {
-                storeData = compressed
-            } else {
-                storeData = data
+            Task.detached(priority: .utility) {
+                let storeData: Data
+                if data.count > 120_000, Self.isOpaque(fetched.image),
+                   let compressed = UIImage(cgImage: fetched.image).jpegData(compressionQuality: 0.85),
+                   compressed.count < data.count {
+                    storeData = compressed
+                } else {
+                    storeData = data
+                }
+                await disk.store(storeData, for: key, generation: generation)
             }
-            Task(priority: .utility) { await disk.store(storeData, for: key, generation: generation) }
             return image
         }
         return Flight(id: UUID(), task: task, consumers: [consumer])

@@ -75,7 +75,8 @@ struct VRSubtitleOverlay: View {
             .distortionEffect(ShaderLibrary.default.viewArcSubtitleLens(
                 .float2(Float(width), Float(size.height)), .float(Float(sign) * Float(settings.constrainedIPDShift)),
                 .float(Float(settings.constrainedDistortionK1)), .float(Float(settings.constrainedDistortionK2))
-            ), maxSampleOffset: CGSize(width: min(width, 96), height: min(size.height, 96)), isEnabled: width > 0 && size.height > 0)
+            ), maxSampleOffset: CGSize(width: min(width * 0.35, 220), height: min(size.height * 0.35, 220)),
+               isEnabled: width > 0 && size.height > 0)
             .clipped()
     }
 }
@@ -320,18 +321,16 @@ final class WorldSubtitleMetalOverlay: @unchecked Sendable {
         guard !text.isEmpty else { clear(); return }
         let caption = Caption(text, preferences, italic: italic)
         let changed = lock.withLock {
-            if state.preferences != preferences { state.revision &+= 1 }
+            let needsRaster = state.caption != caption
+            if !needsRaster, state.texture != nil, state.preferences != preferences { state.revision &+= 1 }
             state.preferences = preferences
-            guard state.caption != caption else { return false }
             state.caption = caption
-            state.texture = nil
-            state.revision &+= 1
-            return true
+            return needsRaster
         }
         guard changed else { return }
         raster.async { [weak self] in
-            guard let self, self.lock.withLock({ self.state.caption == caption && self.state.texture == nil }) else { return }
-            let texture = self.makeTexture(caption)
+            guard let self, self.lock.withLock({ self.state.caption == caption }),
+                  let texture = self.makeTexture(caption) else { return }
             self.lock.withLock {
                 guard self.state.caption == caption else { return }
                 self.state.texture = texture

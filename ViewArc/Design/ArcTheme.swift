@@ -108,7 +108,7 @@ enum ArcTheme {
         .init(color: .clear, location: 0.24),
         .init(color: .black.opacity(0.45), location: 0.56),
         .init(color: .black.opacity(0.78), location: 0.82),
-        .init(color: canvasPrimary, location: 1),
+        .init(color: Color(hex: 0x080A0F), location: 1),
     ], startPoint: .top, endPoint: .bottom)
 
     static let playerTopScrim = LinearGradient(colors: [.black.opacity(0.70), .black.opacity(0.24), .clear],

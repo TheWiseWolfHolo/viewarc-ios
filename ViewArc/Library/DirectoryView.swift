@@ -343,7 +343,7 @@ struct DirectoryView: View {
                 }
                 offsets[result.index] = page.nextOffset
                 invalidCount += page.invalidItemCount
-                if requests.count == 1 { totalCount = page.totalCount }
+                if !requested.vrOnly, requests.count == 1 { totalCount = page.totalCount }
             case .failure(let error):
                 if error is CancellationError { continue }
                 model.handle(error, account: account)
@@ -353,11 +353,13 @@ struct DirectoryView: View {
         if received {
             invalidItemCount = invalidCount
             items = requests.count == 1 ? collected : sortedMedia(collected, by: requested.sort)
-            if requests.count == 1 {
+            if !requested.vrOnly, requests.count == 1 {
                 model.catalogCache.storeDirectory(.init(items: items, offset: offsets.first ?? nil, totalCount: totalCount, invalidItemCount: invalidCount),
                                                   for: account.profile, parentID: folder?.id, query: requested.query,
                                                   sort: requested.sort, filter: requested.filter)
-            } else if !hasMore { totalCount = collected.count }
+            } else {
+                totalCount = hasMore ? nil : collected.count
+            }
         }
     }
 

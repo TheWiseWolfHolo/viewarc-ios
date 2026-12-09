@@ -23,7 +23,9 @@ struct DirectMetalVRSurface: UIViewRepresentable {
         if let device = MTLCreateSystemDefaultDevice() {
             layer.device = device
             view.renderer = DirectMetalVRRenderer(layer: layer, device: device, worker: playback.worker,
-                clock: playback.clock, viewport: playback.viewport) { [weak controller, weak playback] event in
+                clock: playback.clock, viewport: playback.viewport, edrActivated: { [weak view] in
+                    view?.refreshEDRHeadroom()
+                }) { [weak controller, weak playback] event in
                     guard let playback else { return }
                     controller?.directMetalEvent(event, playback: playback, generation: generation)
                 }
@@ -52,6 +54,7 @@ struct DirectMetalVRSurface: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: Surface, coordinator: ()) {
+        view.stopObservingDisplay()
         view.renderer?.stop()
         view.renderer = nil
     }
@@ -63,6 +66,19 @@ struct DirectMetalVRSurface: UIViewRepresentable {
         var active = false
         var settings = VRSettings()
         var audioDelay = 0.0
+        private var displayObservers: [NSObjectProtocol] = []
+        private var sceneGeometryObservation: NSKeyValueObservation?
+        private var orientationRefresh: Task<Void, Never>?
+        private var edrRefresh: Task<Void, Never>?
+
+        deinit {
+            orientationRefresh?.cancel()
+            edrRefresh?.cancel()
+            for observer in displayObservers { NotificationCenter.default.removeObserver(observer) }
+            if !displayObservers.isEmpty {
+                Task { @MainActor in UIDevice.current.endGeneratingDeviceOrientationNotifications() }
+            }
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -71,7 +87,64 @@ struct DirectMetalVRSurface: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            stopObservingDisplay()
+            if let scene = window?.windowScene {
+                let center = NotificationCenter.default
+                displayObservers = [
+                    center.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.deviceOrientationChanged() }
+                    },
+                    center.addObserver(forName: UIScreen.brightnessDidChangeNotification, object: scene.screen, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.refreshEDRHeadroom() }
+                    },
+                    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.refreshEDRHeadroom() }
+                    }
+                ]
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                if #available(iOS 26, *) {
+                    sceneGeometryObservation = scene.observe(\.effectiveGeometry) { [weak self] _, _ in
+                        Task { @MainActor in self?.publishConfiguration() }
+                    }
+                }
+            }
             publishConfiguration()
+        }
+
+        func stopObservingDisplay() {
+            if !displayObservers.isEmpty {
+                for observer in displayObservers { NotificationCenter.default.removeObserver(observer) }
+                displayObservers.removeAll()
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            }
+            sceneGeometryObservation = nil
+            orientationRefresh?.cancel()
+            edrRefresh?.cancel()
+        }
+
+        private func deviceOrientationChanged() {
+            publishConfiguration()
+            if #available(iOS 26, *) { return }
+            // The device notification can arrive before the interface finishes rotating.
+            orientationRefresh?.cancel()
+            orientationRefresh = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                self?.publishConfiguration()
+            }
+        }
+
+        func refreshEDRHeadroom() {
+            publishConfiguration()
+            edrRefresh?.cancel()
+            guard window != nil, metalLayer.wantsExtendedDynamicRangeContent else { return }
+            edrRefresh = Task { @MainActor [weak self] in
+                // Relative delays cover the ramp over the first two seconds.
+                for delay in [100, 150, 250, 500, 1_000] {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                    guard let self, self.window != nil, self.metalLayer.wantsExtendedDynamicRangeContent else { return }
+                    self.publishConfiguration()
+                }
+            }
         }
 
         func publishConfiguration() {

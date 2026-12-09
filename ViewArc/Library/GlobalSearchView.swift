@@ -72,6 +72,7 @@ struct GlobalSearchView: View {
         .navigationDestination(item: $destination) { CatalogDestination(model: model, account: account, item: $0) }
         .onChange(of: model.searchRequest, initial: true) { _, request in
             guard let request else { return }
+            destination = nil
             facet = request.intent
             text = request.intent.term
             scope = .all

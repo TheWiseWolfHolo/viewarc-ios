@@ -20,12 +20,14 @@ enum PlayerDrawerSection: Hashable {
 struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
     @Binding var selection: PlayerDrawerTab
     let horizontal: Bool
+    let bottomInset: CGFloat
     let focusedSection: PlayerDrawerSection?
     let onClose: () -> Void
     @ViewBuilder let picture: () -> Picture
     @ViewBuilder let tracks: () -> Tracks
     @ViewBuilder let playback: () -> Playback
-    @State private var dragOffset: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: ArcTheme.drawerAnimation))
+    private var dragOffset: CGFloat = 0
     @Namespace private var tabHighlight
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -74,15 +76,13 @@ struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
                     .padding(.top, horizontal ? 12 : 2)
                 }
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 8).onChanged { value in
+                .gesture(DragGesture(minimumDistance: 8).updating($dragOffset) { value, offset, _ in
                     guard !horizontal else { return }
-                    dragOffset = max(0, value.translation.height)
+                    offset = max(0, value.translation.height)
                 }.onEnded { value in
                     guard !horizontal else { return }
                     if value.translation.height > 72 || value.predictedEndTranslation.height > 140 {
                         onClose()
-                    } else {
-                        withAnimation(ArcTheme.drawerAnimation) { dragOffset = 0 }
                     }
                 })
                 ScrollViewReader { proxy in
@@ -108,6 +108,14 @@ struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
                 }
             }
             .padding(.horizontal, 16)
+        }
+        .background(alignment: .bottom) {
+            if !horizontal, bottomInset > 0 {
+                Rectangle().fill(.regularMaterial)
+                    .frame(height: bottomInset)
+                    .offset(y: bottomInset)
+                    .allowsHitTesting(false)
+            }
         }
         .offset(y: dragOffset * 0.72)
         .foregroundStyle(.white)

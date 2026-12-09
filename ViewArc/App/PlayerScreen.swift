@@ -320,6 +320,7 @@ struct PlayerScreen: View {
         timedOverlays
             .onChange(of: controller.manualVRFormat) { _, format in
                 VRVideoFormatPreferences.save(format, for: presentation.formatKey)
+                controlsRevision += 1
             }
             .task(id: controller.vrSettings) { await saveViewSettings() }
             .onDisappear(perform: closePlayback)
@@ -580,7 +581,13 @@ struct PlayerScreen: View {
             }, onCancel: {
                 draggedPosition = nil
                 previewFraction = nil
-            }, onAdjust: skip)
+                controlsRevision += 1
+            }, onAdjust: { delta in
+                skip(delta)
+                controlsRevision += 1
+            }, onToggleTime: {
+                controlsRevision += 1
+            })
             HStack(spacing: 2) {
                 Menu {
                     projectionPresetButtons
@@ -600,6 +607,7 @@ struct PlayerScreen: View {
                     ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { speed in
                         Button {
                             controller.setRate(speed)
+                            controlsRevision += 1
                         } label: {
                             if controller.rate == speed {
                                 Label("\(speed.formatted())×", systemImage: "checkmark")
@@ -674,8 +682,11 @@ struct PlayerScreen: View {
     }
 
     private func quickButton(_ title: String, symbol: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) { quickIcon(title, symbol: symbol, active: active) }
-            .buttonStyle(ArcSpringPressStyle())
+        Button {
+            controlsRevision += 1
+            action()
+        } label: { quickIcon(title, symbol: symbol, active: active) }
+        .buttonStyle(ArcSpringPressStyle())
     }
 
     private var translationQuickControl: some View {
@@ -683,10 +694,12 @@ struct PlayerScreen: View {
         return Menu {
             Button(enabled ? "关闭 AI 翻译" : "开启 AI 翻译", systemImage: enabled ? "waveform.slash" : "waveform.badge.mic") {
                 controller.setAITranslationEnabled(!enabled)
+                controlsRevision += 1
             }
             if enabled {
                 Button(controller.aiTranslation.bilingual ? "关闭双语字幕" : "开启双语字幕", systemImage: "text.bubble") {
                     controller.aiTranslation.setBilingual(!controller.aiTranslation.bilingual)
+                    controlsRevision += 1
                 }
             }
             Divider()
@@ -728,11 +741,10 @@ struct PlayerScreen: View {
     private var liveDrawer: some View {
         GeometryReader { proxy in
             let regular = ArcLayout.isRegularWidth(horizontalSizeClass)
-            let compactLandscape = verticalSizeClass == .compact || proxy.size.width > proxy.size.height
-            let sidePanel = regular || compactLandscape
+            let sidePanel = regular || verticalSizeClass == .compact || proxy.size.width > proxy.size.height
             let panelWidth: CGFloat = regular ? 360 : min(340, proxy.size.width * 0.50)
             let panelHeight: CGFloat = sidePanel ? max(0, proxy.size.height - 24) : min(480, proxy.size.height * 0.58)
-            PlayerLiveDrawer(selection: $drawerTab, horizontal: sidePanel, focusedSection: drawerSection,
+            PlayerLiveDrawer(selection: $drawerTab, horizontal: sidePanel, bottomInset: proxy.safeAreaInsets.bottom, focusedSection: drawerSection,
                              onClose: closeDrawer) {
                 pictureOptions
             } tracks: {
@@ -744,7 +756,6 @@ struct PlayerScreen: View {
             .padding(sidePanel ? 12 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: sidePanel ? .trailing : .bottom)
         }
-        .ignoresSafeArea(edges: ArcLayout.isRegularWidth(horizontalSizeClass) || verticalSizeClass == .compact ? [] : .bottom)
         .transition(.opacity)
     }
 
@@ -762,6 +773,16 @@ struct PlayerScreen: View {
                 presetPill("RF52", projection: .fisheye190, distinguishProfile: true) { controller.selectFisheyeLens(.rf52) }
                 presetPill("360°", projection: .vr360) { controller.selectProjection(.vr360) }
                 presetPill("普通视频", projection: .flat) { controller.selectProjection(.flat) }
+            }
+            ArcLabeledPicker("投影与自动识别", selection: Binding(
+                get: { controller.manualVRFormat?.projection },
+                set: { projection in
+                    if let projection { controller.selectProjection(projection) }
+                    else { controller.useAutomaticVRFormat() }
+                }
+            )) {
+                Text("自动识别").tag(nil as VRProjection?)
+                ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
             }
         }
         ArcDrawerGroup(title: "观看姿态") {
@@ -781,9 +802,8 @@ struct PlayerScreen: View {
                     tiltPreset("仰卧", offset: 40)
                 }
                 Button("以当前姿势设为水平", systemImage: "level") {
-                    controller.resetView()
                     controller.vrSettings.tiltOffset = 0
-                    VRStateController.shared.calibrateLevel()
+                    controller.resetView()
                 }.frame(minHeight: 44)
             } else {
                 ArcLabeledPicker("画面比例", selection: $controller.vrSettings.flatFill) {
@@ -1514,6 +1534,7 @@ private struct PlayerProgressControls: View {
     let onCommit: (Double) -> Void
     let onCancel: () -> Void
     let onAdjust: (Double) -> Void
+    let onToggleTime: () -> Void
 
     var body: some View {
         let duration = controller.duration
@@ -1541,7 +1562,10 @@ private struct PlayerProgressControls: View {
                 }
             if duration > 0 {
                 let durationText = remainingTime ? "−" + arcTime(duration - position) : arcTime(duration)
-                Button { remainingTime.toggle() } label: {
+                Button {
+                    remainingTime.toggle()
+                    onToggleTime()
+                } label: {
                     Text(durationText)
                         .contentTransition(.numericText())
                         .frame(minWidth: 48, minHeight: 44, alignment: .trailing)

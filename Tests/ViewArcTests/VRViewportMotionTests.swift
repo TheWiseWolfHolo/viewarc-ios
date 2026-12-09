@@ -143,6 +143,52 @@ final class VRViewportMotionTests: XCTestCase {
         XCTAssertEqual(afterDirect.subtitleAnchorYaw, 0.7, accuracy: 0.00001)
     }
 
+    @MainActor
+    func testLevelResetDiscardsTiltAndPriorPoseInBothViewports() {
+        var settings = VRSettings()
+        settings.projection = .vr180
+        settings.motionEnabled = false
+        settings.tiltOffset = 20
+        let normal = VRStateController()
+        let direct = DirectVRViewport()
+        let owner = NSObject()
+        _ = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                         resetGeneration: 0, targetTimestamp: 1, frameInterval: 1.0 / 60)
+        normal.rotate(yaw: 0.7, pitch: 0.15)
+        direct.submit(.rotate(0.7, 0.15))
+        _ = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                         resetGeneration: 0, targetTimestamp: 2, frameInterval: 1.0 / 60)
+        _ = direct.frame(settings: settings, orientation: .landscapeLeft, targetTimestamp: 2, interval: 1.0 / 60)
+
+        settings.tiltOffset = 0
+        normal.recenter(generation: 1)
+        direct.submit(.recenter)
+        let resetNormal = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                                       resetGeneration: 1, targetTimestamp: 3, frameInterval: 1.0 / 60)
+        let resetDirect = direct.frame(settings: settings, orientation: .landscapeLeft, targetTimestamp: 3, interval: 1.0 / 60)
+        let centered = ProjectionMath.orientation(yaw: 0, pitch: 0)
+        XCTAssertFalse(VRViewportMotion.rotationChanged(centered, resetNormal.rotation))
+        XCTAssertFalse(VRViewportMotion.rotationChanged(centered, resetDirect.rotation))
+
+        normal.rotate(yaw: 0.7, pitch: 0.15)
+        direct.submit(.rotate(0.7, 0.15))
+        _ = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                         resetGeneration: 1, targetTimestamp: 4, frameInterval: 1.0 / 60)
+        _ = direct.frame(settings: settings, orientation: .landscapeLeft, targetTimestamp: 4, interval: 1.0 / 60)
+        normal.recenter(generation: 2)
+        direct.submit(.recenter)
+        // A calibration queued before the next draw must see the newly centered pose.
+        normal.calibrateLevel()
+        direct.submit(.calibrate)
+        let afterNormal = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                                       resetGeneration: 2, targetTimestamp: 5, frameInterval: 1.0 / 60)
+        let afterDirect = direct.frame(settings: settings, orientation: .landscapeLeft, targetTimestamp: 5, interval: 1.0 / 60)
+        XCTAssertFalse(VRViewportMotion.rotationChanged(centered, afterNormal.rotation))
+        XCTAssertFalse(VRViewportMotion.rotationChanged(centered, afterDirect.rotation))
+        XCTAssertEqual(afterNormal.subtitleAnchorYaw, 0)
+        XCTAssertEqual(afterDirect.subtitleAnchorYaw, 0)
+    }
+
     func testIntegratedInertiaMovesOnFirstCallbackAndIsRefreshRateIndependent() {
         var at120Hz = VRViewportMotion()
         var at60Hz = VRViewportMotion()

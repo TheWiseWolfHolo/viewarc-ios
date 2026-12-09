@@ -164,6 +164,10 @@ struct ArcDetailHero<Title: View>: View {
                         .scaleEffect(x: scale, y: scale, anchor: UnitPoint.bottom)
                         .offset(y: y < 0 ? -0.25 * y : 0)
                 }
+                .mask(alignment: .bottom) {
+                    let y = motionDisabled ? 0 : proxy.frame(in: .scrollView(axis: .vertical)).minY
+                    Rectangle().frame(height: heroHeight + max(0, y))
+                }
                 .overlay { ArcTheme.heroBackdropScrim.allowsHitTesting(false) }
                 .overlay(alignment: .bottomLeading) {
                     title()
