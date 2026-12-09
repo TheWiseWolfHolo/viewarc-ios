@@ -43,6 +43,7 @@ typedef struct {
     int32_t byteCount;
     double duration;
     double pts;
+    bool isKeyframe;
 } VANativeVRPacketInfo;
 
 typedef struct {
@@ -73,6 +74,7 @@ VANativeVRDecoder * _Nullable VANativeVRMakeDecoder(const VANativeVRSession * _N
     int32_t index, double startTime, int32_t * _Nonnull result);
 void VANativeVRFreeDecoder(VANativeVRDecoder * _Nonnull decoder);
 void VANativeVRFlushDecoder(VANativeVRDecoder * _Nonnull decoder, double startTime);
+void VANativeVRSetSkipNonReference(VANativeVRDecoder * _Nonnull decoder, bool skip);
 bool VANativeVRVideoErrorCanReopen(int32_t code);
 int32_t VANativeVRSendPacket(VANativeVRDecoder * _Nonnull decoder, const VANativeVRPacket * _Nullable packet);
 CVPixelBufferRef _Nullable VANativeVRReceiveVideo(VANativeVRDecoder * _Nonnull decoder,

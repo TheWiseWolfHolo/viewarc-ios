@@ -19,6 +19,7 @@ final class NativeVRAudioClock: @unchecked Sendable {
     private var serial: UInt64 = 0
     private var runningRate: Float = 0
     private var requestedRate: Float = 0
+    private var prerolled = false
     private var allowsVideoPreroll = false
     private var startTime = 0.0
     private var submitted: [Submitted] = []
@@ -51,6 +52,7 @@ final class NativeVRAudioClock: @unchecked Sendable {
     }
 
     var mediaTime: Double { synchronizer.currentTime().seconds }
+    var isRunning: Bool { CMTimebaseGetRate(synchronizer.timebase) > 0 }
 
     func mediaTime(forHostTime target: CFTimeInterval, audioDelay: Double) -> Double {
         let hostTime = CMTime(seconds: target, preferredTimescale: 1_000_000_000)
@@ -67,6 +69,7 @@ final class NativeVRAudioClock: @unchecked Sendable {
             self.synchronizer.setRate(0, time: CMTime(seconds: position, preferredTimescale: 48_000))
             self.runningRate = 0
             self.requestedRate = 0
+            self.prerolled = false
             self.allowsVideoPreroll = false
             self.renderer.flush()
             self.submitted.removeAll()
@@ -84,7 +87,7 @@ final class NativeVRAudioClock: @unchecked Sendable {
             guard serial == self.serial, !self.closed, let source = self.source, !self.isRequesting else { return }
             let ahead = (self.submitted.last?.end ?? self.startTime) - self.mediaTime
             // Re-arm in batches while the renderer has enough audio to cover the wait.
-            if source.isFinished || ahead < 0.12 || source.bufferedDuration >= 0.10 {
+            if self.runningRate == 0 || source.isFinished || ahead < 0.12 || source.bufferedDuration >= 0.10 {
                 self.arm()
             }
         }
@@ -163,11 +166,18 @@ final class NativeVRAudioClock: @unchecked Sendable {
     }
 
     private func updateRate() {
-        let preroll = (submitted.last?.end ?? startTime) - startTime
-        let ready = allowsVideoPreroll || source == nil || preroll >= 0.25 || source?.isDrained == true
+        let buffered: Double
+        if let first = submitted.first, let last = submitted.last {
+            buffered = max(0, last.end - max(startTime, first.start))
+        } else {
+            buffered = 0
+        }
+        let ready = prerolled || allowsVideoPreroll || source == nil || buffered >= 0.25
+            || !renderer.isReadyForMoreMediaData || source?.isDrained == true
         let next = ready ? requestedRate : 0
         if next != runningRate {
             if next > 0 {
+                prerolled = true
                 let algorithm: AVAudioTimePitchAlgorithm = abs(next - 1) < 0.001 ? .lowQualityZeroLatency : .timeDomain
                 if renderer.audioTimePitchAlgorithm != algorithm { renderer.audioTimePitchAlgorithm = algorithm }
             }

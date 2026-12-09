@@ -51,4 +51,56 @@ final class NativeVRAudioTests: XCTestCase {
         update(0.01, drained: true)
         XCTAssertFalse(gate.audioRebuffering)
     }
+
+    func testVideoSyncPolicyUsesHysteresisAndPeriodicCadence() {
+        var policy = NativeVRVideoSyncPolicy()
+        XCTAssertEqual(policy.evaluate(lag: 0.01, uptime: 1.0, canJumpToKeyframe: true), .present)
+        XCTAssertFalse(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 0.09, uptime: 1.05, canJumpToKeyframe: true), .dropLateFrame)
+        XCTAssertTrue(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 0.06, uptime: 1.13, canJumpToKeyframe: true), .present)
+        XCTAssertTrue(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 0.019, uptime: 1.18, canJumpToKeyframe: true), .present)
+        XCTAssertFalse(policy.skipNonReference)
+
+        XCTAssertEqual(policy.evaluate(lag: 1.2, uptime: 1.25, canJumpToKeyframe: true), .seekKeyframe)
+        XCTAssertTrue(policy.skipNonReference)
+    }
+
+    func testQueueSkipsToLatestMatchingElementWithoutLosingOrder() {
+        struct Entry: Sendable {
+            let id: Int
+            let isKeyframe: Bool
+        }
+        let queue = NativeVRQueue<Entry>(limit: 16)
+        for item in [Entry(id: 1, isKeyframe: true), Entry(id: 2, isKeyframe: false),
+                     Entry(id: 3, isKeyframe: true), Entry(id: 4, isKeyframe: false),
+                     Entry(id: 5, isKeyframe: true), Entry(id: 6, isKeyframe: false)] {
+            XCTAssertTrue(queue.push(item))
+        }
+        let jumped = queue.popSkippingToLatest { $0.isKeyframe && $0.id <= 4 }
+        XCTAssertEqual(jumped.element?.id, 3)
+        XCTAssertEqual(jumped.skipped, 2)
+        XCTAssertEqual(queue.pop(wait: false)?.id, 4)
+        XCTAssertEqual(queue.pop(wait: false)?.id, 5)
+    }
+
+    func testGenerationResolveStartPositionIsIdempotent() {
+        let request = NativeVRRequest(serial: 1, position: 120, audioIndex: 1, subtitleIndex: -1)
+        let generation = NativeVRGeneration(request: request, width: 7680, lowMemory: false, memoryConstrained: false)
+        XCTAssertFalse(generation.isStartPositionResolved)
+        let first = generation.resolveStartPosition(117.5)
+        XCTAssertEqual(first.position, 117.5)
+        XCTAssertTrue(first.didResolve)
+        let second = generation.resolveStartPosition(120.0)
+        XCTAssertEqual(second.position, 117.5)
+        XCTAssertFalse(second.didResolve)
+        XCTAssertEqual(generation.waitForStartPosition(), 117.5)
+        XCTAssertEqual(generation.metrics().startPosition, 117.5)
+        XCTAssertEqual(generation.metrics().videoEnd, 117.5)
+        XCTAssertEqual(generation.metrics().audioEnd, 117.5)
+    }
 }

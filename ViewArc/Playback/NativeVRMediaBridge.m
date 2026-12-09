@@ -36,6 +36,7 @@ struct VANativeVRDecoder {
     double origin;
     double nextTime;
     double videoDuration;
+    bool hasAudioPTS;
 };
 
 static const int VAPCMRate = 48000;
@@ -182,7 +183,11 @@ int32_t VANativeVRSeek(VANativeVRSession *session, double seconds, bool keyframe
     int64_t target = llround(absolute);
     session->io->error = 0;
     session->io->eof_reached = 0;
-    return avformat_seek_file(session->format, -1, INT64_MIN, target, keyframeOnly ? INT64_MAX : target, 0);
+    int32_t status = avformat_seek_file(session->format, -1, INT64_MIN, target, target, 0);
+    if (status < 0 && keyframeOnly) {
+        status = avformat_seek_file(session->format, -1, target, target, INT64_MAX, 0);
+    }
+    return status;
 }
 
 VANativeVRPacket *VANativeVRReadPacket(VANativeVRSession *session, VANativeVRPacketInfo *info, int32_t *result) {
@@ -199,7 +204,8 @@ VANativeVRPacket *VANativeVRReadPacket(VANativeVRSession *session, VANativeVRPac
     AVPacket *value = packet->value;
     AVRational base = session->format->streams[value->stream_index]->time_base;
     *info = (VANativeVRPacketInfo){ .streamIndex = value->stream_index, .byteCount = value->size,
-        .duration = value->duration * av_q2d(base), .pts = VAStreamTime(value->pts, base, session->origin, NAN) };
+        .duration = value->duration * av_q2d(base), .pts = VAStreamTime(value->pts, base, session->origin, NAN),
+        .isKeyframe = (value->flags & AV_PKT_FLAG_KEY) != 0 };
     *result = 1;
     return packet;
 }
@@ -231,7 +237,15 @@ void VANativeVRFlushDecoder(VANativeVRDecoder *decoder, double startTime) {
     av_frame_unref(decoder->frame);
     avsubtitle_free(&decoder->subtitle);
     swr_free(&decoder->resampler);
+    decoder->codec->skip_frame = AVDISCARD_DEFAULT;
     decoder->nextTime = startTime;
+    decoder->hasAudioPTS = false;
+}
+
+void VANativeVRSetSkipNonReference(VANativeVRDecoder *decoder, bool skip) {
+    if (decoder && decoder->codec) {
+        decoder->codec->skip_frame = skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    }
 }
 
 bool VANativeVRVideoErrorCanReopen(int32_t code) {
@@ -382,9 +396,14 @@ int32_t VANativeVRReceiveAudio(VANativeVRDecoder *decoder, const float **pcm, do
         if (!draining) {
             status = VASetupResampler(decoder, frame);
             if (status < 0) { av_frame_unref(frame); return status; }
-            double input = VAStreamTime(frame->best_effort_timestamp, decoder->timeBase, decoder->origin, decoder->nextTime);
-            double mapped = input - (double)swr_get_delay(decoder->resampler, VAPCMRate) / VAPCMRate;
-            if (fabs(mapped - decoder->nextTime) > 0.05) decoder->nextTime = mapped;
+            double input = VAStreamTime(frame->best_effort_timestamp, decoder->timeBase, decoder->origin, NAN);
+            if (isfinite(input)) {
+                double mapped = input - (double)swr_get_delay(decoder->resampler, VAPCMRate) / VAPCMRate;
+                if (!decoder->hasAudioPTS || fabs(mapped - decoder->nextTime) > 0.015) {
+                    decoder->nextTime = mapped;
+                }
+                decoder->hasAudioPTS = true;
+            }
         }
         int capacity = swr_get_out_samples(decoder->resampler, draining ? 0 : frame->nb_samples);
         if (capacity < 0 || capacity > 10 * VAPCMRate) {

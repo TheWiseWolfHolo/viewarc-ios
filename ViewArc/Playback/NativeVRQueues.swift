@@ -21,6 +21,7 @@ final class NativeVRQueue<Element: Sendable>: @unchecked Sendable {
 
     init(limit: Int) { self.limit = limit }
 
+    var bufferedCost: Int { condition.withLock { cost } }
     var bufferedDuration: Double { condition.withLock { duration } }
     var isFinished: Bool { condition.withLock { finished } }
     var isDrained: Bool { condition.withLock { finished && count == 0 } }
@@ -66,6 +67,22 @@ final class NativeVRQueue<Element: Sendable>: @unchecked Sendable {
                 latest = removeHead()
             }
             return (latest, skipped)
+        }
+    }
+
+    func popSkippingToLatest(matching predicate: (Element) -> Bool) -> (element: Element?, skipped: Int) {
+        condition.withLock {
+            var targetOffset: Int?
+            for offset in 0..<count {
+                if let entry = slots[(head + offset) % slots.count], predicate(entry.element) {
+                    targetOffset = offset
+                }
+            }
+            guard let targetOffset else { return (nil, 0) }
+            for _ in 0..<targetOffset {
+                _ = removeHead()
+            }
+            return (removeHead(), targetOffset)
         }
     }
 
@@ -120,8 +137,14 @@ final class NativeVRQueue<Element: Sendable>: @unchecked Sendable {
 
 final class NativeVRPacket: @unchecked Sendable {
     let pointer: OpaquePointer
+    let pts: Double
+    let isKeyframe: Bool
 
-    init(_ pointer: OpaquePointer) { self.pointer = pointer }
+    init(_ pointer: OpaquePointer, pts: Double = .nan, isKeyframe: Bool = false) {
+        self.pointer = pointer
+        self.pts = pts
+        self.isKeyframe = isKeyframe
+    }
 
     deinit { VANativeVRFreePacket(pointer) }
 }
