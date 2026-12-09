@@ -1,30 +1,27 @@
 import SwiftUI
 
 enum PlayerDrawerTab: String, CaseIterable, Identifiable {
-    case picture, tracks, playback
+    case picture, subtitles, translation, playback
 
     var id: Self { self }
     var title: String {
         switch self {
         case .picture: "画面"
-        case .tracks: "字幕"
+        case .subtitles: "字幕"
+        case .translation: "翻译"
         case .playback: "播放"
         }
     }
 }
 
-enum PlayerDrawerSection: Hashable {
-    case translation
-}
-
-struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
+struct PlayerLiveDrawer<Picture: View, Subtitles: View, Translation: View, Playback: View>: View {
     @Binding var selection: PlayerDrawerTab
     let horizontal: Bool
     let bottomInset: CGFloat
-    let focusedSection: PlayerDrawerSection?
     let onClose: () -> Void
     @ViewBuilder let picture: () -> Picture
-    @ViewBuilder let tracks: () -> Tracks
+    @ViewBuilder let subtitles: () -> Subtitles
+    @ViewBuilder let translation: () -> Translation
     @ViewBuilder let playback: () -> Playback
     @GestureState(resetTransaction: Transaction(animation: ArcTheme.drawerAnimation))
     private var dragOffset: CGFloat = 0
@@ -53,7 +50,7 @@ struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
                                         .font(.subheadline.weight(selected ? .semibold : .medium))
                                         .foregroundStyle(selected ? .white : .white.opacity(0.68))
                                         .frame(maxWidth: .infinity)
-                                        .frame(height: 32)
+                                        .frame(height: 36)
                                         .background {
                                             if selected {
                                                 Capsule()
@@ -62,7 +59,8 @@ struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
                                                     .matchedGeometryEffect(id: "drawerTab", in: tabHighlight)
                                             }
                                         }
-                                        .contentShape(Capsule())
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -71,7 +69,7 @@ struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
                         .padding(3)
                         .background(.white.opacity(0.08), in: Capsule())
                         .overlay { Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 0.5).allowsHitTesting(false) }
-                        ArcGlassCircleButton(title: "关闭播放选项", symbol: "xmark", size: 30, hitSize: 36, action: onClose)
+                        ArcGlassCircleButton(title: "关闭播放选项", symbol: "xmark", size: 30, action: onClose)
                     }
                     .padding(.top, horizontal ? 12 : 2)
                 }
@@ -85,27 +83,21 @@ struct PlayerLiveDrawer<Picture: View, Tracks: View, Playback: View>: View {
                         onClose()
                     }
                 })
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            switch selection {
-                            case .picture: picture()
-                            case .tracks: tracks()
-                            case .playback: playback()
-                            }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch selection {
+                        case .picture: picture()
+                        case .subtitles: subtitles()
+                        case .translation: translation()
+                        case .playback: playback()
                         }
-                        .padding(.top, 4)
-                        .padding(.bottom, horizontal ? 14 : 20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .scrollIndicators(.hidden)
-                    .task(id: focusedSection) {
-                        guard let focusedSection, selection == .tracks else { return }
-                        await Task.yield()
-                        guard !Task.isCancelled, selection == .tracks else { return }
-                        proxy.scrollTo(focusedSection, anchor: .top)
-                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, horizontal ? 14 : 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .id(selection)
+                .scrollIndicators(.hidden)
             }
             .padding(.horizontal, 16)
         }

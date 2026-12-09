@@ -15,25 +15,59 @@ struct TranslationSRT: Transferable {
     }
 }
 
+struct PlayerTranslationConfiguration: Sendable {
+    let preferredMode: AITranslationPreferences.Mode
+    let availableModes: Set<AITranslationPreferences.Mode>
+
+    var canEnable: Bool { availableModes.contains(preferredMode) }
+
+    static func load() async -> Self {
+        let preferences = AITranslationPreferences.load()
+        var availableModes: Set<AITranslationPreferences.Mode> = []
+        if (try? preferences.languageCode()) != nil {
+            for mode in AITranslationPreferences.Mode.allCases {
+                var candidate = preferences
+                candidate.mode = mode
+                if (try? await candidate.makeEngine()) != nil {
+                    availableModes.insert(mode)
+                }
+            }
+        }
+        return Self(preferredMode: preferences.mode, availableModes: availableModes)
+    }
+}
+
+@MainActor
 struct AITranslationOptionsView: View {
     let playback: AITranslationPlayback
+    let configuration: PlayerTranslationConfiguration?
     let setEnabled: (Bool) -> Void
+
+    private var status: String? {
+        if playback.status == .unconfigured { return "未配置接口" }
+        if playback.enabled { return playback.status.title }
+        guard let configuration else { return "正在读取接口配置" }
+        return configuration.canEnable ? nil : "未配置接口"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: Binding(get: { playback.enabled }, set: setEnabled)) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("启用翻译")
-                    if playback.enabled {
-                        Text(playback.status.title)
+                    if let status {
+                        Text(status)
                             .font(.caption)
                             .foregroundStyle(ArcTheme.textSecondary)
                     }
                 }
             }
+            .disabled(!playback.enabled && configuration?.canEnable != true)
             if playback.enabled {
-                ArcLabeledPicker("翻译引擎", selection: Binding(get: { playback.mode }, set: playback.selectMode)) {
-                    ForEach(AITranslationPreferences.Mode.allCases) { Text($0.title).tag($0) }
+                ArcLabeledPicker("模式", selection: Binding(get: { playback.mode }, set: playback.selectMode)) {
+                    ForEach(AITranslationPreferences.Mode.allCases.filter {
+                        $0 == playback.mode || configuration?.availableModes.contains($0) == true
+                    }) { Text($0.title).tag($0) }
                 }
                 Picker("显示", selection: Binding(get: { playback.bilingual }, set: playback.setBilingual)) {
                     Text("仅译文").tag(false)
@@ -46,7 +80,9 @@ struct AITranslationOptionsView: View {
                             .font(.footnote).foregroundStyle(ArcTheme.textSecondary)
                     }
                 }
-                if let issue = playback.issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
+                if let issue = playback.issue, playback.status != .unconfigured {
+                    Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning)
+                }
                 if let item = playback.exportItem {
                     ShareLink(item: item, preview: SharePreview("翻译字幕.srt")) {
                         Label("导出 .srt", systemImage: "square.and.arrow.up")
