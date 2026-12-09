@@ -88,7 +88,7 @@ public struct SidecarSubtitleDocument: Sendable {
         guard let decoded = encoding.decode(data) else { throw InvalidSubtitle.encoding }
         let text = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
             .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        if format == .vtt, !text.hasPrefix("WEBVTT") { throw InvalidSubtitle.format }
+        if format == .vtt, !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("WEBVTT") { throw InvalidSubtitle.format }
         let cues = (format == .ass ? Self.assCues(text) : Self.timedCues(text)).sorted {
             $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start
         }

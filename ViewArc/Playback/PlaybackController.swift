@@ -51,6 +51,8 @@ final class PlaybackController {
     @ObservationIgnored private var finishDirectSeek: (@MainActor () -> Void)?
     @ObservationIgnored private var pendingReplacementTracks: PlaybackTrackSelection?
     @ObservationIgnored private var importedNativeSubtitle: URL?
+    @ObservationIgnored private var importedSidecarTitle: String?
+    private static let localSidecarTrackID = "local-subtitle"
     private var switchedFromNative = false
     private var mpvErrorCode: Int32?
     private var mpvUsesHardware = false
@@ -264,6 +266,7 @@ final class PlaybackController {
         didReportStart = false
         currentInput = nil
         subtitles.clearSidecar()
+        importedSidecarTitle = nil
         releaseTransport(keepTranslationEnabled: keepTranslationEnabled)
         subtitles.clearNativeFiles()
         position = 0
@@ -669,7 +672,7 @@ final class PlaybackController {
             directVideoFPS = media.info.framesPerSecond
             audioOptions = media.tracks.filter { $0.kind == VA_NATIVE_VR_AUDIO }.map { PlaybackTrack(id: $0.id, title: $0.title) }
             subtitleOptions = media.tracks.filter { $0.kind == VA_NATIVE_VR_SUBTITLE }.map { PlaybackTrack(id: $0.id, title: $0.title) }
-                + externalSubtitleOptions
+                + sidecarSubtitleOptions
             canDisableSubtitle = !subtitleOptions.isEmpty
             if media.info.duration.isFinite, media.info.duration > 0 { duration = media.info.duration }
             let projection: EmbeddedVRVideoFormat.Projection?
@@ -951,7 +954,7 @@ final class PlaybackController {
             mpvTracks = snapshot.tracks
             audioOptions = mpvTracks.filter { $0.type == "audio" }.map(\.option)
             subtitleOptions = mpvTracks.filter { $0.type == "sub" && ($0.externalPath == nil || $0.streamIndex == nil) }.map(\.option)
-                + externalSubtitleOptions
+                + sidecarSubtitleOptions
             canDisableSubtitle = !subtitleOptions.isEmpty
         }
         if selectedAudioID != snapshot.selectedAudio { selectedAudioID = snapshot.selectedAudio }
@@ -959,7 +962,11 @@ final class PlaybackController {
         if subtitleChanged {
             let activeSidecar = mpvTracks.first { $0.type == "sub" && $0.id == snapshot.selectedSubtitle && $0.externalPath != nil }
             activeExternalSubtitleIndex = activeSidecar?.streamIndex
-            selectedSubtitleID = activeExternalSubtitleIndex.map { "jellyfin-subtitle:\($0)" } ?? snapshot.selectedSubtitle
+            if subtitles.hasSidecar, importedSidecarTitle != nil, activeSidecar == nil, snapshot.selectedSubtitle == nil {
+                selectedSubtitleID = Self.localSidecarTrackID
+            } else {
+                selectedSubtitleID = activeExternalSubtitleIndex.map { "jellyfin-subtitle:\($0)" } ?? snapshot.selectedSubtitle
+            }
         }
         if becameReady || subtitleChanged || position != previousPosition || previous?.subtitleText != snapshot.subtitleText {
             updateMPVSubtitle(snapshot.subtitleText)
@@ -1667,9 +1674,9 @@ final class PlaybackController {
             let tracks = await NativePlaybackTracks.load(from: item, route: route)
             guard let self, !Task.isCancelled, generation == self.transportGeneration else { return }
             self.nativeTracks = tracks
-            self.canDisableSubtitle = tracks.canDisableSubtitle || !self.externalSubtitleOptions.isEmpty
+            self.canDisableSubtitle = tracks.canDisableSubtitle || !self.sidecarSubtitleOptions.isEmpty
             self.audioOptions = tracks.audioOptions
-            self.subtitleOptions = tracks.subtitleOptions + self.externalSubtitleOptions
+            self.subtitleOptions = tracks.subtitleOptions + self.sidecarSubtitleOptions
             self.trackSelectionNotice = tracks.applyRequestedSelection(on: item, route: route)
             if let selection = self.pendingReplacementTracks { tracks.restore(selection, on: item, route: route) }
             self.refreshTrackSelection()
@@ -1742,7 +1749,7 @@ final class PlaybackController {
         guard let item = player.currentItem else { return }
         selectedAudioID = nativeTracks?.selectedAudioID(in: item)
         let subtitleID = activeExternalSubtitleIndex.map { "jellyfin-subtitle:\($0)" }
-            ?? nativeTracks?.selectedSubtitleID(in: item)
+            ?? (subtitles.hasSidecar && importedSidecarTitle != nil ? Self.localSidecarTrackID : nativeTracks?.selectedSubtitleID(in: item))
         if subtitleID != selectedSubtitleID { subtitleText = "" }
         selectedSubtitleID = subtitleID
         if didReportStart, currentTrackSelection() != lastReportedTracks { sendProgress() }
@@ -1784,12 +1791,17 @@ final class PlaybackController {
     }
 
     func selectSubtitle(_ id: String?) {
+        if id == Self.localSidecarTrackID, subtitles.hasSidecar, importedSidecarTitle != nil {
+            return
+        }
         if let id, id.hasPrefix("jellyfin-subtitle:"), let index = Int(id.dropFirst("jellyfin-subtitle:".count)) {
             loadExternalSubtitle(index)
             return
         }
         subtitleTask?.cancel()
         importedNativeSubtitle = nil
+        importedSidecarTitle = nil
+        refreshLocalSidecarOption()
         subtitles.clearSidecar()
         lastNativeSubtitleText = ""
         activeExternalSubtitleIndex = nil
@@ -1832,6 +1844,23 @@ final class PlaybackController {
         }
     }
 
+    private var sidecarSubtitleOptions: [PlaybackTrack] {
+        var options = externalSubtitleOptions
+        if let title = importedSidecarTitle {
+            options.append(PlaybackTrack(id: Self.localSidecarTrackID, title: title))
+        }
+        return options
+    }
+
+    private func refreshLocalSidecarOption() {
+        var filtered = subtitleOptions.filter { $0.id != Self.localSidecarTrackID }
+        if let title = importedSidecarTitle {
+            filtered.append(PlaybackTrack(id: Self.localSidecarTrackID, title: title))
+        }
+        if filtered != subtitleOptions { subtitleOptions = filtered }
+        canDisableSubtitle = !subtitleOptions.isEmpty
+    }
+
     private func loadSelectedExternalSubtitle() {
         if let index = requestedExternalSubtitleOnEngineChange {
             requestedExternalSubtitleOnEngineChange = nil
@@ -1845,16 +1874,27 @@ final class PlaybackController {
         }
         guard let route = currentInput?.route, let index = route.subtitleStreamIndex else { return }
         if index == -1 { explicitlyDisabledSubtitles = true }
-        else if route.subtitleDelivery == .external { loadExternalSubtitle(index) }
+        else if route.subtitleDelivery == .external
+            || (route.mode == .directPlay && route.source.subtitleStreams.contains(where: { $0.index == index && $0.isExternal })) {
+            loadExternalSubtitle(index)
+        }
     }
 
     private func loadExternalSubtitle(_ index: Int) {
         guard let input = currentInput, let resolve = input.externalSubtitleURL, let relay,
               let stream = input.route.source.subtitleStreams.first(where: { $0.index == index && $0.isExternal }) else { return }
+        if vrSettings.display == .headset, SubtitlePreferences.isBitmap(stream.codec) {
+            trackSelectionNotice = "双目分屏暂不支持图形字幕，请切换文本字幕或手持模式。"
+            return
+        }
         subtitleTask?.cancel()
         trackSelectionNotice = nil
         importedNativeSubtitle = nil
-        if !isExternalPlayback, SubtitlePreferences.needsMPV(stream.codec), switchFromNativeToMPV(allowCompatibilityRoute: true) {
+        importedSidecarTitle = nil
+        refreshLocalSidecarOption()
+        let requiresMPV = !stream.isTextSubtitleStream
+            || subtitles.preferences.usesNativePresentation(codec: stream.codec, headset: vrSettings.display == .headset)
+        if !isExternalPlayback, requiresMPV, switchFromNativeToMPV(allowCompatibilityRoute: true) {
             requestedExternalSubtitleOnEngineChange = index
             return
         }
@@ -1903,6 +1943,8 @@ final class PlaybackController {
             try Task.checkCancellation()
             guard generation == transportGeneration else { return }
             subtitles.clearSidecar()
+            importedSidecarTitle = nil
+            refreshLocalSidecarOption()
             explicitlyDisabledSubtitles = false
             importedNativeSubtitle = staged
             if let mpvPlayback {
@@ -1918,12 +1960,14 @@ final class PlaybackController {
         try Task.checkCancellation()
         guard generation == transportGeneration else { return }
         importedNativeSubtitle = nil
+        importedSidecarTitle = "本机 · \(url.lastPathComponent)"
         mpvPlayback?.selectSubtitle(nil)
         directMetalPlayback?.selectSubtitle(nil)
-        if hasDirectMetalPlayback { selectedSubtitleID = nil }
         if let item = player.currentItem { nativeTracks?.selectSubtitle(nil, on: item) }
         explicitlyDisabledSubtitles = false
         activeExternalSubtitleIndex = nil
+        refreshLocalSidecarOption()
+        selectedSubtitleID = Self.localSidecarTrackID
         subtitleText = subtitles.text(at: position, engineText: "")
     }
 

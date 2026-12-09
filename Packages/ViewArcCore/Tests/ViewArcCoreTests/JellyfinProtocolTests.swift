@@ -510,6 +510,10 @@ final class JellyfinProtocolTests: XCTestCase {
             }
             let localURL = try local(route + "/\(random.integer(10_000))" + file)
             XCTAssertEqual(localURL.path, "/proxy/Videos/\(itemID)/\(sourceID)/Subtitles/4" + file)
+            let strippedQuery = try local(route + "/0" + file + "?ApiKey=fixture-token")
+            XCTAssertEqual(strippedQuery.path, "/proxy/Videos/\(itemID)/\(sourceID)/Subtitles/4" + file)
+            XCTAssertNil(strippedQuery.query)
+            XCTAssertFalse(strippedQuery.absoluteString.contains("fixture-token"))
             XCTAssertEqual(JellyfinUUID.normalized(item), JellyfinUUID.normalized(offeredItem))
             XCTAssertEqual(JellyfinUUID.normalized(source), JellyfinUUID.normalized(offeredSource))
             for invalid in [
@@ -517,7 +521,6 @@ final class JellyfinProtocolTests: XCTestCase {
                 "/Videos/\(offeredItem)/\(other)/Subtitles/4" + file,
                 route + "/%2e%2e" + file,
                 route + "/%252e%252e" + file,
-                route + file + "?ApiKey=fixture-token",
                 route + file + "?nested=%2566ixture-token",
                 "https://viewer:fixture-token@media.example.net/proxy" + route + file,
             ] {

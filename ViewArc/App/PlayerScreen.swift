@@ -1064,7 +1064,16 @@ struct PlayerScreen: View {
         dismiss()
     }
 
-    private static let subtitleTypes = ["srt", "ass", "ssa", "vtt", "sup"].compactMap { UTType(filenameExtension: $0) }
+    private static let subtitleTypes: [UTType] = {
+        var types: [UTType] = [.plainText, .text, .data]
+        for ext in ["srt", "ass", "ssa", "vtt"] {
+            if let textType = UTType(filenameExtension: ext, conformingTo: .plainText) { types.append(textType) }
+            if let plainType = UTType(filenameExtension: ext) { types.append(plainType) }
+        }
+        if let supType = UTType(filenameExtension: "sup", conformingTo: .data) { types.append(supType) }
+        if let supPlain = UTType(filenameExtension: "sup") { types.append(supPlain) }
+        return Array(Set(types))
+    }()
 
     private func gestures(size: CGSize) -> some View {
         PlayerGestureOverlay(isVR: controller.vrSettings.projection != .flat, locked: screenLocked || options,

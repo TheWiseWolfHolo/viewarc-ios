@@ -65,24 +65,24 @@ public extension JellyfinClient {
 
     func externalSubtitleURL(for account: JellyfinAccount, itemID: String, sourceID: String,
                              stream: MediaStreamInfo) throws -> URL {
-        guard stream.kind == "Subtitle", stream.index >= 0, stream.isTextSubtitleStream,
+        guard stream.kind == "Subtitle", stream.index >= 0,
               stream.isExternal || stream.supportsExternalStream || stream.delivery == .external,
               let codec = stream.codec?.lowercased() else { throw JellyfinError.invalidMediaRoute }
         let format: String = switch codec {
         case "srt", "subrip": "srt"
         case "vtt", "webvtt", "mov_text", "text": "vtt"
         case "ass", "ssa": codec
+        case "sup", "pgs", "pgssub", "hdmv_pgs_subtitle": stream.isExternal ? "sup" : ""
         default: ""
         }
-        guard !format.isEmpty else { throw JellyfinError.invalidMediaRoute }
+        guard !format.isEmpty, stream.isTextSubtitleStream || format == "sup" else {
+            throw JellyfinError.invalidMediaRoute
+        }
         let server = account.profile.server
         let path = ["Videos", itemID, sourceID, "Subtitles", String(stream.index)]
         let expected = try server.apiURL(path + ["Stream.\(format)"])
         guard let supplied = stream.deliveryURL, !supplied.isEmpty else { return expected }
-        guard let suppliedParts = URLComponents(string: supplied),
-              suppliedParts.queryItems?.contains(where: { ServerAddress.isCredentialQuery($0.name) }) != true else {
-            throw JellyfinError.invalidMediaRoute
-        }
+        // Jellyfin appends ?ApiKey=<token> to external DeliveryUrl; playbackURL strips credential queries before validation.
         let candidate = try server.playbackURL(supplied)
         let directory = expected.deletingLastPathComponent().pathComponents
         let components = candidate.pathComponents
@@ -102,7 +102,7 @@ public extension JellyfinClient {
             throw JellyfinError.invalidMediaRoute
         }
         let suffix = Array(components.dropFirst(directory.count))
-        let validFormats = ["srt", "vtt", "webvtt", "ass", "ssa", "subrip"]
+        let validFormats = format == "sup" ? ["sup", "pgssub"] : ["srt", "vtt", "webvtt", "ass", "ssa", "subrip"]
         guard let file = suffix.last,
               validFormats.contains(where: { file.lowercased() == "stream." + $0 }),
               suffix.count == 1 || (suffix.count == 2 && Int64(suffix[0]).map { $0 >= 0 } == true) else {

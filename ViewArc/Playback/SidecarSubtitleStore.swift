@@ -8,15 +8,7 @@ enum SidecarSubtitleStore {
             throw SidecarSubtitleDocument.InvalidSubtitle.format
         }
         return try await Task.detached(priority: .userInitiated) {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024 * 1024 else {
-                throw SidecarSubtitleDocument.InvalidSubtitle.sizeLimit
-            }
-            let local = FileManager.default.temporaryDirectory
-                .appendingPathComponent("ViewArcSubtitle-\(UUID().uuidString)").appendingPathExtension(format)
-            try FileManager.default.copyItem(at: url, to: local)
-            return local
+            try Self.stageCoordinated(url, format: format)
         }.value
     }
 
@@ -26,21 +18,23 @@ enum SidecarSubtitleStore {
         }
         let data: Data
         if url.isFileURL {
-            data = try await Task.detached(priority: .userInitiated) { () throws -> Data in
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                return try handle.read(upToCount: SidecarSubtitleDocument.maximumBytes + 1) ?? Data()
+            data = try await Task.detached(priority: .userInitiated) {
+                try Self.readCoordinated(url, limit: SidecarSubtitleDocument.maximumBytes + 1)
             }.value
         } else {
             guard let target = URLComponents(url: url, resolvingAgainstBaseURL: false), target.scheme == "http",
                   target.host == "127.0.0.1", target.port != nil, target.user == nil, target.password == nil else {
                 throw URLError(.unsupportedURL)
             }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCache = nil
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.timeoutIntervalForRequest = 20
             do {
                 let (received, response) = try await BoundedHTTPReader.read(URLRequest(url: url),
-                    configuration: URLSession.shared.configuration, limit: SidecarSubtitleDocument.maximumBytes) { (200..<300).contains($0.statusCode) }
+                    configuration: configuration, limit: SidecarSubtitleDocument.maximumBytes) { (200..<300).contains($0.statusCode) }
                 guard (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
                 data = received
             } catch BoundedHTTPReader.Failure.tooLarge {
@@ -50,5 +44,41 @@ enum SidecarSubtitleStore {
         return try await Task.detached(priority: .userInitiated) {
             try SidecarSubtitleDocument(data: data, format: format, encoding: encoding)
         }.value
+    }
+
+    private static func readCoordinated(_ url: URL, limit: Int) throws -> Data {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<Data, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [.withoutChanges], error: &coordinationError) { fileURL in
+            result = Result {
+                let handle = try FileHandle(forReadingFrom: fileURL)
+                defer { try? handle.close() }
+                return try handle.read(upToCount: limit) ?? Data()
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        return try (result ?? .failure(URLError(.cannotOpenFile))).get()
+    }
+
+    private static func stageCoordinated(_ url: URL, format: String) throws -> URL {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<URL, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [.withoutChanges], error: &coordinationError) { fileURL in
+            result = Result {
+                guard let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024 * 1024 else {
+                    throw SidecarSubtitleDocument.InvalidSubtitle.sizeLimit
+                }
+                let local = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ViewArcSubtitle-\(UUID().uuidString)").appendingPathExtension(format)
+                try FileManager.default.copyItem(at: fileURL, to: local)
+                return local
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        return try (result ?? .failure(URLError(.cannotOpenFile))).get()
     }
 }
