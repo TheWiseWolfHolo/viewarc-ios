@@ -104,11 +104,11 @@ enum ArcTheme {
     ], startPoint: .top, endPoint: .bottom)
 
     static let homeHeroScrim = LinearGradient(stops: [
-        .init(color: .black.opacity(0.36), location: 0),
+        .init(color: .black.opacity(0.32), location: 0),
         .init(color: .clear, location: 0.24),
-        .init(color: .black.opacity(0.45), location: 0.56),
-        .init(color: .black.opacity(0.78), location: 0.82),
-        .init(color: Color(hex: 0x080A0F), location: 1),
+        .init(color: canvasPrimary.opacity(0.24), location: 0.52),
+        .init(color: canvasPrimary.opacity(0.84), location: 0.80),
+        .init(color: canvasPrimary, location: 1),
     ], startPoint: .top, endPoint: .bottom)
 
     static let playerTopScrim = LinearGradient(colors: [.black.opacity(0.70), .black.opacity(0.24), .clear],

@@ -137,10 +137,14 @@ private struct SearchHintList: Decodable {
 }
 
 public extension JellyfinClient {
-    func nextUp(for account: JellyfinAccount, limit: Int = 24) async throws -> [MediaItem] {
-        let response: ItemList = try await groupedCall(["Shows", "NextUp"], account: account, query: Self.itemFields + [
+    func nextUp(for account: JellyfinAccount, seriesID: String? = nil, limit: Int = 24) async throws -> [MediaItem] {
+        var query = Self.itemFields + [
             try Self.limitParameter(limit), .init(name: "enableTotalRecordCount", value: "false"),
-        ])
+        ]
+        if let seriesID, !seriesID.isEmpty {
+            query.append(.init(name: "seriesId", value: seriesID))
+        }
+        let response: ItemList = try await groupedCall(["Shows", "NextUp"], account: account, query: query)
         return response.items
     }
 

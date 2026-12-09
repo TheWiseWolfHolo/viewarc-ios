@@ -9,6 +9,7 @@ struct MediaDetailsView: View {
     let initial: MediaItem
     var siblingEpisodes: [MediaItem] = []
     var autoplay = false
+    var autoplayFromBeginning = false
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass

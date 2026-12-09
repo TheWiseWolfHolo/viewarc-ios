@@ -54,10 +54,20 @@ struct SearchRequest: Equatable {
 }
 
 enum CatalogRoute: Hashable {
-    case play(item: MediaItem, siblings: [MediaItem] = [])
+    case play(item: MediaItem, siblings: [MediaItem] = [], fromBeginning: Bool = false)
     case person(id: String, name: String, initial: MediaItem?, tag: String?)
     case episode(item: MediaItem, siblings: [MediaItem])
     case cast(people: [MediaPerson])
+}
+
+enum AppNavigationDestination: Hashable {
+    case item(MediaItem)
+    case route(CatalogRoute)
+}
+
+struct AppNavigationRequest: Equatable {
+    let id = UUID()
+    let destination: AppNavigationDestination
 }
 
 struct PlaybackCatalogUpdate: Equatable {
@@ -221,6 +231,16 @@ private struct AppRoot: View {
             paths["search"] = NavigationPath()
             selectedTab = "search"
         }
+        .onChange(of: model.navigationRequest?.id) { _, id in
+            guard let id, let request = model.navigationRequest else { return }
+            var path = paths[selectedTab] ?? NavigationPath()
+            switch request.destination {
+            case .item(let item): path.append(item)
+            case .route(let route): path.append(route)
+            }
+            paths[selectedTab] = path
+            model.consumeNavigationRequest(id)
+        }
     }
 
     private var tabSelection: Binding<String> {
@@ -242,8 +262,9 @@ private struct AppRoot: View {
                 }
                 .navigationDestination(for: CatalogRoute.self) { route in
                     switch route {
-                    case let .play(item, siblings):
-                        MediaDetailsView(model: model, account: account, initial: item, siblingEpisodes: siblings, autoplay: true)
+                    case let .play(item, siblings, fromBeginning):
+                        MediaDetailsView(model: model, account: account, initial: item, siblingEpisodes: siblings,
+                                         autoplay: true, autoplayFromBeginning: fromBeginning)
                     case let .person(id, name, initial, tag):
                         PersonDetailView(model: model, account: account, personID: id, name: name, initial: initial, initialTag: tag)
                     case let .episode(item, siblings):
@@ -303,6 +324,7 @@ final class AppModel {
     var libraryRevision = 0
     var requestedTab: String?
     private(set) var searchRequest: SearchRequest?
+    private(set) var navigationRequest: AppNavigationRequest?
     var reauthenticationProfile: AccountProfile?
     private(set) var favoritesRevision = 0
     private(set) var latestFavoriteChange: (item: MediaItem, value: Bool)?
@@ -349,6 +371,7 @@ final class AppModel {
         selectedProfile = profile
         reauthenticationProfile = nil
         searchRequest = nil
+        navigationRequest = nil
         latestFavoriteChange = nil
         playbackUpdates = nil
         active = nil
@@ -383,6 +406,18 @@ final class AppModel {
 
     func consumeSearchRequest(_ id: UUID) {
         if searchRequest?.id == id { searchRequest = nil }
+    }
+
+    func open(_ item: MediaItem) {
+        navigationRequest = AppNavigationRequest(destination: .item(item))
+    }
+
+    func open(_ route: CatalogRoute) {
+        navigationRequest = AppNavigationRequest(destination: .route(route))
+    }
+
+    func consumeNavigationRequest(_ id: UUID) {
+        if navigationRequest?.id == id { navigationRequest = nil }
     }
 
     func catalogVocabulary(for account: JellyfinAccount) async throws -> LibraryFilters {

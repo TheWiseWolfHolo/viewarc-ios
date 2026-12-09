@@ -341,7 +341,12 @@ final class JellyfinProtocolTests: XCTestCase {
                   request.value(forHTTPHeaderField: "Authorization")?.contains("fixture-token") == true else { return Fixture(400) }
             let collection = #"{"Items":[{"Id":"result"}]}"#
             switch url.path {
-            case "/proxy/Shows/NextUp", "/proxy/Shows/show/Seasons", "/proxy/Items/movie/Similar",
+            case "/proxy/Shows/NextUp":
+                if let seriesID = query.first(where: { $0.name == "seriesId" })?.value {
+                    return seriesID == "show" ? Fixture(200, #"{"Items":[{"Id":"series-next"}]}"#) : Fixture(400)
+                }
+                return Fixture(200, collection)
+            case "/proxy/Shows/show/Seasons", "/proxy/Items/movie/Similar",
                  "/proxy/Genres", "/proxy/Studios":
                 return Fixture(200, collection)
             case "/proxy/Videos/movie/AdditionalParts":
@@ -369,6 +374,7 @@ final class JellyfinProtocolTests: XCTestCase {
         defer { unregister(server) }
         let signedIn = try account(server)
         let nextUp = try await client.nextUp(for: signedIn, limit: 12)
+        let seriesNextUp = try await client.nextUp(for: signedIn, seriesID: "show", limit: 1)
         let favorites = try await client.favorites(for: signedIn)
         let played = try await client.recentlyPlayed(for: signedIn)
         let latest = try await client.recent(for: signedIn, parentID: "library")
@@ -382,6 +388,7 @@ final class JellyfinProtocolTests: XCTestCase {
         for shelf in [nextUp, favorites, played, seasons, episodes, similar, parts, genres, studios] {
             XCTAssertEqual(shelf.map(\.id), ["result"])
         }
+        XCTAssertEqual(seriesNextUp.map(\.id), ["series-next"])
         XCTAssertEqual(latest.map(\.id), ["latest"])
         XCTAssertEqual(special.map(\.id), ["bonus"])
     }
