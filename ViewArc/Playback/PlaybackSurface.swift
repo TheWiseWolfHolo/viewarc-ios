@@ -15,7 +15,7 @@ struct PlaybackSurface: View {
             Color.black
             if let playback = controller.directMetalPlayback {
                 DirectMetalVRSurface(playback: playback, controller: controller, generation: controller.transportGeneration,
-                    active: scenePhase == .active, settings: controller.vrSettings, audioDelay: controller.audioDelay,
+                    active: scenePhase != .background, settings: controller.vrSettings, audioDelay: controller.audioDelay,
                     caption: worldSubtitle)
                     .id(controller.transportGeneration)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -33,7 +33,7 @@ struct PlaybackSurface: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if !controller.isExternalPlayback, !controller.hasDirectMetalPlayback, controller.showsPanoramaSurface {
-                MetalPlaybackView(controller: controller, active: scenePhase == .active,
+                MetalPlaybackView(controller: controller, active: scenePhase != .background,
                                   output: controller.videoOutput,
                                   settings: controller.vrSettings,
                                   wantsEDR: controller.wantsEDR, resetGeneration: controller.resetGeneration,

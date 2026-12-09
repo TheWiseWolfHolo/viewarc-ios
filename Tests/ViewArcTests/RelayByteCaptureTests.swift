@@ -14,8 +14,8 @@ final class RelayByteCaptureTests: XCTestCase {
         let cache = try XCTUnwrap(relay.audioLookaheadCache)
         let reader = cache.makeReader()
         let url = try XCTUnwrap(URL(string: "https://media.example/movie.mp4"))
-        let total: Int64 = 8 * 1024 * 1024
-        let firstWindowOffset = 2 * 1024 * 1024
+        let total: Int64 = 24 * 1024 * 1024
+        let firstWindowOffset = 8 * 1024 * 1024
         let full = try XCTUnwrap(ProgressiveMediaRange.cacheCoverage(status: 200, requestedRange: nil,
             contentRange: nil, contentLength: nil, expectedLength: total, contentEncoding: nil))
         let writer = try XCTUnwrap(cache.beginResponse(full, endpoint: url, responseURL: url,
@@ -82,7 +82,7 @@ final class RelayByteCaptureTests: XCTestCase {
         let total = Int64.max
         let tail = RelayByteCache.tailPinnedOffset(total: total)
         XCTAssertEqual(tail % page, 0)
-        XCTAssertEqual(total - tail, 2 * 1024 * 1024 - 1)
+        XCTAssertEqual(total - tail, 8 * 1024 * 1024 - 1)
         let finalRange = "\(total - 4)-\(total - 1)"
         let coverage = try coverage(finalRange, total: total)
         let url = try XCTUnwrap(URL(string: "https://cdn.example/large.mp4"))

@@ -57,7 +57,7 @@ final class MediaRelay: @unchecked Sendable {
          onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void) {
         self.authorization = authorization
         self.mode = mode
-        captureCache = mode == .directPlay ? RelayByteCache() : nil
+        captureCache = mode == .directPlay ? RelayByteCache(windowCaptureEnabled: false) : nil
         self.allowsExternalMediaRedirects = allowsExternalMediaRedirects
         self.onFailure = onFailure
     }

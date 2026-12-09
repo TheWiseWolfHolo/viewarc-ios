@@ -112,7 +112,7 @@ final class RelayByteCache: @unchecked Sendable {
     }
 
     private static let pageSize: Int64 = 64 * 1024
-    private static let pinnedSize: Int64 = 2 * 1024 * 1024
+    private static let pinnedSize: Int64 = 8 * 1024 * 1024
     private static let defaultWindow = 80 * 1024 * 1024
     private static let smallerWindow = 32 * 1024 * 1024
     private static let trimMargin = 4 * 1024 * 1024
@@ -131,8 +131,12 @@ final class RelayByteCache: @unchecked Sendable {
     private var representation: Representation?
     private var pages: [Int64: Page] = [:]
     private var windowBytes = 0
-    private var windowCaptureEnabled = false
+    private var windowCaptureEnabled: Bool
     private var windowBudget = RelayByteCache.defaultWindow
+
+    init(windowCaptureEnabled: Bool = true) {
+        self.windowCaptureEnabled = windowCaptureEnabled
+    }
     private var sequence: UInt64 = 0
     private var writers: [UUID: WriteRange] = [:]
     private var readers: [UUID: ReadPosition] = [:]
@@ -169,13 +173,26 @@ final class RelayByteCache: @unchecked Sendable {
         if let representation {
             let sameValidator = representation.validator == validator && validator?.isStrongETag == true
             let rotatedHost = sameValidator && Self.matchesExceptForHost(representation.endpoint, endpoint)
-            guard representation.length == coverage.total, representation.endpoint == endpoint || rotatedHost else {
-                invalidate(.changedRepresentation)
-                return nil
+            let matchesIdentity = representation.length == coverage.total && (representation.endpoint == endpoint || rotatedHost)
+            let validatorMismatch = !matchesIdentity || {
+                guard let expected = representation.validator, let validator, expected.comparable(to: validator) else { return false }
+                return expected != validator
+            }()
+            if validatorMismatch {
+                if !windowCaptureEnabled && readers.isEmpty {
+                    // While translation is off, a re-signed or rotated representation resets cached metadata instead of poisoning future enable.
+                    self.representation = Representation(endpoint: endpoint, length: coverage.total, validator: validator)
+                    writers.removeAll()
+                    pages.removeAll()
+                    windowBytes = 0
+                } else {
+                    invalidate(.changedRepresentation)
+                    return nil
+                }
+            } else {
+                // An absent or weak validator cannot identify separately downloaded ranges as one representation.
+                guard let expected = representation.validator, let validator, expected.comparable(to: validator) else { return nil }
             }
-            // An absent or weak validator cannot identify separately downloaded ranges as one representation.
-            guard let expected = representation.validator, let validator, expected.comparable(to: validator) else { return nil }
-            guard expected == validator else { invalidate(.changedRepresentation); return nil }
         } else {
             representation = Representation(endpoint: endpoint, length: coverage.total, validator: validator)
         }

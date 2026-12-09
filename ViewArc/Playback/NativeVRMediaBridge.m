@@ -500,9 +500,13 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
     }
 
     bool fullRange = par->color_range == AVCOL_RANGE_JPEG || par->format == AV_PIX_FMT_YUVJ420P;
-    OSType pixelFormat = tenBit
-        ? (fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
-        : (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    OSType videoRangeFormat = tenBit
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    OSType fullRangeFormat = tenBit
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    OSType pixelFormat = fullRange ? fullRangeFormat : videoRangeFormat;
 
     CFMutableDictionaryRef atoms = CFDictionaryCreateMutable(kCFAllocatorDefault, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -513,22 +517,33 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFMutableDictionaryRef ioProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    bool specifyPixelFormat = par->color_range != AVCOL_RANGE_UNSPECIFIED || par->format == AV_PIX_FMT_YUVJ420P;
-    CFNumberRef pixFmtNum = specifyPixelFormat
-        ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat) : NULL;
-    if (!atoms || !extra || !extensions || !attrs || !ioProps || (specifyPixelFormat && !pixFmtNum)) {
+    bool specifySingleRange = par->color_range != AVCOL_RANGE_UNSPECIFIED || par->format == AV_PIX_FMT_YUVJ420P;
+    CFTypeRef pixFmtValue = NULL;
+    if (specifySingleRange) {
+        pixFmtValue = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
+    } else {
+        CFNumberRef videoNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &videoRangeFormat);
+        CFNumberRef fullNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fullRangeFormat);
+        if (videoNum && fullNum) {
+            const void *formats[2] = { videoNum, fullNum };
+            pixFmtValue = CFArrayCreate(kCFAllocatorDefault, formats, 2, &kCFTypeArrayCallBacks);
+        }
+        if (videoNum) CFRelease(videoNum);
+        if (fullNum) CFRelease(fullNum);
+    }
+    if (!atoms || !extra || !extensions || !attrs || !ioProps || !pixFmtValue) {
         if (atoms) CFRelease(atoms);
         if (extra) CFRelease(extra);
         if (extensions) CFRelease(extensions);
         if (attrs) CFRelease(attrs);
         if (ioProps) CFRelease(ioProps);
-        if (pixFmtNum) CFRelease(pixFmtNum);
+        if (pixFmtValue) CFRelease(pixFmtValue);
         return false;
     }
 
     CFDictionarySetValue(atoms, isHEVC ? CFSTR("hvcC") : CFSTR("avcC"), extra);
     CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, atoms);
-    if (pixFmtNum) CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, pixFmtNum);
+    CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, pixFmtValue);
     CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
     CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, ioProps);
 
@@ -541,7 +556,7 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
     CFRelease(extra);
     CFRelease(extensions);
     CFRelease(ioProps);
-    if (pixFmtNum) CFRelease(pixFmtNum);
+    CFRelease(pixFmtValue);
 
     if (status != noErr || !format) {
         CFRelease(attrs);
@@ -580,10 +595,10 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
     decoder->vtHasContainerPrimaries = par->color_primaries != AVCOL_PRI_UNSPECIFIED;
     decoder->vtHasContainerMatrix = par->color_space != AVCOL_SPC_UNSPECIFIED;
     bool ultraHighRes = par->width >= 5000;
-    int maxDepth = ultraHighRes ? 3 : 6;
+    int maxDepth = ultraHighRes ? 4 : 6;
     int delay = par->video_delay > 0 ? par->video_delay : 3;
     decoder->vtReorderDepth = delay < maxDepth ? delay : maxDepth;
-    decoder->vtMaxInFlight = ultraHighRes ? 5 : (decoder->vtReorderDepth > 4 ? decoder->vtReorderDepth + 2 : 6);
+    decoder->vtMaxInFlight = ultraHighRes ? 4 : (decoder->vtReorderDepth > 4 ? decoder->vtReorderDepth + 2 : 6);
     decoder->vtObservedReorder = par->video_delay > 0;
     decoder->vtLastOutputPTS = -INFINITY;
     decoder->vtBaseInfo = (VANativeVRVideoInfo){
@@ -929,7 +944,7 @@ CVPixelBufferRef VANativeVRReceiveVideo(VANativeVRDecoder *decoder, VANativeVRVi
             *result = VAHandleDirectVTError(decoder, err);
             return NULL;
         }
-        int threshold = decoder->vtDraining || decoder->vtSkipNonRef || !decoder->vtObservedReorder
+        int threshold = decoder->vtDraining || !decoder->vtObservedReorder
             ? 1 : decoder->vtReorderDepth + 1;
         if (decoder->vtCount < threshold) {
             pthread_mutex_unlock(&decoder->vtLock);

@@ -17,11 +17,11 @@ final class MetalApplicationActivity: @unchecked Sendable {
     private var observers: [NSObjectProtocol] = []
 
     @MainActor init() {
-        let status = OSAllocatedUnfairLock(initialState: Snapshot(applicationIsActive: UIApplication.shared.applicationState == .active))
+        let status = OSAllocatedUnfairLock(initialState: Snapshot(applicationIsActive: UIApplication.shared.applicationState != .background))
         self.status = status
         let notifications: [(Notification.Name, Bool)] = [
-            (UIApplication.willResignActiveNotification, false),
             (UIApplication.didEnterBackgroundNotification, false),
+            (UIApplication.willEnterForegroundNotification, true),
             (UIApplication.didBecomeActiveNotification, true)
         ]
         observers = notifications.map { name, active in
