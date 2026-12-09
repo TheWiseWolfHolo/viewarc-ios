@@ -41,6 +41,6 @@ swift test --package-path Packages/ViewArcCore
 
 两个脚本共用 `build/SourcePackages` 的 SwiftPM 缓存和 `build/DerivedData` 的编译产物。设备版位于 `build/DerivedData/Build/Products/Release-iphoneos/ViewArc.app`，宿主测试结果位于 `build/ViewArc-*.xcresult`。
 
-## 私有仓库的 macOS 工作流
+## GitHub Actions 的 macOS 工作流
 
-`.github/workflows/macos.yml` 中的 **Xcode unsigned build and tests** 可在 Actions 手动启动。默认运行 macOS 设备版无签名打包并上传 IPA。主动选择 `run_tests` 时会追加 Linux SwiftPM 测试与 macOS 模拟器测试。工作流使用只读仓库权限，源码和构建产物在私有仓库及获准的构建环境内交接。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
+`.github/workflows/macos.yml` 中的 **Xcode unsigned build and tests** 可在 Actions 手动启动。默认运行 macOS 设备版无签名打包并上传 `ViewArc-unsigned` 产物。主动勾选 `run_tests` 时会追加 Linux SwiftPM 测试与 macOS 模拟器测试。工作流仅使用只读仓库权限（`contents: read`），不依赖外部签名密钥或证书。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)

@@ -1,5 +1,14 @@
 # 实现与验证记录
 
+## 2026-12-10 界面重构、Liquid Glass 与操作逻辑打磨
+
+围绕播放器操控效率、信息层级、深浅色一致性与开源文档完成新一轮全量界面重构：
+
+- **共享设计底座与资产**：在 `ArcComponents` 中新增 `arcGlass(in:interactive:darkFallback:)` 与 `ArcGlassGroup`（iOS 26 使用原生 Liquid Glass，iOS 18 回退毛玻璃与高光描边）；统一 `ArcBadge` 的叠加与内联样式；修复 `ArcShimmerModifier` 为真实的透明度呼吸动效并补齐 `ArcSkeletonGrid`、`ArcSkeletonRows`；新增共享 `ArcDelayControl`（滑块 + `±0.1` 微调 + 归零）与 `ArcLanguagePicker`；新增独立 `BrandMark` 图像资产；`ArcTheme.homeHeroScrim` 改为自适应浅深色页面底色；`JellyfinClient.nextUp` 增加可选 `seriesID` 参数。
+- **播放器 HUD 与四页实时抽屉**：底栏重构为分组玻璃胶囊并加入 `ViewThatFits` 兼容 343pt 窄屏；投影、字幕与音轨、翻译、倍速统一采用带勾选态的 1-Tap 菜单，投影收口为两级模型消除 `.mkx200` 与通用鱼眼冲突；统一中央按钮、图标、键盘、方向键、VoiceOver 与锁屏远程控制的快进快退步长；进度条新增精细定位胶囊、章节名与进出触感反馈；画中画提拔至顶栏、跳过片头改实心白底、「即将播放」改为右下角卡片；抽屉拆出 `PlayerDrawerOptions.swift` 并改为「画面 / 字幕 / 翻译 / 播放」四页，打开抽屉时隐藏 HUD 并暂停自动连播倒计时，横屏侧栏不加暗幕以保留画面调参真实亮度。
+- **媒体库、详情、登录与设置**：首页大图去重并适配浅色模式，继续观看卡片一键直放续播，长按菜单经 `AppModel.open` 提供可靠播放与从头播放入口；修复多分段影片 `autoplay` 时序竞态并补齐等待提示；详情页主操作区收口为单行，轨道选项改为自然宽度横向胶囊并隐藏单音轨菜单；剧集页追踪整剧下一集、保留全看完重播兜底并补齐进度与简介；目录、搜索、演员与收藏页补齐骨架屏并统一 4 个 iPhone 根 Tab 的 `gearshape` 设置入口；登录页使用真实 `BrandMark`、已保存账号置顶并长按确认移除、局域网发现保持手动并上移至地址框下；设置页重排为 6 组，AI 翻译设置拆分为分级导航。
+- **当前验证边界**：Windows 本机已通过 `scripts/static-audit.py`（0 警告）、`git diff --check` 及跨模型只读编译与交互审查（5 条 WARN 均已修复），待 macOS / Xcode 26 编译与真机实测确认。
+
 ## 2026-12-09 全量加固、音频止卡与视觉翻新
 
 已将 `feature/ai-live-translation` 合入 `main` 并对齐远端，当前工作基线切回 `main`。本轮围绕 iPhone 音频卡顿根治、系统隐含不变量修复、性能热点优化、深浅色与 iPad／iPhone 界面翻新、新图标替换及自动化静态门禁完成重构。
