@@ -71,6 +71,7 @@ struct VANativeVRDecoder {
     int vtInFlight;
     int vtReorderDepth;
     int vtMaxInFlight;
+    double vtLastOutputPTS;
     uint64_t vtEpoch;
     int vtConsecutiveBadFrames;
     bool vtIsHEVC;
@@ -81,6 +82,7 @@ struct VANativeVRDecoder {
     bool vtFlushing;
     bool vtDraining;
     bool vtSkipNonRef;
+    bool vtObservedReorder;
     OSStatus vtError;
     VANativeVRVideoInfo vtBaseInfo;
 };
@@ -115,6 +117,11 @@ void VANativeVRBeginRead(VANativeVRSession *session, uint64_t serial) {
 }
 
 static int VARejectNestedIO(AVFormatContext *format, AVIOContext **io, const char *url, int flags, AVDictionary **options) {
+    (void)format;
+    (void)io;
+    (void)url;
+    (void)flags;
+    (void)options;
     return AVERROR(EACCES);
 }
 
@@ -160,7 +167,7 @@ int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t pref
         return VA_NATIVE_VR_FALLBACK_REQUIRED;
     }
     int audio = preferredAudioIndex;
-    if (audio < 0 || audio >= session->format->nb_streams || session->format->streams[audio]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+    if (audio < 0 || (unsigned int)audio >= session->format->nb_streams || session->format->streams[audio]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
         audio = av_find_best_stream(session->format, AVMEDIA_TYPE_AUDIO, -1, video, NULL, 0);
     }
     const AVPacketSideData *stereo = av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_STEREO3D);
@@ -185,7 +192,7 @@ int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t pref
     session->videoDuration = isfinite(fps) && fps > 0 ? 1 / fps : 1.0 / 30;
     double origin = VAStreamTime(session->format->start_time, AV_TIME_BASE_Q, 0, INFINITY);
     if (!isfinite(origin)) {
-        for (int i = 0; i < session->format->nb_streams; i++) {
+        for (unsigned int i = 0; i < session->format->nb_streams; i++) {
             AVStream *candidate = session->format->streams[i];
             enum AVMediaType type = candidate->codecpar->codec_type;
             if (type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO) {
@@ -227,13 +234,14 @@ VANativeVRTrackInfo VANativeVRTrack(const VANativeVRSession *session, int32_t in
 }
 
 int32_t VANativeVRSeek(VANativeVRSession *session, double seconds, bool keyframeOnly) {
+    (void)keyframeOnly;
     double absolute = (seconds + session->origin) * AV_TIME_BASE;
     if (!isfinite(absolute) || absolute <= (double)INT64_MIN || absolute >= (double)INT64_MAX) return AVERROR(EINVAL);
     int64_t target = llround(absolute);
     session->io->error = 0;
     session->io->eof_reached = 0;
     int32_t status = avformat_seek_file(session->format, -1, INT64_MIN, target, target, 0);
-    if (status < 0 && keyframeOnly) {
+    if (status < 0) {
         status = avformat_seek_file(session->format, -1, target, target, INT64_MAX, 0);
     }
     return status;
@@ -265,6 +273,7 @@ void VANativeVRFreePacket(VANativeVRPacket *packet) {
 }
 
 static enum AVPixelFormat VAHardwareFormat(AVCodecContext *codec, const enum AVPixelFormat *formats) {
+    (void)codec;
     for (; *formats != AV_PIX_FMT_NONE; formats++) {
         if (*formats == AV_PIX_FMT_VIDEOTOOLBOX) return *formats;
     }
@@ -290,8 +299,10 @@ static int32_t VAMapVTError(OSStatus status) {
 }
 
 static int32_t VAHandleDirectVTError(VANativeVRDecoder *decoder, OSStatus status) {
-    // Keep direct VT eligible after iOS background session invalidation; fall back to FFmpeg for stream errors.
-    if (status != kVTInvalidSessionErr && decoder->vtDisableFlag) {
+    // iOS can report a decoder malfunction when reclaiming the session in the background.
+    if (status == kVTParameterErr || status == kVTVideoDecoderUnsupportedDataFormatErr
+        || status == kVTCouldNotFindVideoDecoderErr || status == kVTVideoDecoderBadDataErr
+        || status == kVTVideoDecoderReferenceMissingErr) {
         atomic_store_explicit(decoder->vtDisableFlag, true, memory_order_relaxed);
     }
     return VAMapVTError(status);
@@ -394,11 +405,9 @@ static void VAVTOutputCallback(void *decompressionOutputRefCon,
 
     pthread_mutex_lock(&decoder->vtLock);
     VAVTFrameMeta meta = decoder->vtMetaRing[slot];
-    if (meta.epoch == decoder->vtEpoch && !decoder->vtFlushing) {
-        if (meta.inFlight) {
-            decoder->vtMetaRing[slot].inFlight = false;
-            if (decoder->vtInFlight > 0) decoder->vtInFlight--;
-        }
+    if (meta.epoch == decoder->vtEpoch && meta.inFlight && !decoder->vtFlushing) {
+        decoder->vtMetaRing[slot].inFlight = false;
+        decoder->vtInFlight--;
         if (status == noErr && imageBuffer != NULL) {
             decoder->vtConsecutiveBadFrames = 0;
             double pts = meta.pts;
@@ -411,6 +420,8 @@ static void VAVTOutputCallback(void *decompressionOutputRefCon,
             }
             if (!isfinite(duration) || duration <= 0) duration = decoder->videoDuration;
             if (isfinite(pts) && decoder->vtCount < VA_VT_QUEUE_CAP) {
+                if (pts < decoder->vtLastOutputPTS) decoder->vtObservedReorder = true;
+                decoder->vtLastOutputPTS = pts;
                 CVPixelBufferRetain(imageBuffer);
                 int pos = decoder->vtCount;
                 while (pos > 0 && decoder->vtQueue[pos - 1].pts > pts) {
@@ -502,8 +513,10 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFMutableDictionaryRef ioProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFNumberRef pixFmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
-    if (!atoms || !extra || !extensions || !attrs || !ioProps || !pixFmtNum) {
+    bool specifyPixelFormat = par->color_range != AVCOL_RANGE_UNSPECIFIED || par->format == AV_PIX_FMT_YUVJ420P;
+    CFNumberRef pixFmtNum = specifyPixelFormat
+        ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat) : NULL;
+    if (!atoms || !extra || !extensions || !attrs || !ioProps || (specifyPixelFormat && !pixFmtNum)) {
         if (atoms) CFRelease(atoms);
         if (extra) CFRelease(extra);
         if (extensions) CFRelease(extensions);
@@ -515,7 +528,7 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
 
     CFDictionarySetValue(atoms, isHEVC ? CFSTR("hvcC") : CFSTR("avcC"), extra);
     CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, atoms);
-    CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, pixFmtNum);
+    if (pixFmtNum) CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, pixFmtNum);
     CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
     CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, ioProps);
 
@@ -528,7 +541,7 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
     CFRelease(extra);
     CFRelease(extensions);
     CFRelease(ioProps);
-    CFRelease(pixFmtNum);
+    if (pixFmtNum) CFRelease(pixFmtNum);
 
     if (status != noErr || !format) {
         CFRelease(attrs);
@@ -567,12 +580,12 @@ static bool VASetupDirectVT(VANativeVRDecoder *decoder, VANativeVRSession *sessi
     decoder->vtHasContainerPrimaries = par->color_primaries != AVCOL_PRI_UNSPECIFIED;
     decoder->vtHasContainerMatrix = par->color_space != AVCOL_SPC_UNSPECIFIED;
     bool ultraHighRes = par->width >= 5000;
-    int maxDepth = ultraHighRes ? 4 : 6;
+    int maxDepth = ultraHighRes ? 3 : 6;
     int delay = par->video_delay > 0 ? par->video_delay : 3;
-    if (delay < 1) delay = 1;
-    if (delay > maxDepth) delay = maxDepth;
-    decoder->vtReorderDepth = delay;
-    decoder->vtMaxInFlight = ultraHighRes ? 3 : 6;
+    decoder->vtReorderDepth = delay < maxDepth ? delay : maxDepth;
+    decoder->vtMaxInFlight = ultraHighRes ? 5 : (decoder->vtReorderDepth > 4 ? decoder->vtReorderDepth + 2 : 6);
+    decoder->vtObservedReorder = par->video_delay > 0;
+    decoder->vtLastOutputPTS = -INFINITY;
     decoder->vtBaseInfo = (VANativeVRVideoInfo){
         .pts = 0,
         .duration = decoder->videoDuration,
@@ -638,8 +651,10 @@ void VANativeVRFlushDecoder(VANativeVRDecoder *decoder, double startTime) {
 
         pthread_mutex_lock(&decoder->vtLock);
         VAVTClearQueueLocked(decoder);
+        memset(decoder->vtMetaRing, 0, sizeof(decoder->vtMetaRing));
         decoder->vtInFlight = 0;
         decoder->vtConsecutiveBadFrames = 0;
+        decoder->vtLastOutputPTS = -INFINITY;
         decoder->vtNeedsReset = true;
         decoder->vtDropHEVCRASL = decoder->vtIsHEVC;
         decoder->vtFlushing = false;
@@ -681,6 +696,8 @@ bool VANativeVRVideoErrorCanReopen(int32_t code) {
     return code == AVERROR_UNKNOWN || code == AVERROR_EXTERNAL;
 }
 
+bool VANativeVRAudioErrorIsInvalidData(int32_t code) { return code == AVERROR_INVALIDDATA; }
+
 static bool VAHardwareSupported(enum AVCodecID codec) {
     switch (codec) {
         case AV_CODEC_ID_H264: return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
@@ -695,7 +712,7 @@ static bool VAHardwareSupported(enum AVCodecID codec) {
 
 VANativeVRDecoder *VANativeVRMakeDecoder(VANativeVRSession *session, int32_t index, double startTime, int32_t *result) {
     *result = AVERROR_STREAM_NOT_FOUND;
-    if (index < 0 || index >= session->format->nb_streams) return NULL;
+    if (index < 0 || (unsigned int)index >= session->format->nb_streams) return NULL;
     const AVStream *stream = session->format->streams[index];
     bool video = stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
     const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
@@ -739,8 +756,10 @@ failed:
 int32_t VANativeVRSendPacket(VANativeVRDecoder *decoder, const VANativeVRPacket *packet) {
     if (decoder->vtSession) {
         if (!packet) {
-            VTDecompressionSessionFinishDelayedFrames(decoder->vtSession);
-            VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+            OSStatus status = VTDecompressionSessionFinishDelayedFrames(decoder->vtSession);
+            if (status != noErr) return VAHandleDirectVTError(decoder, status);
+            status = VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+            if (status != noErr) return VAHandleDirectVTError(decoder, status);
             pthread_mutex_lock(&decoder->vtLock);
             decoder->vtDraining = true;
             pthread_cond_broadcast(&decoder->vtCond);
@@ -765,6 +784,9 @@ int32_t VANativeVRSendPacket(VANativeVRDecoder *decoder, const VANativeVRPacket 
         if (!isfinite(pktDur) || pktDur <= 0) pktDur = decoder->videoDuration;
 
         pthread_mutex_lock(&decoder->vtLock);
+        if (pkt->pts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && pkt->pts != pkt->dts) {
+            decoder->vtObservedReorder = true;
+        }
         if (decoder->vtSkipNonRef && (pkt->flags & AV_PKT_FLAG_DISPOSABLE)) {
             pthread_mutex_unlock(&decoder->vtLock);
             return 0;
@@ -786,14 +808,16 @@ int32_t VANativeVRSendPacket(VANativeVRDecoder *decoder, const VANativeVRPacket 
             if (waitErr == ETIMEDOUT) {
                 waitTimeouts++;
                 pthread_mutex_unlock(&decoder->vtLock);
-                if (waitTimeouts == 1) {
-                    VTDecompressionSessionFinishDelayedFrames(decoder->vtSession);
-                } else {
-                    VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
-                }
+                OSStatus waitStatus = waitTimeouts == 1
+                    ? VTDecompressionSessionFinishDelayedFrames(decoder->vtSession)
+                    : VTDecompressionSessionWaitForAsynchronousFrames(decoder->vtSession);
+                if (waitStatus != noErr) return VAHandleDirectVTError(decoder, waitStatus);
                 pthread_mutex_lock(&decoder->vtLock);
                 if (waitTimeouts >= 2) {
-                    if (decoder->vtInFlight > 0) decoder->vtInFlight = 0;
+                    if (decoder->vtInFlight > 0) {
+                        memset(decoder->vtMetaRing, 0, sizeof(decoder->vtMetaRing));
+                        decoder->vtInFlight = 0;
+                    }
                     break;
                 }
             }
@@ -809,8 +833,10 @@ int32_t VANativeVRSendPacket(VANativeVRDecoder *decoder, const VANativeVRPacket 
             return 0;
         }
         uint64_t epoch = decoder->vtEpoch;
-        uint32_t slot = decoder->vtMetaSeq & (VA_VT_META_CAP - 1);
-        decoder->vtMetaSeq++;
+        uint32_t slot;
+        do {
+            slot = decoder->vtMetaSeq++ & (VA_VT_META_CAP - 1);
+        } while (decoder->vtMetaRing[slot].inFlight);
         decoder->vtMetaRing[slot] = (VAVTFrameMeta){
             .epoch = epoch,
             .pts = pktPTS,
@@ -903,7 +929,8 @@ CVPixelBufferRef VANativeVRReceiveVideo(VANativeVRDecoder *decoder, VANativeVRVi
             *result = VAHandleDirectVTError(decoder, err);
             return NULL;
         }
-        int threshold = decoder->vtDraining ? 1 : (decoder->vtReorderDepth + 1);
+        int threshold = decoder->vtDraining || decoder->vtSkipNonRef || !decoder->vtObservedReorder
+            ? 1 : decoder->vtReorderDepth + 1;
         if (decoder->vtCount < threshold) {
             pthread_mutex_unlock(&decoder->vtLock);
             *result = 0;
@@ -920,6 +947,9 @@ CVPixelBufferRef VANativeVRReceiveVideo(VANativeVRDecoder *decoder, VANativeVRVi
         *info = decoder->vtBaseInfo;
         info->pts = out.pts;
         info->duration = out.duration;
+        OSType pixelFormat = CVPixelBufferGetPixelFormatType(out.buffer);
+        info->fullRange = pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
         VAFillVTColorInfo(info, out.buffer, decoder->vtHasContainerPrimaries, decoder->vtHasContainerMatrix);
         if (info->transfer != 1) info->peakNits = 0;
         *result = 1;

@@ -33,7 +33,7 @@ final class AVPlaybackEngine: PlaybackEngine {
 
     func setRate(_ rate: Float) {
         player.defaultRate = rate
-        if player.timeControlStatus == .playing { player.rate = rate }
+        if player.timeControlStatus != .paused { player.rate = rate }
     }
 }
 

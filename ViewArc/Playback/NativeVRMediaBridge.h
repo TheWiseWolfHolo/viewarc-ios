@@ -76,6 +76,7 @@ void VANativeVRFreeDecoder(VANativeVRDecoder * _Nonnull decoder);
 void VANativeVRFlushDecoder(VANativeVRDecoder * _Nonnull decoder, double startTime);
 void VANativeVRSetSkipNonReference(VANativeVRDecoder * _Nonnull decoder, bool skip);
 bool VANativeVRVideoErrorCanReopen(int32_t code);
+bool VANativeVRAudioErrorIsInvalidData(int32_t code);
 int32_t VANativeVRSendPacket(VANativeVRDecoder * _Nonnull decoder, const VANativeVRPacket * _Nullable packet);
 CVPixelBufferRef _Nullable VANativeVRReceiveVideo(VANativeVRDecoder * _Nonnull decoder,
     VANativeVRVideoInfo * _Nonnull info, int32_t * _Nonnull result) CF_RETURNS_RETAINED;

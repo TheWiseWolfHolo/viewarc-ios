@@ -96,12 +96,17 @@ final class BoundedHTTPReader: NSObject, URLSessionDataDelegate, @unchecked Send
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        cancellationLock.withLock { self.task = nil }
+        let wasCancelled = cancellationLock.withLock {
+            self.task = nil
+            return cancelled
+        }
         defer {
             continuation = nil
             session.finishTasksAndInvalidate()
         }
-        if let failure {
+        if wasCancelled, (error as? URLError)?.code == .cancelled {
+            continuation?.resume(throwing: CancellationError())
+        } else if let failure {
             continuation?.resume(throwing: failure)
         } else if let error, !ignoredBody {
             continuation?.resume(throwing: error)

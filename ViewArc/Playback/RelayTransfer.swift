@@ -150,7 +150,6 @@ final class RelayTransfer: @unchecked Sendable {
                 self.cancel()
                 return
             }
-            if complete { self.cancel(); return }
             if let data { self.headerBytes.append(data) }
             if self.headerBytes.count > 16 * 1024 { self.rejectLocal(431); return }
             if let end = self.headerBytes.range(of: Data([13, 10, 13, 10])) {
@@ -160,7 +159,9 @@ final class RelayTransfer: @unchecked Sendable {
                     return
                 }
                 self.headerBytes.removeAll()
-                self.handleRequest(text)
+                self.handleRequest(text, inputComplete: complete)
+            } else if complete {
+                self.cancel()
             } else {
                 self.receiveHeader()
             }
@@ -180,7 +181,7 @@ final class RelayTransfer: @unchecked Sendable {
         }
     }
 
-    private func handleRequest(_ raw: String) {
+    private func handleRequest(_ raw: String, inputComplete: Bool) {
         guard canStartRequest() else { cancel(); return }
         var lines = raw.components(separatedBy: "\r\n")
         let first = lines.removeFirst().split(separator: " ")
@@ -234,7 +235,7 @@ final class RelayTransfer: @unchecked Sendable {
             if allowsExternalRedirect { recordDirectRequest(request) }
             task = upstream.start(request, for: self)
         }
-        watchClientInput()
+        if !inputComplete { watchClientInput() }
     }
 
     private var requestedRange: String? { sentHeader ? resume?.range : byteRange }
@@ -345,7 +346,8 @@ final class RelayTransfer: @unchecked Sendable {
         }
         if isPlaylist, stage != .subtitle { stage = .playlist }
         if sentHeader, let resume {
-            guard endpoint(for: url) == resumeEndpoint,
+            guard let endpoint = endpoint(for: url), let resumeEndpoint,
+                  endpoint == resumeEndpoint || (usesAnonymousSession && RelayByteCache.matchesExceptForHost(resumeEndpoint, endpoint)),
                   !isPlaylist, RelayPlaybackFailure.UnexpectedContent(mime: mime) == nil,
                   resume.accepts(status: response.statusCode, contentRange: response.value(forHTTPHeaderField: "Content-Range"),
                                  contentLength: response.value(forHTTPHeaderField: "Content-Length"),

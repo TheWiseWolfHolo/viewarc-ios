@@ -139,9 +139,10 @@ final class NativeVRGeneration: @unchecked Sendable {
 
     func metrics() -> Progress { lock.withLock { progress } }
 
-    func addCue(start: Double, end: Double, text: String, playhead: Double) {
+    func addCue(start: Double, end: Double, text: String, playhead: Double, subtitleDelay: Double) {
         lock.withLock {
-            cues.removeAll { $0.end < playhead - 3 }
+            let cutoff = playhead - 3 - max(0, subtitleDelay)
+            cues.removeAll { $0.end < cutoff }
             if cues.count == 256 { cues.remove(at: cues.startIndex) }
             cues.append(Cue(start: start, end: end, text: text))
         }
@@ -168,6 +169,8 @@ final class NativeVRWorker: @unchecked Sendable {
     private var pressure = false
     private var closed = false
     private var triedVideoRecovery = false
+    private var audioDelay = 0.0
+    private var subtitleDelay = 0.0
 
     init?(request: NativeVRRequest) {
         guard let session = VANativeVRCreate() else { return nil }
@@ -185,20 +188,25 @@ final class NativeVRWorker: @unchecked Sendable {
         condition.withLock { (media, current, failure) }
     }
 
-    func change(force: Bool = false, _ update: (inout NativeVRRequest) -> Void) {
+    @discardableResult
+    func change(force: Bool = false, _ update: (inout NativeVRRequest) -> Void) -> Bool {
         condition.withLock {
-            guard !closed, failure == nil else { return }
+            guard !closed, failure == nil else { return false }
             let previous = requested
             update(&requested)
-            guard force || requested != previous else { return }
+            guard force || requested != previous else { return false }
             if !requested.videoEnabled || !previous.videoEnabled { triedVideoRecovery = false }
             requested.serial &+= 1
             if media != nil { VANativeVRInterrupt(session, requested.serial) }
             current?.cancel()
             current = nil
             condition.broadcast()
+            return true
         }
     }
+
+    func setAudioDelay(_ delay: Double) { condition.withLock { audioDelay = delay } }
+    func setSubtitleDelay(_ delay: Double) { condition.withLock { subtitleDelay = delay } }
 
     func close() {
         condition.withLock {
@@ -410,7 +418,8 @@ final class NativeVRWorker: @unchecked Sendable {
             case videoIndex: queue = request.videoEnabled ? generation.videoPackets : nil
             case request.audioIndex:
                 if !generation.isStartPositionResolved
-                    && (generation.audioPackets.bufferedDuration >= 1.5 || generation.audioPackets.bufferedCost >= 6 * 1_024 * 1_024) {
+                    && (generation.audioPackets.bufferedDuration >= 12.0 || generation.audioPackets.bufferedCost >= 6 * 1_024 * 1_024
+                        || generation.videoPackets.isBackpressured) {
                     _ = prepareClockOnce(request.position)
                 }
                 queue = generation.audioPackets
@@ -427,7 +436,8 @@ final class NativeVRWorker: @unchecked Sendable {
                     let plain = Self.subtitleOverrides.stringByReplacingMatches(in: text, range: range, withTemplate: "")
                         .replacingOccurrences(of: "\\N", with: "\n").replacingOccurrences(of: "\\n", with: "\n")
                         .replacingOccurrences(of: "\\h", with: " ")
-                    generation.addCue(start: start, end: end, text: plain, playhead: clock.mediaTime)
+                    let delay = condition.withLock { subtitleDelay }
+                    generation.addCue(start: start, end: end, text: plain, playhead: clock.mediaTime, subtitleDelay: delay)
                 }
             }
         }
@@ -482,7 +492,7 @@ final class NativeVRWorker: @unchecked Sendable {
                     continue
                 }
                 if sentTargetFrame && clock.isRunning && generation.metrics().clockPrepared {
-                    let clockNow = clock.mediaTime
+                    let clockNow = clock.mediaTime + condition.withLock { audioDelay }
                     if clockNow.isFinite {
                         let lag = clockNow - (timing.pts + timing.duration)
                         let action = syncPolicy.evaluate(lag: lag, canJumpToKeyframe: true)
@@ -515,8 +525,13 @@ final class NativeVRWorker: @unchecked Sendable {
                 let frame = NativeVRDecodedFrame(pixelBuffer: pixelBuffer, timing: timing,
                                                  serial: request.serial, isSeekPreview: !sentTargetFrame)
                 firstFrame = false
-                sentTargetFrame = true
                 guard generation.enqueue(frame, reachesTarget: true) else { return }
+                if !sentTargetFrame {
+                    sentTargetFrame = true
+                    condition.withLock {
+                        if requested.serial == request.serial { triedVideoRecovery = false }
+                    }
+                }
             }
             if status < 0 {
                 if !recoverVideo(status, serial: request.serial, position: clock.mediaTime) { fail(status, serial: request.serial) }
@@ -538,16 +553,16 @@ final class NativeVRWorker: @unchecked Sendable {
             clock.sourceChanged(serial: request.serial)
         }
         guard let effectiveStart = generation.waitForStartPosition() else { return }
+        var invalidPackets = 0
         while isCurrent(request.serial) {
             let packet = generation.audioPackets.pop()
             guard isCurrent(request.serial) else { return }
-            let sent = VANativeVRSendPacket(decoder, packet?.pointer)
-            if sent < 0 { fail(sent, serial: request.serial); return }
-            while true {
+            var status = VANativeVRSendPacket(decoder, packet?.pointer)
+            while status >= 0 {
                 var pts = 0.0
                 var pcm: UnsafePointer<Float>?
                 let count = VANativeVRReceiveAudio(decoder, &pcm, &pts)
-                if count < 0 { fail(count, serial: request.serial); return }
+                status = count
                 guard count > 0, let pcm else { break }
                 guard pts.isFinite else { continue }
                 let sampleRate = 48_000.0
@@ -561,6 +576,15 @@ final class NativeVRWorker: @unchecked Sendable {
                 guard generation.pcm.push(chunk, cost: samples, duration: Double(samples) / sampleRate) else { return }
                 generation.recordAudioEnd(end)
                 clock.sourceChanged(serial: request.serial)
+            }
+            if status < 0 {
+                invalidPackets += 1
+                guard VANativeVRAudioErrorIsInvalidData(status), invalidPackets <= 16 else {
+                    fail(status, serial: request.serial)
+                    return
+                }
+            } else {
+                invalidPackets = 0
             }
             if packet == nil { return }
         }
@@ -593,6 +617,7 @@ final class NativeVRPlayback: PlaybackEngine {
     private var clockRate: Float = 0
     private var clockReady = false
     private var clockAllowsVideoPreroll = false
+    private var audioDelay = 0.0
     private var subtitleDelay = 0.0
     private var pendingPosition: Double
     private var bufferGate = NativeVRBufferGate()
@@ -641,27 +666,52 @@ final class NativeVRPlayback: PlaybackEngine {
     }
     func setVolume(_ value: Float) { clock.setVolume(value) }
     func setSpeechEnhancement(_ enabled: Bool) { clock.setSpeechEnhancement(enabled) }
-    func setSubtitleDelay(_ delay: Double) { subtitleDelay = delay.isFinite ? delay : 0 }
+    func setAudioDelay(_ delay: Double) {
+        audioDelay = delay.isFinite ? delay : 0
+        worker.setAudioDelay(audioDelay)
+    }
+
+    func setSubtitleDelay(_ delay: Double) {
+        subtitleDelay = delay.isFinite ? delay : 0
+        worker.setSubtitleDelay(subtitleDelay)
+    }
     func constrainMemory() { worker.constrainMemory() }
 
     func setVideoEnabled(_ enabled: Bool) {
-        let current = currentTime
-        worker.change {
+        let position = currentTime
+        let changed = worker.change {
             guard $0.videoEnabled != enabled else { return }
-            $0.position = current
+            $0.position = position
             $0.videoEnabled = enabled
             $0.alignToKeyframe = false
         }
+        if changed { prepareForPositionChange(to: position) }
     }
 
-    func seek(to position: Double) {
+    func reopenVideoIfNeeded() {
+        let position = currentTime
+        let changed = worker.change(force: true) {
+            $0.position = position
+            $0.videoEnabled = true
+            $0.reopenVideo = true
+            $0.alignToKeyframe = false
+        }
+        if changed { prepareForPositionChange(to: position) }
+    }
+
+    private func prepareForPositionChange(to position: Double) {
         pendingPosition = position
         bufferGate = NativeVRBufferGate()
         clockReady = false
         if let clockRequest {
             clockRate = 0
             clock.play(rate: 0, serial: clockRequest)
+            self.clockRequest = nil
         }
+    }
+
+    func seek(to position: Double) {
+        prepareForPositionChange(to: position)
         worker.change(force: true) {
             $0.position = position
             $0.alignToKeyframe = true
@@ -670,22 +720,24 @@ final class NativeVRPlayback: PlaybackEngine {
 
     func selectAudio(_ index: Int32) {
         let position = currentTime
-        worker.change {
+        let changed = worker.change {
             guard $0.audioIndex != index else { return }
             $0.position = position
             $0.audioIndex = index
             $0.alignToKeyframe = false
         }
+        if changed { prepareForPositionChange(to: position) }
     }
 
     func selectSubtitle(_ index: Int32?) {
         let position = currentTime
-        worker.change {
+        let changed = worker.change {
             guard $0.subtitleIndex != (index ?? -1) else { return }
             $0.position = position
             $0.subtitleIndex = index ?? -1
             $0.alignToKeyframe = false
         }
+        if changed { prepareForPositionChange(to: position) }
     }
 
     func close() {
@@ -722,7 +774,7 @@ final class NativeVRPlayback: PlaybackEngine {
         let videoReady = !hasVideo || progress.targetVideoReady || audioLeading
         let audioReady = !hasAudio || videoLeading || progress.audioEnd >= startPosition + 0.08 || generation.pcm.isDrained
         bufferGate.update(hasAudio: hasAudio, videoLeading: videoLeading, audioDrained: generation.pcm.isDrained,
-                          audioEnd: progress.audioEnd, head: head)
+                          audioEnd: progress.audioEnd, head: head, rate: rate)
         let ready = bufferGate.ready(clockPrepared: progress.clockPrepared, videoReady: videoReady, audioReady: audioReady)
         clockReady = ready
         let nextRate = !paused && ready ? rate : 0
@@ -737,9 +789,11 @@ final class NativeVRPlayback: PlaybackEngine {
         let buffered = hasAudio && hasVideo ? min(videoEnd, audioEnd) : hasVideo ? videoEnd : audioEnd
         let drained = (!hasVideo || generation.frames.isDrained) && (!hasAudio || generation.pcm.isDrained)
         let end = max(progress.videoEnd, progress.audioEnd)
+        let videoEnded = !hasVideo || head + audioDelay >= progress.videoEnd - 0.018
+        let audioEnded = !hasAudio || head >= progress.audioEnd - 0.018
         return Snapshot(media: media, request: request, position: head, bufferedPosition: max(head, buffered), ready: ready,
             hasVideoFrame: progress.firstVideo,
-            ended: progress.clockPrepared && drained && head >= end - 0.018
+            ended: progress.clockPrepared && drained && videoEnded && audioEnded
                 && (progress.videoExhaustedAtSeek || progress.firstVideo || end > startPosition),
             subtitle: generation.subtitle(at: head - subtitleDelay),
             droppedFrames: progress.droppedFrames, hdr: progress.hdr || media?.info.hdr == true, failure: failure)
@@ -781,13 +835,14 @@ struct NativeVRBufferGate {
         return true
     }
 
-    mutating func update(hasAudio: Bool, videoLeading: Bool, audioDrained: Bool, audioEnd: Double, head: Double) {
+    mutating func update(hasAudio: Bool, videoLeading: Bool, audioDrained: Bool, audioEnd: Double, head: Double, rate: Float) {
+        let scale = Double(max(1, rate))
         if !hasAudio || videoLeading || audioDrained {
             audioRebuffering = false
         } else if audioRebuffering {
-            audioRebuffering = audioEnd < head + 0.35
+            audioRebuffering = audioEnd < head + 0.35 * scale
         } else {
-            audioRebuffering = audioEnd < head + 0.03
+            audioRebuffering = audioEnd < head + 0.03 * scale
         }
     }
 }

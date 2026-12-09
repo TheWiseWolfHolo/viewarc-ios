@@ -57,7 +57,7 @@ final class NativeVRAudioClock: @unchecked Sendable {
     func mediaTime(forHostTime target: CFTimeInterval, audioDelay: Double) -> Double {
         let hostTime = CMTime(seconds: target, preferredTimescale: 1_000_000_000)
         let mediaTime = CMSyncConvertTime(hostTime, from: CMClockGetHostTimeClock(), to: synchronizer.timebase).seconds
-        return mediaTime - audioDelay
+        return mediaTime + audioDelay
     }
 
     func prepare(serial: UInt64, position: Double, source: NativeVRQueue<NativeVRPCM>?,
@@ -86,8 +86,9 @@ final class NativeVRAudioClock: @unchecked Sendable {
         queue.async {
             guard serial == self.serial, !self.closed, let source = self.source, !self.isRequesting else { return }
             let ahead = (self.submitted.last?.end ?? self.startTime) - self.mediaTime
+            let scale = Double(max(1, self.requestedRate))
             // Re-arm in batches while the renderer has enough audio to cover the wait.
-            if self.runningRate == 0 || source.isFinished || ahead < 0.12 || source.bufferedDuration >= 0.10 {
+            if self.runningRate == 0 || source.isFinished || ahead < 0.12 * scale || source.bufferedDuration >= 0.10 {
                 self.arm()
             }
         }
@@ -179,7 +180,10 @@ final class NativeVRAudioClock: @unchecked Sendable {
             if next > 0 {
                 prerolled = true
                 let algorithm: AVAudioTimePitchAlgorithm = abs(next - 1) < 0.001 ? .lowQualityZeroLatency : .timeDomain
-                if renderer.audioTimePitchAlgorithm != algorithm { renderer.audioTimePitchAlgorithm = algorithm }
+                if renderer.audioTimePitchAlgorithm != algorithm {
+                    if synchronizer.rate != 0 { synchronizer.rate = 0 }
+                    renderer.audioTimePitchAlgorithm = algorithm
+                }
             }
             runningRate = next
             synchronizer.rate = next

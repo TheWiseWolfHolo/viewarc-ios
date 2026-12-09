@@ -15,18 +15,13 @@ final class MediaRelay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.viewarc.media-relay", qos: .userInitiated)
     private let authorization: PlaybackAuthorization
     private let mode: PlaybackMode
-    private var captureCache: RelayByteCache?
-    var audioLookaheadCache: RelayByteCache? { queue.sync { captureCache } }
+    private let captureCache: RelayByteCache?
+    var audioLookaheadCache: RelayByteCache? { queue.sync { closed ? nil : captureCache } }
 
     func setByteCaptureEnabled(_ enabled: Bool) {
         queue.sync {
-            guard mode == .directPlay, !closed else { return }
-            if enabled {
-                if captureCache == nil { captureCache = RelayByteCache() }
-            } else if let cache = captureCache {
-                captureCache = nil
-                cache.close()
-            }
+            guard !closed else { return }
+            captureCache?.setWindowCaptureEnabled(enabled)
         }
     }
     private let allowsExternalMediaRedirects: Bool
@@ -62,6 +57,7 @@ final class MediaRelay: @unchecked Sendable {
          onFailure: @escaping @Sendable (RelayPlaybackFailure) -> Void) {
         self.authorization = authorization
         self.mode = mode
+        captureCache = mode == .directPlay ? RelayByteCache() : nil
         self.allowsExternalMediaRedirects = allowsExternalMediaRedirects
         self.onFailure = onFailure
     }
@@ -204,7 +200,6 @@ final class MediaRelay: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         captureCache?.close()
-        captureCache = nil
         unbind()
         completeBind(.failure(CancellationError()))
         upstream?.close()

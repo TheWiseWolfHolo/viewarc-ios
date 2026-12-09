@@ -112,7 +112,7 @@ final class RelayByteCache: @unchecked Sendable {
     }
 
     private static let pageSize: Int64 = 64 * 1024
-    private static let pinnedSize: Int64 = 8 * 1024 * 1024
+    private static let pinnedSize: Int64 = 2 * 1024 * 1024
     private static let defaultWindow = 80 * 1024 * 1024
     private static let smallerWindow = 32 * 1024 * 1024
     private static let trimMargin = 4 * 1024 * 1024
@@ -120,6 +120,7 @@ final class RelayByteCache: @unchecked Sendable {
     private static let httpDateParser: DateFormatter = {
         let parser = DateFormatter()
         parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.calendar = Calendar(identifier: .gregorian)
         parser.timeZone = TimeZone(secondsFromGMT: 0)
         parser.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
         return parser
@@ -130,12 +131,25 @@ final class RelayByteCache: @unchecked Sendable {
     private var representation: Representation?
     private var pages: [Int64: Page] = [:]
     private var windowBytes = 0
+    private var windowCaptureEnabled = false
     private var windowBudget = RelayByteCache.defaultWindow
     private var sequence: UInt64 = 0
     private var writers: [UUID: WriteRange] = [:]
     private var readers: [UUID: ReadPosition] = [:]
     private var failure: Failure?
     private var closed = false
+
+    func setWindowCaptureEnabled(_ enabled: Bool) {
+        condition.withLock {
+            guard !closed, windowCaptureEnabled != enabled else { return }
+            windowCaptureEnabled = enabled
+            if !enabled, let representation {
+                pages = pages.filter { isPinned($0.key, total: representation.length) }
+                windowBytes = 0
+            }
+            condition.broadcast()
+        }
+    }
 
     func makeReader() -> Reader {
         let id = UUID()
@@ -229,13 +243,18 @@ final class RelayByteCache: @unchecked Sendable {
             let size = Int(min(Self.pageSize, total - start))
             let offset = Int(position - start)
             let count = min(size - offset, Int(range.upperBound - position))
+            let pinned = isPinned(start, total: total)
+            guard pinned || windowCaptureEnabled else {
+                position += Int64(count)
+                continue
+            }
             let page: Page
             if let stored = pages[start] {
                 page = stored
             } else {
                 page = Page(size: size)
                 pages[start] = page
-                if !isPinned(start, total: total) { windowBytes += size }
+                if !pinned { windowBytes += size }
             }
             guard page.write(source.advanced(by: Int(position - first)), at: offset, count: count) else { return false }
             sequence &+= 1
@@ -340,7 +359,7 @@ final class RelayByteCache: @unchecked Sendable {
         return (pages + (offset % pageSize == 0 ? 0 : 1)) * pageSize
     }
 
-    private static func matchesExceptForHost(_ original: URL, _ endpoint: URL) -> Bool {
+    static func matchesExceptForHost(_ original: URL, _ endpoint: URL) -> Bool {
         guard let host = original.host, host != endpoint.host,
               var candidate = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return false }
         candidate.host = host

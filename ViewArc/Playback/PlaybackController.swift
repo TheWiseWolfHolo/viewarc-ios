@@ -120,7 +120,10 @@ final class PlaybackController {
     var displayedSubtitleIsItalic: Bool { aiTranslation.caption == nil && subtitles.currentCueIsItalic }
     @ObservationIgnored private var translationGain: Float = 1
     var audioDelay: Double = 0 {
-        didSet { if audioDelay.isFinite { mpvPlayback?.setProperty("audio-delay", String(audioDelay)) } }
+        didSet {
+            directMetalPlayback?.setAudioDelay(audioDelay)
+            if audioDelay.isFinite { mpvPlayback?.setProperty("audio-delay", String(audioDelay)) }
+        }
     }
     var speechEnhancement = false {
         didSet {
@@ -151,7 +154,7 @@ final class PlaybackController {
         }
     }
     var supportsAudioAdjustments: Bool { isExternalPlayback || hasDirectMetalPlayback }
-    var allowsNativeVideoSurface: Bool { !backgroundAudioEnabled || scenePhase == .active || isPictureInPictureActive }
+    var allowsNativeVideoSurface: Bool { !backgroundAudioEnabled || scenePhase != .background || isPictureInPictureActive }
     var vrSettings = VRSettings() {
         didSet {
             if vrSettings.usesMetal != oldValue.usesMetal { synchronizeEngineForProjection() }
@@ -232,11 +235,13 @@ final class PlaybackController {
     @ObservationIgnored private var alternateOutput: PanoramaBuffer?
     @ObservationIgnored private var pendingResume: Double?
     private var seeking = false
+    @ObservationIgnored private var directSeekTarget: Double?
     @ObservationIgnored private var seekGeneration = 0
     @ObservationIgnored private var interruptedWhilePlaying = false
     @ObservationIgnored private var isAudioInterrupted = false
     private var scenePhase: ScenePhase = .active
     @ObservationIgnored private var resumeAfterInactive = false
+    @ObservationIgnored private var directVideoNeedsForegroundReopen = false
 
     private var allowsPlaybackInCurrentScene: Bool { scenePhase == .active || backgroundAudioEnabled || isPictureInPictureActive }
 
@@ -518,7 +523,7 @@ final class PlaybackController {
                 loadTrackGroups(from: item, generation: generation) { [weak self] in self?.initialPlayback(from: resume) }
             } else {
                 initialPlayback(from: resume)
-                loadTrackGroups(from: item, generation: generation)
+                if generation == transportGeneration { loadTrackGroups(from: item, generation: generation) }
             }
         case .failed:
             handleNativeFailure(item.error)
@@ -531,7 +536,10 @@ final class PlaybackController {
 
     private func initialPlayback(from resume: Double) {
         guard status == .loading || status == .buffering else { return }
+        let generation = transportGeneration
         status = .ready
+        synchronizeEngineForProjection()
+        guard generation == transportGeneration else { return }
         if resume > 0.1 {
             seekInternal(to: resume) { [weak self] in self?.activatePlayback() }
         } else {
@@ -564,7 +572,9 @@ final class PlaybackController {
         if isPictureInPictureActive {
             switch player.timeControlStatus {
             case .playing, .waitingToPlayAtSpecifiedRate: if !isPlaying { isPlaying = true }
-            case .paused: if isPlaying { isPlaying = false }
+            case .paused:
+                resumeAfterInactive = false
+                if isPlaying { isPlaying = false }
             @unknown default: break
             }
         }
@@ -647,7 +657,10 @@ final class PlaybackController {
         panoramaPresentation = .waiting
         directMetalPlayback = engine
         VRStateController.shared.directViewport = engine.viewport
-        engine.setVideoEnabled(scenePhase == .active || !backgroundAudioEnabled)
+        directVideoNeedsForegroundReopen = scenePhase == .background
+        let audioOnly = scenePhase == .background && backgroundAudioEnabled && !isPictureInPictureActive
+        engine.setVideoEnabled(!audioOnly)
+        engine.setAudioDelay(audioDelay)
         engine.setSpeechEnhancement(speechEnhancement)
         engine.setSubtitleDelay(subtitles.preferences.delaySeconds)
         applyOriginalVolume()
@@ -743,6 +756,8 @@ final class PlaybackController {
         }
         if seeking, snapshot.ready {
             seeking = false
+            if let target = directSeekTarget, abs(target - position) > 0.25 { aiTranslation.seek(to: position) }
+            directSeekTarget = nil
             DiagnosticsRecorder.shared.record(.seekCompleted)
             let complete = finishDirectSeek
             finishDirectSeek = nil
@@ -778,6 +793,8 @@ final class PlaybackController {
         directCanSeek = false
         directTracks = []
         directRequest = nil
+        directSeekTarget = nil
+        directVideoNeedsForegroundReopen = false
         finishDirectSeek = nil
         directDroppedFrames = 0
         directVideoFPS = 0
@@ -900,9 +917,9 @@ final class PlaybackController {
             mpvSeekDeadline?.cancel()
             mpvSeekDeadline = nil
             if snapshot.seekCompleted { DiagnosticsRecorder.shared.record(.seekCompleted) }
-            let target = mpvSeekTarget
+            let hadSeek = mpvSeekTarget != nil
             mpvSeekTarget = nil
-            if let target, abs(target - position) > 0.25 { aiTranslation.seek(to: position) }
+            if hadSeek { aiTranslation.seek(to: position) }
             if let relay { captureRelayEvidence(from: relay) }
         }
         if isSeekingMPV != seeking { isSeekingMPV = seeking }
@@ -1110,6 +1127,7 @@ final class PlaybackController {
         if let directMetalPlayback {
             DiagnosticsRecorder.shared.record(.seekSubmitted)
             seeking = true
+            directSeekTarget = target
             position = target
             bufferedPosition = target
             subtitleText = ""
@@ -1131,7 +1149,6 @@ final class PlaybackController {
             mpvSeekTarget = target
             finishMPVSeek = then
             isSeekingMPV = true
-            aiTranslation.seek(to: target)
             monitorSeekDeadline(mpvPlayback, id: result.id)
             if let relay { captureRelayEvidence(from: relay) }
             return
@@ -1140,7 +1157,6 @@ final class PlaybackController {
         let revision = seekGeneration
         let transport = transportGeneration
         seeking = true
-        aiTranslation.seek(to: target)
         frameDeadline.reset()
         subtitleText = ""
         position = target
@@ -1151,7 +1167,7 @@ final class PlaybackController {
             Task { @MainActor in
                 guard let self, revision == self.seekGeneration, transport == self.transportGeneration else { return }
                 let actual = self.player.currentTime().seconds
-                if actual.isFinite, abs(target - actual) > 0.25 { self.aiTranslation.seek(to: actual) }
+                self.aiTranslation.seek(to: actual.isFinite ? actual : target)
                 self.seeking = false
                 self.updateTiming(actual)
                 self.synchronizeTranslationClock()
@@ -1283,17 +1299,17 @@ final class PlaybackController {
         switch phase {
         case .active:
             DiagnosticsRecorder.shared.record(.foreground)
-            let shouldResume = resumeAfterInactive
-            resumeAfterInactive = false
-            restoreRelayAfterForeground(shouldResume: shouldResume)
+            restoreRelayAfterForeground()
         case .inactive:
-            if prior == .active { resumeAfterInactive = isPlaying }
-            if suspension == .pause { pause() }
-            else { suspension.apply(to: activeEngine) }
+            if suspension == .pause {
+                if prior == .active, isPlaying { resumeAfterInactive = true }
+                pause()
+            }
         case .background:
             DiagnosticsRecorder.shared.record(.background)
-            if prior == .active { resumeAfterInactive = isPlaying }
+            if directMetalPlayback != nil { directVideoNeedsForegroundReopen = true }
             if suspension == .pause {
+                if isPlaying { resumeAfterInactive = true }
                 interruptedWhilePlaying = false
                 pause()
                 deactivateAudio()
@@ -1306,8 +1322,10 @@ final class PlaybackController {
         }
     }
 
-    private func restoreRelayAfterForeground(shouldResume: Bool) {
+    private func restoreRelayAfterForeground() {
         guard let relay, let previousURL = localMediaURL, status != .failed, status != .ended else {
+            let shouldResume = resumeAfterInactive
+            resumeAfterInactive = false
             if shouldResume { resume() }
             return
         }
@@ -1316,8 +1334,15 @@ final class PlaybackController {
             do {
                 let binding = try await relay.resumeListening()
                 guard let self, !Task.isCancelled, self.relay === relay, self.scenePhase == .active else { return }
+                let shouldResume = self.resumeAfterInactive
+                self.resumeAfterInactive = false
                 if binding.url == previousURL, !binding.reconnected {
-                    self.activeEngine.setVideoEnabled(true)
+                    if self.directVideoNeedsForegroundReopen, let playback = self.directMetalPlayback {
+                        self.directVideoNeedsForegroundReopen = false
+                        playback.reopenVideoIfNeeded()
+                    } else {
+                        self.activeEngine.setVideoEnabled(true)
+                    }
                     if shouldResume && !self.isPlaying { self.resume() }
                 } else {
                     self.reloadAfterRelayMoved(to: binding.url, shouldResume: shouldResume || self.isPlaying)
@@ -1943,6 +1968,8 @@ final class PlaybackController {
             try Task.checkCancellation()
             guard generation == transportGeneration else { return }
             subtitles.clearSidecar()
+            activeExternalSubtitleIndex = nil
+            requestedExternalSubtitleOnEngineChange = nil
             importedSidecarTitle = nil
             refreshLocalSidecarOption()
             explicitlyDisabledSubtitles = false

@@ -5,25 +5,47 @@ import XCTest
 @testable import ViewArc
 
 final class RelayByteCaptureTests: XCTestCase {
-    func testDirectPlayAllocatesOnlyWhileCaptureIsEnabled() throws {
+    func testDirectPlayRetainsMetadataAndTogglesCaptureForAnActiveWriter() throws {
         let server = try ServerAddress("https://media.example")
         let profile = AccountProfile(server: server, serverName: "Test", userID: "1", username: "testing")
         let account = try JellyfinAccount(profile: profile, keychainCredential: Data("fixture-token".utf8))
         let authorization = JellyfinClient().playbackAuthorization(for: account)
         let relay = MediaRelay(authorization: authorization, mode: .directPlay) { _ in }
-        XCTAssertNil(relay.audioLookaheadCache)
+        let cache = try XCTUnwrap(relay.audioLookaheadCache)
+        let reader = cache.makeReader()
+        let url = try XCTUnwrap(URL(string: "https://media.example/movie.mp4"))
+        let total: Int64 = 8 * 1024 * 1024
+        let firstWindowOffset = 2 * 1024 * 1024
+        let full = try XCTUnwrap(ProgressiveMediaRange.cacheCoverage(status: 200, requestedRange: nil,
+            contentRange: nil, contentLength: nil, expectedLength: total, contentEncoding: nil))
+        let writer = try XCTUnwrap(cache.beginResponse(full, endpoint: url, responseURL: url,
+            eTag: "\"movie\"", lastModified: nil, responseDate: nil, authenticated: true))
+        let tail = try coverage("\(total - 4)-\(total - 1)", total: total)
+        let tailWriter = try XCTUnwrap(cache.beginResponse(tail, endpoint: url, responseURL: url,
+            eTag: "\"movie\"", lastModified: nil, responseDate: nil, authenticated: true))
+        cache.append(Data(repeating: 1, count: firstWindowOffset + 4), to: writer)
+        cache.append(Data([5, 6, 7, 8]), to: tailWriter)
+        cache.endResponse(tailWriter)
+        XCTAssertEqual(reader.fileLength, total)
+        XCTAssertEqual(try reader.readCachedBytes(offset: 0, length: 4, waitUntilAvailable: false), Data(repeating: 1, count: 4))
+        XCTAssertEqual(try reader.readCachedBytes(offset: total - 4, length: 4, waitUntilAvailable: false), Data([5, 6, 7, 8]))
+        XCTAssertThrowsError(try reader.readCachedBytes(offset: Int64(firstWindowOffset), length: 4, waitUntilAvailable: false))
+
         relay.setByteCaptureEnabled(true)
-        let initial = try XCTUnwrap(relay.audioLookaheadCache)
-        let reader = initial.makeReader()
-        relay.setByteCaptureEnabled(true)
-        XCTAssertTrue(relay.audioLookaheadCache === initial)
+        XCTAssertTrue(relay.audioLookaheadCache === cache)
+        let activeOffset = Int64(firstWindowOffset + 4)
+        cache.append(Data([2, 3, 4, 5]), to: writer)
+        XCTAssertEqual(try reader.readCachedBytes(offset: activeOffset, length: 4, waitUntilAvailable: false), Data([2, 3, 4, 5]))
+        XCTAssertEqual(try reader.readCachedBytes(offset: 0, length: 4, waitUntilAvailable: false), Data(repeating: 1, count: 4))
+
         relay.setByteCaptureEnabled(false)
-        XCTAssertNil(relay.audioLookaheadCache)
-        XCTAssertThrowsError(try reader.readCachedBytes(offset: 0, length: 1, waitUntilAvailable: false)) {
-            XCTAssertTrue($0 is CancellationError)
-        }
+        XCTAssertThrowsError(try reader.readCachedBytes(offset: activeOffset, length: 4, waitUntilAvailable: false))
+        XCTAssertEqual(try reader.readCachedBytes(offset: 0, length: 4, waitUntilAvailable: false), Data(repeating: 1, count: 4))
+        XCTAssertEqual(try reader.readCachedBytes(offset: total - 4, length: 4, waitUntilAvailable: false), Data([5, 6, 7, 8]))
         relay.setByteCaptureEnabled(true)
-        XCTAssertFalse(relay.audioLookaheadCache === initial)
+        XCTAssertTrue(relay.audioLookaheadCache === cache)
+        XCTAssertThrowsError(try reader.readCachedBytes(offset: activeOffset, length: 4, waitUntilAvailable: false))
+        cache.endResponse(writer)
     }
 
     func testCDNHostRotationRequiresMatchingStrongValidatorAndTotal() throws {
@@ -60,7 +82,7 @@ final class RelayByteCaptureTests: XCTestCase {
         let total = Int64.max
         let tail = RelayByteCache.tailPinnedOffset(total: total)
         XCTAssertEqual(tail % page, 0)
-        XCTAssertEqual(total - tail, 8 * 1024 * 1024 - 1)
+        XCTAssertEqual(total - tail, 2 * 1024 * 1024 - 1)
         let finalRange = "\(total - 4)-\(total - 1)"
         let coverage = try coverage(finalRange, total: total)
         let url = try XCTUnwrap(URL(string: "https://cdn.example/large.mp4"))
