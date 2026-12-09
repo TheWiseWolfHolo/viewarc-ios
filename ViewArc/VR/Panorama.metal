@@ -47,12 +47,11 @@ struct ArcSample {
 
 constant float arcPi = 3.14159265358979323846;
 
-ArcView arcView(float2 position, float aspect, int eye, bool headset, bool eyeSwap, float3 optics) {
-    float2 screen = position * 2.0 - 1.0;
+ArcView arcView(float2 screen, float aspect, int eye, bool headset, bool eyeSwap, float3 optics) {
     bool visible = true;
     if (headset) {
-        eye = position.x < 0.5 ? 0 : 1;
-        screen.x = (position.x * 2.0 - float(eye)) * 2.0 - 1.0;
+        eye = screen.x < 0.0 ? 0 : 1;
+        screen.x = screen.x * 2.0 + (eye == 0 ? 1.0 : -1.0);
         screen.x -= eye == 0 ? optics.x : -optics.x;
         float r2 = dot(screen, screen);
         screen *= 1.0 + r2 * (optics.y + r2 * optics.z);
@@ -104,8 +103,8 @@ ArcSample arcCube(float3 ray, bool equiangular, float2 fullEyePixels) {
         padding = float2(2.0) / fullEyePixels;
     }
     float2 grid = float2(float(face % 3), float(face / 3));
-    float2 tile = float2((1.0 - padding.x * 2.0) / 3.0, 0.5 - padding.y * 2.0);
-    float2 lower = float2(padding.x + grid.x * tile.x, padding.y + grid.y * 0.5);
+    float2 tile = float2(1.0 / 3.0 - padding.x * 2.0, 0.5 - padding.y * 2.0);
+    float2 lower = float2(padding.x + grid.x / 3.0, padding.y + grid.y * 0.5);
     float2 upper = lower + tile;
     return ArcSample{lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, 1.0};
 }
@@ -191,12 +190,14 @@ struct PanoramaSample {
 
 static PanoramaSample panoramaSample(float2 screen, constant PanoramaUniforms &u) {
     uint flags = u.layout.w;
-    ArcView view = arcView(screen * 0.5 + 0.5, u.geometry.x, int(u.layout.z),
+    ArcView view = arcView(screen, u.geometry.x, int(u.layout.z),
                            (flags & 1u) != 0, (flags & 2u) != 0, u.optics.xyz);
     float2 source = u.geometry.zw;
-    float2 split = u.layout.x == 1 ? float2(0.5, 1.0) : u.layout.x == 2 ? float2(1.0, 0.5) : float2(1.0);
-    float2 eyeSize = max(float2(1.0), floor(source * split));
-    float2 origin = view.eye == 0 ? float2(0.0) : ceil(source * (float2(1.0) - split));
+    float2 eyeSize = u.eyeSize;
+    float2 origin = u.eyeOrigin;
+    if ((flags & 1u) != 0) {
+        origin = view.eye == 0 ? float2(0.0) : source - eyeSize;
+    }
     ArcSample mapped = arcMap(view, u.rotation, int(u.projection), int(u.appearance.x), u.geometry.y,
                               arcFlatAspect(source.x / source.y, int(u.layout.x), int(u.layout.y)),
                               (flags & 4u) != 0, (flags & 8u) != 0, eyeSize, u);
@@ -227,15 +228,16 @@ static float3 fromLinearSRGB(float3 linear) {
     return select(linear * 12.92, 1.055 * pow(linear, float3(1.0 / 2.4)) - 0.055, linear > 0.0031308);
 }
 
-static float3 fromPQ(float3 signal) {
+template <typename T>
+static T fromPQ(T signal) {
     // ST 2084 absolute luminance, in units of the HDR reference white (203 cd/m²).
     constexpr float m1 = 2610.0 / 16384.0;
     constexpr float m2 = 2523.0 / 32.0;
     constexpr float c1 = 3424.0 / 4096.0;
     constexpr float c2 = 2413.0 / 128.0;
     constexpr float c3 = 2392.0 / 128.0;
-    float3 p = pow(clamp(signal, 0.0, 1.0), float3(1.0 / m2));
-    return (10000.0 / 203.0) * pow(max(p - c1, float3(0.0)) / max(c2 - c3 * p, float3(0.000001)), float3(1.0 / m1));
+    T p = pow(clamp(signal, T(0.0), T(1.0)), T(1.0 / m2));
+    return (10000.0 / 203.0) * pow(max(p - c1, T(0.0)) / max(c2 - c3 * p, T(0.000001)), T(1.0 / m1));
 }
 
 static float3 fromHLG(float3 signal) {
@@ -305,7 +307,7 @@ static float3 toneMap(float3 color, uint primaries, float2 peaks) {
     float t3 = t2 * t;
     float mappedPQ = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * width
         + (3.0 * t2 - 2.0 * t3) * target;
-    float mapped = fromPQ(float3(mappedPQ * peaks.x)).x;
+    float mapped = fromPQ(mappedPQ * peaks.x);
     return color * (mapped / luminance);
 }
 

@@ -44,46 +44,57 @@ struct TranslationPCMFrame: Sendable {
 }
 
 struct TranslationPCMFramer: Sendable {
-    private var buffer = Data()
+    // Only an incomplete frame is held between calls.
+    private var tail = Data()
     private var nextTime: Double?
 
     mutating func append(_ data: Data, at position: Double) -> (discontinuous: Bool, priorTail: TranslationPCMFrame?, frames: [TranslationPCMFrame]) {
         guard position.isFinite, position >= 0, data.count >= 2 else { return (false, nil, []) }
         let evenCount = data.count & ~1
         let rate = Double(TranslationPCMFrame.bytesPerSecond)
-        let expected = nextTime.map { $0 + Double(buffer.count) / rate }
+        let expected = nextTime.map { $0 + Double(tail.count) / rate }
         let discontinuous = expected.map { abs(position - $0) > 0.001 } ?? false
         let priorTail: TranslationPCMFrame?
-        if discontinuous, let nextTime, !buffer.isEmpty {
-            priorTail = TranslationPCMFrame(data: buffer, start: nextTime)
+        if discontinuous, let nextTime, !tail.isEmpty {
+            priorTail = TranslationPCMFrame(data: tail, start: nextTime)
         } else {
             priorTail = nil
         }
         if nextTime == nil || discontinuous {
-            buffer.removeAll(keepingCapacity: true)
+            tail.removeAll(keepingCapacity: true)
             nextTime = position
         }
         guard var time = nextTime else { return (false, nil, []) }
-        buffer.append(data.prefix(evenCount))
         let size = TranslationPCMFrame.byteCount
-        let completeCount = buffer.count / size
+        var cursor = data.startIndex
+        let end = cursor + evenCount
         var frames: [TranslationPCMFrame] = []
-        frames.reserveCapacity(completeCount)
-        for index in 0..<completeCount {
-            let lower = index * size
-            let range = (buffer.startIndex + lower)..<(buffer.startIndex + lower + size)
-            frames.append(TranslationPCMFrame(data: buffer.subdata(in: range), start: time))
-            time = positionAfter(start: time, bytes: size)
+        frames.reserveCapacity((tail.count + evenCount) / size)
+        if !tail.isEmpty {
+            let tailEnd = cursor + min(size - tail.count, evenCount)
+            tail.append(data[cursor..<tailEnd])
+            cursor = tailEnd
+            if tail.count == size {
+                frames.append(TranslationPCMFrame(data: tail, start: time))
+                time = positionAfter(start: time, bytes: size)
+                tail = Data()
+            }
         }
-        if completeCount > 0 { buffer.removeFirst(completeCount * size) }
+        while end - cursor >= size {
+            let frameEnd = cursor + size
+            frames.append(TranslationPCMFrame(data: data.subdata(in: cursor..<frameEnd), start: time))
+            time = positionAfter(start: time, bytes: size)
+            cursor = frameEnd
+        }
+        if cursor < end { tail.append(data[cursor..<end]) }
         nextTime = time
         return (discontinuous, priorTail, frames)
     }
 
     mutating func finish() -> TranslationPCMFrame? {
         defer { self = TranslationPCMFramer() }
-        guard let nextTime, !buffer.isEmpty else { return nil }
-        return TranslationPCMFrame(data: buffer, start: nextTime)
+        guard let nextTime, !tail.isEmpty else { return nil }
+        return TranslationPCMFrame(data: tail, start: nextTime)
     }
 
     private func positionAfter(start: Double, bytes: Int) -> Double {
@@ -109,22 +120,24 @@ struct TranslationSpeechDetector: Sendable {
     mutating func analyze(_ frame: TranslationPCMFrame) -> TranslationFrameAnalysis {
         let count = frame.data.count / 2
         guard count > 0 else { return TranslationFrameAnalysis(energy: -100, isSpeech: false) }
-        var power = 0.0
+        var sumSquares: Int64 = 0
         var speechPower = 0.0
         var crossingCount = 0
+        let fullScale = 32_768.0
         frame.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             for index in stride(from: 0, to: count * 2, by: 2) {
-                let bits = UInt16(raw[index]) | (UInt16(raw[index + 1]) << 8)
-                let sample = Double(Int16(bitPattern: bits)) / 32_768
+                let pcm = Int64(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index, as: Int16.self)))
+                sumSquares += pcm * pcm
+                let sample = Double(pcm) / fullScale
                 if (sample > 0) != (priorSample > 0) { crossingCount += 1 }
                 priorSample = sample
-                power += sample * sample
                 lowBand += Self.lowerSmoothing * (sample - lowBand)
                 let high = sample - lowBand
                 speechBand += Self.upperSmoothing * (high - speechBand)
                 speechPower += speechBand * speechBand
             }
         }
+        let power = Double(sumSquares) / (fullScale * fullScale)
         let energy = 10 * log10(max(1e-10, power / Double(count)))
         let spectralRatio = speechPower / max(power, 1e-10)
         let zeroCrossing = Double(crossingCount) / Double(count)
@@ -156,8 +169,8 @@ public struct LocalSpeechVAD: Sendable {
     private let skipSilence: Bool
     private var framer = TranslationPCMFramer()
     private var detector = TranslationSpeechDetector()
-    private var lead: [ClassifiedFrame] = []
-    private var utterance: [ClassifiedFrame] = []
+    private var lead: ArraySlice<ClassifiedFrame> = []
+    private var utterance: ArraySlice<ClassifiedFrame> = []
     private var consecutiveSpeech = 0
     private var silentTail = 0
     private var shortFirst: Bool
@@ -194,7 +207,7 @@ public struct LocalSpeechVAD: Sendable {
         let frame = ClassifiedFrame(pcm: pcm, energy: analysis.energy, isSpeech: !skipSilence || analysis.isSpeech)
         if utterance.isEmpty {
             lead.append(frame)
-            if lead.count > 13 { lead.removeFirst() }
+            if lead.count > 13 { lead.discardPrefix(1) }
             consecutiveSpeech = frame.isSpeech ? consecutiveSpeech + 1 : 0
             guard consecutiveSpeech >= 3 else { return nil }
             utterance = lead
@@ -206,7 +219,7 @@ public struct LocalSpeechVAD: Sendable {
         utterance.append(frame)
         silentTail = frame.isSpeech ? 0 : silentTail + 1
         if silentTail >= 20 {
-            let precedingSilence = Array(utterance.suffix(10))
+            let precedingSilence = Array(utterance.suffix(10))[...]
             let segment = finishUtterance()
             lead = precedingSilence
             return segment
@@ -214,14 +227,14 @@ public struct LocalSpeechVAD: Sendable {
 
         let limit = shortFirst ? 150 : 325
         guard utterance.count >= limit else { return nil }
-        let candidateStart = max(0, limit - (shortFirst ? 24 : 45))
-        let candidateEnd = limit - 4
+        let candidateStart = utterance.startIndex + limit - (shortFirst ? 24 : 45)
+        let candidateEnd = utterance.startIndex + limit - 4
         let split = (candidateStart..<candidateEnd).min {
             utterance[$0].energy < utterance[$1].energy
-        }.map { $0 + 1 } ?? limit
+        }.map { $0 + 1 - utterance.startIndex } ?? limit
         let segment = Self.segment(utterance.prefix(split))
-        let retained = max(0, split - 13)
-        utterance.removeFirst(retained)
+        utterance.discardPrefix(split)
+        silentTail = min(silentTail, utterance.count)
         shortFirst = false
         return segment
     }
@@ -238,11 +251,19 @@ public struct LocalSpeechVAD: Sendable {
     }
 
     private static func segment(_ frames: ArraySlice<ClassifiedFrame>) -> LocalSpeechSegment? {
-        guard frames.filter(\.isSpeech).count >= 3, let first = frames.first, let last = frames.last else { return nil }
+        guard frames.lazy.filter(\.isSpeech).prefix(3).count == 3,
+              let first = frames.first, let last = frames.last else { return nil }
         var pcm = Data()
         pcm.reserveCapacity(frames.count * TranslationPCMFrame.byteCount)
         for frame in frames { pcm.append(frame.pcm.data) }
         return LocalSpeechSegment(pcm: pcm, startTime: first.pcm.start, endTime: last.pcm.end)
+    }
+}
+
+private extension ArraySlice {
+    mutating func discardPrefix(_ count: Int) {
+        self = dropFirst(count)
+        if startIndex >= self.count { self = Array(self)[...] }
     }
 }
 
@@ -260,7 +281,7 @@ struct LiveTranslationSpeechGate: Sendable {
     private let skipSilence: Bool
     private var framer = TranslationPCMFramer()
     private var detector = TranslationSpeechDetector()
-    private var leadingFrames: [TranslationPCMFrame] = []
+    private var leadingFrames: ArraySlice<TranslationPCMFrame> = []
     private var packet = Data()
     private var packetStart: Double?
     private var inSpeech = false
@@ -294,7 +315,7 @@ struct LiveTranslationSpeechGate: Sendable {
         let speech = !skipSilence || detector.analyze(frame).isSpeech
         if !inSpeech {
             leadingFrames.append(frame)
-            if leadingFrames.count > 13 { leadingFrames.removeFirst() }
+            if leadingFrames.count > 13 { leadingFrames.discardPrefix(1) }
             speechCount = speech ? speechCount + 1 : 0
             guard speechCount >= (skipSilence ? 3 : 1) else { return }
             inSpeech = true

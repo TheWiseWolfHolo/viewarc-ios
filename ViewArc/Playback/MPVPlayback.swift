@@ -1,7 +1,9 @@
+import AVFAudio
 import Dispatch
 import Foundation
 import Libmpv
 import QuartzCore
+import UIKit
 import ViewArcCore
 import ViewArcPlaybackCore
 
@@ -230,7 +232,8 @@ final class MPVPlayback {
         self.extendedDisplay = extendedDisplay
         self.wideDisplay = wideDisplay
         lastProjection = projection
-        let largerMemory = ProcessInfo.processInfo.physicalMemory >= 7 * 1024 * 1024 * 1024
+        let largerMemory = UIDevice.current.userInterfaceIdiom == .pad
+            && ProcessInfo.processInfo.physicalMemory >= 7 * 1024 * 1024 * 1024
         let allowsSoftwareDecode = (sourceWidth.map { $0 <= 3_840 } ?? false)
             && (sourceHeight.map { $0 <= 2_160 } ?? false)
         do {
@@ -246,6 +249,8 @@ final class MPVPlayback {
                 ("keepaspect", projectionEnabled ? "no" : "yes"), ("video-rotate", projectionEnabled ? "no" : "0"),
                 ("scale", "bilinear"), ("cscale", "bilinear"), ("dscale", "bilinear"), ("dither-depth", "no"),
                 ("deband", "no"), ("correct-downscaling", "no"), ("sigmoid-upscaling", "no"),
+                ("audio-buffer", "0.5"), ("audio-exclusive", "yes"),
+                ("audio-channels", AVAudioSession.sharedInstance().maximumOutputNumberOfChannels <= 2 ? "stereo" : "auto-safe"),
                 ("video-sync", "audio"), ("framedrop", "vo"),
                 // The measured display rate bounds paused redraws. Media playback uses the audio clock on ProMotion.
                 ("display-fps-override", String(displayFPS)), ("interpolation", "no"), ("swapchain-depth", "2"),
@@ -737,7 +742,10 @@ final class MPVPlayback {
         guard strings.allSatisfy({ $0 != nil }) else { return -1 }
         var argv: [UnsafePointer<CChar>?] = strings.map { $0.map { UnsafePointer($0) } }
         argv.append(nil)
-        return argv.withUnsafeMutableBufferPointer { mpv_command_async(handle, reply, $0.baseAddress!) }
+        return argv.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return -1 }
+            return mpv_command_async(handle, reply, base)
+        }
     }
 
     private static func check(_ code: Int32) throws {

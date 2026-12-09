@@ -9,7 +9,9 @@ public enum HLSPlaylist {
         allowVariant: (URL) -> Bool = { _ in true },
         map: (URL) throws -> URL
     ) throws -> Data {
-        guard let text = String(data: data, encoding: .utf8) else { throw InvalidPlaylist.encoding }
+        let utf8BOM: [UInt8] = [0xef, 0xbb, 0xbf]
+        let payload = data.starts(with: utf8BOM) ? data.dropFirst(utf8BOM.count) : data
+        guard let text = String(data: payload, encoding: .utf8) else { throw InvalidPlaylist.encoding }
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
         guard lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) == "#EXTM3U" else {
@@ -88,6 +90,8 @@ public enum HLSPlaylist {
             switch item.name.lowercased() {
             case "videocodec", "audiocodec": item.value?.lowercased() == "copy"
             case "allowvideostreamcopy", "allowaudiostreamcopy": item.value?.lowercased() == "true"
+            case "enableautostreamcopy": item.value?.lowercased() != "false"
+            case "alwaysburninsubtitlewhentranscoding": item.value?.lowercased() != "true"
             default: true
             }
         }

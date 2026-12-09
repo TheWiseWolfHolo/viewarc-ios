@@ -27,16 +27,7 @@ actor AITranslationKeychain {
             throw AITranslationConfigurationError.invalidKey
         }
         let query = attributes(for: slot, at: url)
-        let values: [String: Any] = [
-            kSecValueData as String: Data(trimmed.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let result = SecItemUpdate(query as CFDictionary, values as CFDictionary)
-        if result == errSecItemNotFound {
-            try check(SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil))
-        } else {
-            try check(result)
-        }
+        try check(KeychainStore.save(Data(trimmed.utf8), matching: query))
     }
 
     func remove(for slot: AITranslationPreferences.Slot, at url: URL) throws {

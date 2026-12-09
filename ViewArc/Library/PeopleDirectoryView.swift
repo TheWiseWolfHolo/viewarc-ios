@@ -7,6 +7,8 @@ struct PeopleDirectoryView: View {
     let model: AppModel
     let account: JellyfinAccount
     var initialLibrary: MediaItem?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var libraries: [MediaItem] = []
     @State private var selectedLibrary: MediaItem?
     @State private var text = ""
@@ -14,6 +16,7 @@ struct PeopleDirectoryView: View {
     @State private var sort: MediaSort = .nameAscending
     @State private var fromLetter: String?
     @State private var entries: [PersonEntry] = []
+    @State private var displayedEntries: [PersonEntry] = []
     @State private var knownEntries: [KnownScope: [PersonEntry]] = [:]
     @State private var knownFavorites: [String: MediaItem] = [:]
     @State private var loadedContext: Context?
@@ -25,6 +28,8 @@ struct PeopleDirectoryView: View {
     @State private var pagingSupport: Bool?
     @State private var consecutiveEmptyPages = 0
     @State private var activeIndex: String?
+    @State private var activeIndexY: CGFloat = 0
+    @State private var selectionFeedback = UISelectionFeedbackGenerator()
     @State private var favoritesRequest: (revision: Int, task: Task<Void, Error>)?
     @State private var loadedFavoritesRevision: Int?
 
@@ -41,15 +46,25 @@ struct PeopleDirectoryView: View {
                        fromLetter: mode != .favorites && term.isEmpty ? fromLetter : nil)
     }
 
-    private var currentEntries: [PersonEntry] {
-        guard loadedContext == context else { return [] }
+    private var showsAlphabet: Bool {
+        context.term.isEmpty && mode != .favorites && verticalSizeClass != .compact
+    }
+
+    private func refreshDisplayedEntries() {
+        guard loadedContext == context else {
+            displayedEntries = []
+            return
+        }
         let visible = entries.filter { entry in
             if mode == .favorites, !isFavorite(entry) { return false }
             if let fromLetter = context.fromLetter, entry.name.localizedStandardCompare(fromLetter) == .orderedAscending { return false }
             return true
         }
-        if sort == .random { return visible }
-        return visible.sorted { lhs, rhs in
+        if sort == .random {
+            displayedEntries = visible
+            return
+        }
+        displayedEntries = visible.sorted { lhs, rhs in
             let order = lhs.name.localizedStandardCompare(rhs.name)
             if order == .orderedSame { return lhs.id < rhs.id }
             return sort == .nameDescending ? order == .orderedDescending : order == .orderedAscending
@@ -64,7 +79,7 @@ struct PeopleDirectoryView: View {
                     Text("\(total) 人").font(.caption).foregroundStyle(ArcTheme.textSecondary)
                 }
                 grid
-                if !loading, loadedContext == context, offset == nil, currentEntries.isEmpty, error == nil {
+                if !loading, loadedContext == context, offset == nil, displayedEntries.isEmpty, error == nil {
                     ContentUnavailableView("没有匹配演员", systemImage: "person.2")
                 }
                 if let error {
@@ -85,16 +100,18 @@ struct PeopleDirectoryView: View {
                         }
                 }
             }
-            .padding(16).padding(.trailing, context.term.isEmpty && mode != .favorites ? 22 : 0)
+            .padding(ArcLayout.pageInset(regularWidth: ArcLayout.isRegularWidth(horizontalSizeClass)))
+            .padding(.trailing, showsAlphabet ? 24 : 0)
             .frame(maxWidth: 1080).frame(maxWidth: .infinity)
         }
-        .overlay(alignment: .trailing) { if context.term.isEmpty, mode != .favorites { alphabet } }
+        .overlay(alignment: .trailing) { if showsAlphabet { alphabet } }
         .background(ArcPalette.background)
         .navigationTitle(initialLibrary.map { "\($0.name) · 演员" } ?? "演员")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $text, prompt: "搜索演员")
         .onChange(of: text) { _, value in if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fromLetter = nil } }
         .onChange(of: mode) { _, value in if value == .favorites { fromLetter = nil } }
+        .onChange(of: model.favoritesRevision) { _, _ in refreshDisplayedEntries() }
         .toolbar {
             Menu {
                 Picker("排列", selection: $sort) {
@@ -109,7 +126,10 @@ struct PeopleDirectoryView: View {
         .task(id: context) { await reload(debounce: true) }
         .task { await loadLibraries() }
         .task(id: model.favoritesRevision) {
-            do { try await loadFavorites() }
+            do {
+                try await loadFavorites()
+                refreshDisplayedEntries()
+            }
             catch is CancellationError { return }
             catch { model.handle(error, account: account) }
         }
@@ -135,16 +155,22 @@ struct PeopleDirectoryView: View {
                         }
                     } label: {
                         Label(selectedLibrary?.name ?? "按媒体库", systemImage: "rectangle.stack")
-                            .font(.subheadline).frame(minHeight: 44)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(selectedLibrary == nil ? ArcTheme.textPrimary : ArcTheme.accent)
+                            .padding(.horizontal, 12).frame(minHeight: 34)
+                            .background(selectedLibrary == nil ? ArcTheme.surfacePill : ArcTheme.surfacePillSelected, in: Capsule())
+                            .overlay { Capsule().strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5) }
+                            .frame(minHeight: 44).contentShape(Rectangle())
                     }
                 }
-            }.scrollTargetLayout()
-        }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+            }
+        }.scrollIndicators(.hidden)
     }
 
     private var grid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 14)], spacing: 18) {
-            ForEach(currentEntries) { entry in
+        let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 116 : 96), spacing: 14)], spacing: 18) {
+            ForEach(displayedEntries) { entry in
                 NavigationLink(value: CatalogRoute.person(id: entry.id, name: entry.name, initial: entry.item, tag: entry.tag)) {
                     VStack(spacing: 6) {
                         PersonPortrait(model: model, account: account, personID: entry.id, name: entry.name, tag: entry.tag)
@@ -160,7 +186,7 @@ struct PeopleDirectoryView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .top)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ArcCardPressStyle())
                 .contextMenu {
                     let favorite = isFavorite(entry)
                     Button(favorite ? "取消收藏" : "收藏", systemImage: favorite ? "heart.slash" : "heart") {
@@ -178,42 +204,51 @@ struct PeopleDirectoryView: View {
             let height = rowHeight * CGFloat(letters.count)
             VStack(spacing: 0) {
                 ForEach(letters, id: \.self) { letter in
-                    Button(letter) { selectIndex(letter) }
+                    Text(letter)
                         .frame(maxWidth: .infinity).frame(height: rowHeight)
                         .foregroundStyle(letter == (fromLetter ?? "全") ? ArcTheme.accent : ArcTheme.textSecondary)
                         .accessibilityLabel(letter == "全" ? "所有首字母" : letter)
+                        .accessibilityAddTraits(.isButton)
                 }
             }
             .frame(height: height)
             .background(.thinMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false) }
             .contentShape(Rectangle())
-            .simultaneousGesture(DragGesture(minimumDistance: 0)
+            .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     guard rowHeight > 0 else { return }
+                    if activeIndex == nil { selectionFeedback.prepare() }
                     let index = min(letters.count - 1, max(0, Int(value.location.y / rowHeight)))
                     let letter = letters[index]
+                    activeIndexY = min(max(22, value.location.y), max(22, height - 22))
                     if activeIndex != letter {
                         activeIndex = letter
-                        UISelectionFeedbackGenerator().selectionChanged()
+                        selectionFeedback.selectionChanged()
+                        selectIndex(letter)
                     }
-                    selectIndex(letter)
                 }
                 .onEnded { _ in activeIndex = nil })
-            .overlay(alignment: .leading) {
+            .overlay(alignment: .topLeading) {
                 if let activeIndex {
                     Text(activeIndex).font(.title3.bold())
+                        .foregroundStyle(ArcTheme.accent)
                         .frame(width: 44, height: 44)
-                        .background(.regularMaterial, in: .rect(cornerRadius: 12))
-                        .offset(x: -51)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
+                                .strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
+                        }
+                        .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 2)
+                        .offset(x: -52, y: activeIndexY - 22)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
             .frame(maxHeight: .infinity)
         }
         .font(.system(size: 11, weight: .semibold, design: .monospaced))
-        .buttonStyle(.plain)
         .frame(width: 27)
-        .padding(.trailing, 3)
+        .padding(.trailing, 4)
         .padding(.vertical, 12)
     }
 
@@ -230,6 +265,7 @@ struct PeopleDirectoryView: View {
         loading = true
         error = nil
         entries = []
+        displayedEntries = []
         offset = 0
         total = nil
         consecutiveEmptyPages = 0
@@ -291,6 +327,7 @@ struct PeopleDirectoryView: View {
             }
             self.offset = response.next
             total = response.total
+            refreshDisplayedEntries()
         } catch is CancellationError {
             return
         } catch {
@@ -370,6 +407,7 @@ struct PeopleDirectoryView: View {
             try await model.updateUserData(.favorite, value: favorite, item: item, account: account)
             if favorite { knownFavorites[entry.id] = item }
             else { knownFavorites.removeValue(forKey: entry.id) }
+            refreshDisplayedEntries()
         } catch is CancellationError {
             return
         } catch {

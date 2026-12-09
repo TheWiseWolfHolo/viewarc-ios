@@ -72,9 +72,9 @@ public struct JellyfinClient: Sendable {
     }
 
     public func validateSession(for account: JellyfinAccount) async throws {
-        let identity: LoginUser = try await call(["Users", "Me"], server: account.profile.server, token: account.accessToken,
+        let identity: SessionUser = try await call(["Users", "Me"], server: account.profile.server, token: account.accessToken,
                                                   byteLimit: 256 * 1024, distinguishAuthorization: false)
-        guard identity.id == account.profile.userID else { throw JellyfinError.sessionExpired }
+        guard identity.matches(account.profile.userID) else { throw JellyfinError.sessionExpired }
     }
 
     public func libraries(for account: JellyfinAccount) async throws -> [MediaItem] {
@@ -167,14 +167,15 @@ public struct JellyfinClient: Sendable {
                                    method: String = "GET", byteLimit: Int = 2 * 1024 * 1024) async throws -> T {
         try await call(path, server: account.profile.server,
                        query: [.init(name: "userId", value: account.profile.userID)] + query,
-                       token: account.accessToken, method: method, byteLimit: byteLimit)
+                       token: account.accessToken, method: method, expectedUserID: account.profile.userID, byteLimit: byteLimit)
     }
 
     func call<T: Decodable>(_ path: [String], server: ServerAddress, query: [URLQueryItem] = [], token: String? = nil,
                             method: String = "GET", body: (any Encodable)? = nil, unauthorized: JellyfinError = .sessionExpired,
-                            byteLimit: Int = 2 * 1024 * 1024, distinguishAuthorization: Bool = true) async throws -> T {
+                            expectedUserID: String? = nil, byteLimit: Int = 2 * 1024 * 1024,
+                            distinguishAuthorization: Bool = true) async throws -> T {
         let request = try request(path, server: server, query: query, token: token, method: method, body: body)
-        let json = try await data(for: request, within: server, token: token, unauthorized: unauthorized,
+        let json = try await data(for: request, within: server, token: token, expectedUserID: expectedUserID, unauthorized: unauthorized,
                                   byteLimit: byteLimit, distinguishAuthorization: distinguishAuthorization)
         do {
             return try JSONDecoder().decode(T.self, from: json)
@@ -183,10 +184,12 @@ public struct JellyfinClient: Sendable {
         }
     }
 
-    func perform(_ path: [String], server: ServerAddress, query: [URLQueryItem] = [], token: String, method: String,
+    func perform(_ path: [String], account: JellyfinAccount, query: [URLQueryItem] = [], method: String,
                  body: (any Encodable)? = nil, byteLimit: Int = 64 * 1024) async throws {
-        let request = try request(path, server: server, query: query, token: token, method: method, body: body)
-        _ = try await data(for: request, within: server, token: token, byteLimit: byteLimit)
+        let server = account.profile.server
+        let request = try request(path, server: server, query: query, token: account.accessToken, method: method, body: body)
+        _ = try await data(for: request, within: server, token: account.accessToken,
+                           expectedUserID: account.profile.userID, byteLimit: byteLimit)
     }
 
     func request(_ path: [String], server: ServerAddress, query: [URLQueryItem] = [], token: String? = nil,
@@ -219,18 +222,20 @@ public struct JellyfinClient: Sendable {
     }
 
     func data(for request: URLRequest, within server: ServerAddress, token: String?,
-                      unauthorized: JellyfinError = .sessionExpired, byteLimit: Int,
+                      expectedUserID: String? = nil, unauthorized: JellyfinError = .sessionExpired, byteLimit: Int,
                       distinguishAuthorization: Bool = true) async throws -> Data {
         let result = try await transport.send(request, within: server, byteLimit: byteLimit)
         switch result.status {
         case 200..<300: return result.data
         case 401:
-            if distinguishAuthorization, let token {
+            if distinguishAuthorization, let token, let expectedUserID {
                 // Jellyfin also uses 401 when a valid user cannot view a folder. Probe the same server
                 // with the same credential to distinguish that case from actual expiry.
                 let probe = try self.request(["Users", "Me"], server: server, token: token)
                 let checked = try await transport.send(probe, within: server, byteLimit: 256 * 1024)
-                if (200..<300).contains(checked.status) { throw JellyfinError.forbidden }
+                if (200..<300).contains(checked.status),
+                   let identity = try? JSONDecoder().decode(SessionUser.self, from: checked.data),
+                   identity.matches(expectedUserID) { throw JellyfinError.forbidden }
                 if checked.status >= 500 { throw JellyfinError.unavailable }
             }
             throw unauthorized
@@ -239,6 +244,18 @@ public struct JellyfinClient: Sendable {
         case 500...599: throw JellyfinError.unavailable
         default: throw JellyfinError.httpStatus(result.status)
         }
+    }
+}
+
+private struct SessionUser: Decodable {
+    let id: String
+    enum CodingKeys: String, CodingKey { case id = "Id" }
+
+    func matches(_ expected: String) -> Bool {
+        guard !id.isEmpty, !expected.isEmpty else { return false }
+        if id.caseInsensitiveCompare(expected) == .orderedSame { return true }
+        guard let normalized = JellyfinUUID.normalized(id) else { return false }
+        return normalized == JellyfinUUID.normalized(expected)
     }
 }
 

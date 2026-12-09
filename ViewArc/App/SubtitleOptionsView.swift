@@ -15,13 +15,29 @@ struct SubtitleOptionsView: View {
                     Text(VRSubtitlePresentationMode.world.title).tag(VRSubtitlePresentationMode.world)
                 }
             }
-            Text("字幕预览")
-                .font(.system(size: 18 * preferences.textScale, weight: .semibold))
-                .foregroundStyle(preferences.color.previewColor)
+            ZStack {
+                LinearGradient(colors: [Color(hex: 0x161B26), Color(hex: 0x0C0F17)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                SubtitleCaptionLabel(
+                    text: "字幕预览 · Subtitle Preview",
+                    fontSize: 17 * preferences.textScale,
+                    color: subtitleUIColor(for: preferences.color),
+                    outline: max(0, preferences.outline),
+                    shadow: max(0, preferences.shadow),
+                    maxLines: 2
+                )
                 .padding(.horizontal, 12).padding(.vertical, 5)
-                .background(.black.opacity(preferences.backgroundOpacity), in: .rect(cornerRadius: 8))
-                .frame(maxWidth: .infinity, minHeight: headset == nil ? 48 : 36)
-                .background(Color(hex: 0x24252C), in: .rect(cornerRadius: 8))
+                .background(.black.opacity(min(max(preferences.backgroundOpacity, 0), 0.9)),
+                            in: RoundedRectangle(cornerRadius: ArcRadius.xs, style: .continuous))
+                .padding(.horizontal, 12).padding(.vertical, 8)
+            }
+            .frame(maxWidth: .infinity, minHeight: headset == nil ? 58 : 48)
+            .clipShape(RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous)
+                    .strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
             ArcLabeledSlider("字幕字号", value: $preferences.fontSize, in: 16.5...35.2) { ($0 / 22).formatted(.percent.precision(.fractionLength(0))) }
             ArcLabeledSlider("底部位置", value: $preferences.bottomFraction, in: 0.04...0.35) { $0.formatted(.percent.precision(.fractionLength(0))) }
             ArcLabeledSlider("背景不透明度", value: $preferences.backgroundOpacity, in: 0...0.9) { $0.formatted(.percent.precision(.fractionLength(0))) }
@@ -46,17 +62,6 @@ struct SubtitleOptionsView: View {
             }
         }
         .font(.subheadline)
-    }
-}
-
-private extension SubtitleColor {
-    var previewColor: Color {
-        switch self {
-        case .white: Color(hex: 0xF5F5F7)
-        case .yellow: .yellow
-        case .cyan: .cyan
-        case .green: .green
-        }
     }
 }
 

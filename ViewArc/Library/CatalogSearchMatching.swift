@@ -45,12 +45,17 @@ enum CatalogSearchMatching {
         prefix.map { ["py", "pinyin"].contains($0.lowercased()) } == true
     }
 
+    private static let vrPattern = try! NSRegularExpression(
+        pattern: #"(?<![A-Z0-9])VR(?:180|360)?(?![A-Z0-9])"#,
+        options: [.caseInsensitive]
+    )
+
     static func isVR(_ item: MediaItem) -> Bool {
         if let packing = item.video3DFormat, !packing.isEmpty { return true }
         let corpus = [item.name] + (item.tags ?? []) + item.genres
         return corpus.contains { value in
-            return value.range(of: #"(?<![A-Z0-9])VR(?:180|360)?(?![A-Z0-9])"#,
-                               options: [.regularExpression, .caseInsensitive]) != nil
+            let range = NSRange(value.startIndex..., in: value)
+            return vrPattern.firstMatch(in: value, options: [], range: range) != nil
                 || value.localizedCaseInsensitiveContains("全景")
         }
     }
@@ -68,10 +73,5 @@ enum CatalogSearchMatching {
     static func isChinese(_ language: String?) -> Bool {
         guard let first = language?.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first else { return false }
         return ["zh", "zho", "chi", "cmn"].contains(first)
-    }
-
-    static func is4KUHD(_ item: MediaItem) -> Bool {
-        let videoWidth = item.mediaSources?.first?.videoStream?.width
-        return (videoWidth ?? item.width ?? 0) >= 3_840
     }
 }

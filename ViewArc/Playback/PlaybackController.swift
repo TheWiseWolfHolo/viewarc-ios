@@ -47,6 +47,7 @@ final class PlaybackController {
     private var directErrorCode: Int32?
     @ObservationIgnored private var directTracks: [NativeVRTrack] = []
     @ObservationIgnored private var directRequest: NativeVRRequest?
+    @ObservationIgnored private var finishMPVSeek: (@MainActor () -> Void)?
     @ObservationIgnored private var finishDirectSeek: (@MainActor () -> Void)?
     @ObservationIgnored private var pendingReplacementTracks: PlaybackTrackSelection?
     @ObservationIgnored private var importedNativeSubtitle: URL?
@@ -130,7 +131,7 @@ final class PlaybackController {
     var backgroundAudioEnabled = false
     var isPictureInPictureActive = false {
         didSet {
-            guard oldValue != isPictureInPictureActive, scenePhase != .active, !isExternalPlayback else { return }
+            guard oldValue != isPictureInPictureActive, status != .failed, scenePhase != .active, !isExternalPlayback else { return }
             if isPictureInPictureActive, resumeAfterInactive, !isAudioInterrupted, !isPlaying {
                 isPlaying = true
                 activatePlayback()
@@ -162,12 +163,6 @@ final class PlaybackController {
     }
 
     private var needsVideoOutput: Bool { vrSettings.usesMetal || isExternalPlayback || hasDirectMetalPlayback }
-
-    var videoFormatLabel: String {
-        let format = VRVideoFormat(settings: vrSettings)
-        if manualVRFormat == nil, vrSettings.usesMetal { return "已识别 \(format.title)" }
-        return format.title
-    }
 
     var suggestsFisheyeCalibration: Bool {
         status == .ready && manualVRFormat == nil && vrSettings.projection == .flat
@@ -330,6 +325,7 @@ final class PlaybackController {
                 self.recordRelayFailure(failure)
             }
         }
+        relay.setByteCaptureEnabled(aiTranslation.enabled)
         self.relay = relay
         do {
             let localURL = try await relay.start(with: input.route.url)
@@ -373,15 +369,30 @@ final class PlaybackController {
         let preferred = PlaybackEngineSelection.engine(for: input.route, settings: vrSettings, subtitles: subtitles.preferences)
         if preferred == .directMetal, directMetalPlayback == nil {
             preserveTrackSelection()
+            prepareEngineReplacement()
             detachNativePlayer()
             startDirectMetal(at: position)
         } else if preferred == .avPlayer, directMetalPlayback != nil {
             preserveTrackSelection()
+            prepareEngineReplacement()
             stopDirectMetal()
             resetVideoOutput()
             startAVPlayer(at: position, url: localMediaURL)
         }
         if player.currentItem != nil { player.allowsExternalPlayback = !vrSettings.usesMetal }
+    }
+
+    private func prepareEngineReplacement() {
+        transportGeneration += 1
+        seekGeneration += 1
+        seeking = false
+        subtitleTask?.cancel()
+        subtitleTask = nil
+        tracksTask?.cancel()
+        tracksTask = nil
+        colorProbeTask?.cancel()
+        colorProbeTask = nil
+        observeAudioLifecycle(generation: transportGeneration)
     }
 
     private func observe(_ item: AVPlayerItem, generation: Int) {
@@ -461,6 +472,7 @@ final class PlaybackController {
             case .servicesReset:
                 DiagnosticsRecorder.shared.record(.audioServicesReset)
                 self.audioLifecycle.invalidateActivation()
+                self.aiTranslation.setAudioInterrupted(true)
                 if self.hasDirectMetalPlayback, let url = self.localMediaURL {
                     self.reloadAfterRelayMoved(to: url, shouldResume: self.isPlaying)
                     return
@@ -525,9 +537,11 @@ final class PlaybackController {
     }
 
     private func activatePlayback() {
+        guard status != .failed else { return }
         if isPlaying {
             do {
                 try audioLifecycle.activate()
+                aiTranslation.setAudioInterrupted(false)
                 activeEngine.resume(at: rate)
             } catch {
                 fail(.audioSession, error: error)
@@ -596,17 +610,17 @@ final class PlaybackController {
 
     @discardableResult
     private func switchFromNativeToMPV(allowCompatibilityRoute: Bool = false) -> Bool {
-        guard PlaybackEngineSelection.canSwitchToMPV(permitted: currentInput?.route.mode == .directPlay || allowCompatibilityRoute,
+        guard status != .failed,
+              PlaybackEngineSelection.canSwitchToMPV(permitted: currentInput?.route.mode == .directPlay || allowCompatibilityRoute,
                                                      usingMPV: isExternalPlayback, switchedBefore: switchedFromNative,
                                                      hasVideo: videoTrackCount != 0, relayHadIssue: primaryRelayFailure != nil,
                                                      localURLAvailable: localMediaURL != nil) else { return false }
         switchedFromNative = true
         let playhead = sliderPosition
         preserveTrackSelection()
+        prepareEngineReplacement()
         detachNativePlayer()
         stopDirectMetal()
-        seekGeneration += 1
-        seeking = false
         startMPV(at: playhead)
         return true
     }
@@ -877,7 +891,9 @@ final class PlaybackController {
             if Self.changed(mpvFramesPerSecond, snapshot.framesPerSecond, by: 0.25) { mpvFramesPerSecond = snapshot.framesPerSecond }
             if Self.changed(mpvMeasuredBitrate, snapshot.bitrate, by: 50_000) { mpvMeasuredBitrate = snapshot.bitrate }
         }
+        let completedSeek = snapshot.seekCompleted ? finishMPVSeek : nil
         if snapshot.seekCompleted || snapshot.seekError != nil {
+            finishMPVSeek = nil
             mpvSeekDeadline?.cancel()
             mpvSeekDeadline = nil
             if snapshot.seekCompleted { DiagnosticsRecorder.shared.record(.seekCompleted) }
@@ -890,6 +906,7 @@ final class PlaybackController {
         else if snapshot.seekCompleted || snapshot.seekError != nil { synchronizeTranslationClock() }
         if let code = snapshot.seekError { mpvSeekError = code }
         if snapshot.ended {
+            completedSeek?()
             if duration > 0 { position = duration }
             status = .ended
             isPlaying = false
@@ -985,7 +1002,8 @@ final class PlaybackController {
                 finishPanoramaWithFailure(.noFrame)
             }
         }
-        if didReportStart, mpvSeekTarget == nil, snapshot.seekCompleted || currentTrackSelection() != lastReportedTracks
+        if let completedSeek { completedSeek() }
+        else if didReportStart, mpvSeekTarget == nil, currentTrackSelection() != lastReportedTracks
             || (isPlaying && now - lastReport >= 10) { sendProgress() }
     }
 
@@ -995,7 +1013,12 @@ final class PlaybackController {
     }
 
     private func stopMPV() {
-        mpvPlayback?.close()
+        if let mpvPlayback {
+            mpvPlayback.close()
+            deactivateAudio()
+            audioLifecycle.invalidateActivation()
+        }
+        finishMPVSeek = nil
         lastMPVSnapshot = nil
         mpvPlayback = nil
         mpvSeekTarget = nil
@@ -1052,7 +1075,21 @@ final class PlaybackController {
     func skip(_ seconds: Double) { seek(to: sliderPosition + seconds) }
 
     func seek(to seconds: Double) {
-        guard canSeek, status != .ended else { return }
+        guard canSeek, seconds.isFinite else { return }
+        if status == .ended {
+            if isExternalPlayback, mpvPlayback == nil {
+                let target = duration > 0 ? min(duration, max(0, seconds)) : max(0, seconds)
+                preserveTrackSelection()
+                prepareEngineReplacement()
+                startMPV(at: target)
+                position = target
+                bufferedPosition = target
+                subtitleText = ""
+                aiTranslation.seek(to: target)
+                return
+            }
+            status = .ready
+        }
         seekInternal(to: seconds) { [weak self] in
             guard let self else { return }
             if self.didReportStart { self.sendProgress() }
@@ -1085,6 +1122,7 @@ final class PlaybackController {
             subtitleText = ""
             bufferedPosition = position
             mpvSeekTarget = target
+            finishMPVSeek = then
             isSeekingMPV = true
             aiTranslation.seek(to: target)
             monitorSeekDeadline(mpvPlayback, id: result.id)
@@ -1124,6 +1162,7 @@ final class PlaybackController {
             self.sampleMPV(playback, force: true)
             guard !Task.isCancelled, self.mpvPlayback === playback, playback.expireSeek(id: id) else { return }
             self.mpvSeekDeadline = nil
+            self.finishMPVSeek = nil
             self.mpvSeekTimedOut = true
             self.mpvSeekTarget = nil
             self.aiTranslation.seek(to: self.position)
@@ -1290,17 +1329,13 @@ final class PlaybackController {
         let usesMPV = isExternalPlayback
         let usesDirectMetal = hasDirectMetalPlayback
         preserveTrackSelection()
-        transportGeneration += 1
-        seekGeneration += 1
-        seeking = false
-        subtitleTask?.cancel()
+        prepareEngineReplacement()
         detachNativePlayer()
         stopDirectMetal()
         stopMPV()
         resetVideoOutput()
         localMediaURL = url
         isPlaying = shouldResume && allowsPlaybackInCurrentScene && !isAudioInterrupted
-        observeAudioLifecycle(generation: transportGeneration)
         if usesMPV {
             startMPV(at: playhead)
         } else if usesDirectMetal {
@@ -1317,6 +1352,7 @@ final class PlaybackController {
             isAudioInterrupted = true
             resumeAfterInactive = false
             audioLifecycle.invalidateActivation()
+            aiTranslation.setAudioInterrupted(true)
             pause()
         case let .interruptionEnded(shouldResume):
             isAudioInterrupted = false
@@ -1357,6 +1393,7 @@ final class PlaybackController {
     }
 
     private func fail(_ phase: PlaybackFailurePhase, error: (any Error)?) {
+        guard status != .failed else { return }
         for code in PlaybackSystemErrorCode.chain(for: error) where !systemErrors.contains(code) {
             systemErrors.append(code)
         }
@@ -1365,18 +1402,27 @@ final class PlaybackController {
             let code = PlaybackSystemErrorCode(domain: domain ?? "", code: itemError.errorStatusCode)
             if !systemErrors.contains(code) { systemErrors.append(code) }
         }
-        guard status != .failed else { return }
-        pendingResume = nil
+        transportGeneration += 1
         seekGeneration += 1
+        frameDeadline.reset()
+        pendingResume = nil
         seeking = false
-        pause()
+        interruptedWhilePlaying = false
+        resumeAfterInactive = false
+        audioLifecycle.stopObserving()
         failurePhase = phase
         errorMessage = primaryRelayFailure?.message ?? phase.message
         status = .failed
+        isPlaying = false
+        if didReportStart {
+            reporter?.send(.stopped(seconds: position, tracks: currentTrackSelection()))
+            didReportStart = false
+        }
         aiTranslation.detach()
         DiagnosticsRecorder.shared.record(.playbackFailed)
         let report = diagnostics
         Task { _ = try? await DiagnosticsRecorder.shared.save(report) }
+        detachNativePlayer()
         stopDirectMetal()
         stopMPV()
         if let relay {
@@ -1386,7 +1432,11 @@ final class PlaybackController {
         relay = nil
         relayID = nil
         relayResumeTask?.cancel()
+        relayResumeTask = nil
         subtitleTask?.cancel()
+        subtitleTask = nil
+        if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
+        memoryObserver = nil
         deactivateAudio()
     }
 
@@ -1401,6 +1451,7 @@ final class PlaybackController {
 
     private func releaseTransport(keepTranslationEnabled: Bool = true) {
         aiTranslation.detach(keepEnabled: keepTranslationEnabled)
+        aiTranslation.setAudioInterrupted(false)
         transportGeneration += 1
         detachNativePlayer()
         stopDirectMetal()
@@ -1822,6 +1873,7 @@ final class PlaybackController {
                     try await self.subtitles.attach(local, codec: stream.codec)
                     try Task.checkCancellation()
                     guard generation == self.transportGeneration else { return }
+                    self.directMetalPlayback?.selectSubtitle(nil)
                     if let item = self.player.currentItem { self.nativeTracks?.selectSubtitle(nil, on: item) }
                 }
                 self.explicitlyDisabledSubtitles = false
@@ -1867,6 +1919,7 @@ final class PlaybackController {
         guard generation == transportGeneration else { return }
         importedNativeSubtitle = nil
         mpvPlayback?.selectSubtitle(nil)
+        directMetalPlayback?.selectSubtitle(nil)
         if hasDirectMetalPlayback { selectedSubtitleID = nil }
         if let item = player.currentItem { nativeTracks?.selectSubtitle(nil, on: item) }
         explicitlyDisabledSubtitles = false
@@ -1922,13 +1975,14 @@ final class PlaybackController {
         aiTranslation.setOriginalAudioGain = { [weak self] gain in self?.setTranslationGain(gain) }
         aiTranslation.setVolume(volume)
         aiTranslation.setEnabled(enabled)
+        relay?.setByteCaptureEnabled(aiTranslation.enabled)
         synchronizeTranslationSource()
         synchronizeTranslationClock()
         refreshSubtitleAppearance()
     }
 
     private func synchronizeTranslationSource() {
-        guard aiTranslation.enabled, itemReachedReady, let input = currentInput,
+        guard status != .failed, aiTranslation.enabled, itemReachedReady, let input = currentInput,
               let media = input.translationMedia, let relay else { return }
         let streams = input.route.source.audioStreams
         let stream = currentTrackSelection().audioStreamIndex ?? (streams.count == 1 ? streams.first?.index : nil)
@@ -1970,8 +2024,6 @@ final class PlaybackController {
             if generation == transportGeneration { trackSelectionNotice = "无法按当前编码读取字幕。" }
         }
     }
-
-    func saveDiagnostics() async throws -> URL { try await DiagnosticsRecorder.shared.save(diagnostics) }
 
     var playbackStats: [String] {
         var result = [isExternalPlayback ? "mpv · Vulkan" : hasDirectMetalPlayback ? "VideoToolbox · Metal" : "AVPlayer"]

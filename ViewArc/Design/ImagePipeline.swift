@@ -207,7 +207,15 @@ final class ThumbnailStore {
             try Task.checkCancellation()
             guard let self else { throw CancellationError() }
             let image = remember(fetched, for: key)
-            Task(priority: .utility) { await disk.store(data, for: key, generation: generation) }
+            let storeData: Data
+            if data.count > 120_000, Self.isOpaque(fetched.image),
+               let compressed = UIImage(cgImage: fetched.image).jpegData(compressionQuality: 0.85),
+               compressed.count < data.count {
+                storeData = compressed
+            } else {
+                storeData = data
+            }
+            Task(priority: .utility) { await disk.store(storeData, for: key, generation: generation) }
             return image
         }
         return Flight(id: UUID(), task: task, consumers: [consumer])
@@ -252,6 +260,13 @@ final class ThumbnailStore {
         let image: CGImage
     }
 
+    private nonisolated static func isOpaque(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: true
+        default: false
+        }
+    }
+
     private nonisolated static func downsample(_ data: Data, width: Int) async -> ThumbnailBitmap? {
         await Task.detached(priority: .utility) { () -> ThumbnailBitmap? in
             guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
@@ -275,7 +290,14 @@ final class ThumbnailStore {
 }
 
 enum BlurHashDecoder {
-    private static let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~".utf8)
+    private static let lookup: [Int8] = {
+        var table = [Int8](repeating: -1, count: 128)
+        let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~".utf8)
+        for (index, byte) in alphabet.enumerated() where byte < 128 {
+            table[Int(byte)] = Int8(index)
+        }
+        return table
+    }()
 
     static func image(for hash: String) -> CGImage? {
         let bytes = Array(hash.utf8)
@@ -283,7 +305,9 @@ enum BlurHashDecoder {
             guard start + count <= bytes.count else { return nil }
             var value = 0
             for character in bytes[start..<(start + count)] {
-                guard let digit = alphabet.firstIndex(of: character) else { return nil }
+                guard character < 128 else { return nil }
+                let digit = Int(lookup[Int(character)])
+                guard digit >= 0 else { return nil }
                 value = value * 83 + digit
             }
             return value
@@ -327,7 +351,10 @@ enum BlurHashDecoder {
                     green += color.1 * basis
                     blue += color.2 * basis
                 }
-                pixels.append(contentsOf: [linearToSRGB(red), linearToSRGB(green), linearToSRGB(blue), 255])
+                pixels.append(linearToSRGB(red))
+                pixels.append(linearToSRGB(green))
+                pixels.append(linearToSRGB(blue))
+                pixels.append(255)
             }
         }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),

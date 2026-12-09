@@ -57,6 +57,7 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
                 throw AITranslationConfigurationError.invalidAddress
             }
             url.scheme = "https"
+            url.host = host.lowercased()
             if url.port == 443 { url.port = nil }
             guard let resolved = url.url else { throw AITranslationConfigurationError.invalidAddress }
             return resolved

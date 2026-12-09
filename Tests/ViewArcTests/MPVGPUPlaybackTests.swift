@@ -17,7 +17,7 @@ final class MPVGPUPlaybackTests: XCTestCase {
         let values = try Dictionary(uniqueKeysWithValues: zip(MPVProjection.keys, payload).map { key, value in
             (key, try XCTUnwrap(Float(value)))
         })
-        XCTAssertEqual(values.count, 19)
+        XCTAssertEqual(payload.count, MPVProjection.keys.count)
         XCTAssertEqual(values["viewarc_projection"], 1)
         XCTAssertEqual(values["viewarc_stereo"], 1)
         XCTAssertEqual(values["viewarc_packing"], 1)
@@ -29,7 +29,12 @@ final class MPVGPUPlaybackTests: XCTestCase {
 
         let url = try XCTUnwrap(Bundle.main.url(forResource: "PanoramaGPU", withExtension: "glsl"))
         let shader = try String(contentsOf: url, encoding: .utf8)
-        for key in values.keys { XCTAssertTrue(shader.contains("//!PARAM \(key)\n")) }
+        let parameterPrefix = "//!PARAM "
+        let shaderKeys = shader.split(whereSeparator: \.isNewline).compactMap { line in
+            line.hasPrefix(parameterPrefix) ? String(line.dropFirst(parameterPrefix.count)) : nil
+        }
+        XCTAssertEqual(Set(values.keys), Set(shaderKeys))
+        XCTAssertEqual(MPVProjection.keys.count, shaderKeys.count)
         XCTAssertTrue(shader.contains("//!HOOK MAIN"))
         XCTAssertTrue(shader.contains("//!HOOK LUMA"))
         XCTAssertTrue(shader.contains("//!HOOK CHROMA"))

@@ -58,33 +58,36 @@ struct ArcBadge: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 10, weight: .semibold, design: .rounded)).monospacedDigit()
-            .foregroundStyle(isVR ? Color(hex: 0xEDE9FE) : Color(hex: 0xE5E7EB))
-            .padding(.horizontal, 5.5).frame(height: 18)
-            .background(isVR ? Color(hex: 0x6D28D9).opacity(0.52) : .black.opacity(0.58), in: shape)
-            .background(.ultraThinMaterial, in: shape)
-            .overlay { shape.strokeBorder(ArcTheme.artworkGloss, lineWidth: 0.5).allowsHitTesting(false) }
+            .font(.caption2.weight(.semibold)).monospacedDigit()
+            .foregroundStyle(isVR ? Color(hex: 0xEDE9FE) : Color(hex: 0xF1F5F9))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(isVR ? ArcTheme.vrOverlaySurface : Color.black.opacity(0.68), in: shape)
+            .overlay { shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5).allowsHitTesting(false) }
     }
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 4.5, style: .continuous) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: ArcRadius.xs, style: .continuous) }
 }
 
 struct ArcGlassCircleButton: View {
     let title: String
     let symbol: String
-    var size: CGFloat = 44
+    var size: CGFloat = 40
+    var hitSize: CGFloat = 44
     var weight: Font.Weight = .semibold
+    var foreground: Color = .white
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Label(title, systemImage: symbol).labelStyle(.iconOnly)
-                .font(.system(size: size >= 60 ? 22 : 16, weight: weight))
+                .font(.system(size: size >= 60 ? 22 : (size <= 32 ? 13 : 16), weight: weight))
+                .foregroundStyle(foreground)
                 .frame(width: size, height: size)
-                .background(.black.opacity(0.26), in: Circle())
                 .background(.ultraThinMaterial, in: Circle())
-                .overlay { Circle().strokeBorder(ArcTheme.glassGloss, lineWidth: 0.5).allowsHitTesting(false) }
-                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                .environment(\.colorScheme, .dark)
+                .overlay { Circle().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+                .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
+                .frame(minWidth: hitSize, minHeight: hitSize).contentShape(Rectangle())
         }
         .buttonStyle(ArcSpringPressStyle())
     }
@@ -94,6 +97,7 @@ struct ArcFilterPill: View {
     let title: String
     var symbol: String? = nil
     var selected = false
+    var compact = false
     let action: () -> Void
 
     var body: some View {
@@ -102,12 +106,18 @@ struct ArcFilterPill: View {
                 if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
                 Text(title).lineLimit(1).monospacedDigit()
             }
-            .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(minHeight: 30)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(selected ? ArcTheme.accent : ArcTheme.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: compact ? 32 : 34)
             .background(selected ? ArcTheme.surfacePillSelected : ArcTheme.surfacePill, in: Capsule())
-            .overlay { Capsule().strokeBorder(selected ? ArcTheme.textPrimary.opacity(0.65) : .clear) }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .overlay {
+                Capsule().strokeBorder(selected ? ArcTheme.accent.opacity(0.55) : ArcTheme.strokeHairline, lineWidth: selected ? 1 : 0.5)
+            }
+            .frame(minHeight: compact ? 36 : 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ArcSpringPressStyle())
+        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: selected)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 }
@@ -122,13 +132,18 @@ struct ArcPosterCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             artwork()
             HStack(spacing: 4) {
-                Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ArcTheme.textPrimary)
+                    .lineLimit(1)
                 if watched {
                     Image(systemName: "checkmark.circle.fill").font(.caption2)
                         .foregroundStyle(ArcTheme.watched).accessibilityLabel("已观看")
                 }
             }
-            if let subtitle { Text(subtitle).font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1) }
+            if let subtitle {
+                Text(subtitle).font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -147,22 +162,27 @@ struct ArcContinueCard<Content: View>: View {
             artwork()
                 .overlay(alignment: .bottom) {
                     if let progress {
-                        ArcHairlineProgress(value: progress)
-                            .padding(.horizontal, 8).padding(.bottom, 6)
-                            .frame(height: 32, alignment: .bottom)
+                        ArcHairlineProgress(value: progress, onDarkMedia: true)
+                            .padding(.horizontal, 10).padding(.bottom, 8)
+                            .frame(height: 36, alignment: .bottom)
                             .background(alignment: .bottom) {
-                                LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom)
-                                    .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 14, bottomTrailingRadius: 14))
+                                LinearGradient(colors: [.clear, .black.opacity(0.76)], startPoint: .top, endPoint: .bottom)
+                                    .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: ArcRadius.md, bottomTrailingRadius: ArcRadius.md))
                             }
                     }
                 }
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ArcTheme.textPrimary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 if let subtitle {
                     Text(subtitle).font(.caption).foregroundStyle(ArcTheme.textSecondary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 }
-                if let remaining { Text(remaining).font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary) }
+                if let remaining {
+                    Text(remaining).font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary)
+                }
             }
         }
     }
@@ -175,18 +195,18 @@ struct ArcSectionHeader: View {
     var body: some View {
         if let action {
             Button(action: action) {
-                HStack(spacing: 7) {
-                    Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    Text(title).font(.title3.bold()).foregroundStyle(ArcTheme.textPrimary).accessibilityAddTraits(.isHeader)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(ArcTheme.textSecondary)
+                        .font(.footnote.weight(.semibold)).foregroundStyle(ArcTheme.textSecondary)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: 44)
+                .frame(minHeight: 40)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         } else {
-            Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            Text(title).font(.title3.bold()).foregroundStyle(ArcTheme.textPrimary).accessibilityAddTraits(.isHeader)
         }
     }
 }
@@ -197,14 +217,23 @@ struct ArcLiveDrawerContainer<Content: View>: View {
 
     var body: some View {
         let shape = UnevenRoundedRectangle(
-            topLeadingRadius: horizontal ? 22 : 24, bottomLeadingRadius: horizontal ? 22 : 0,
-            bottomTrailingRadius: horizontal ? 22 : 0, topTrailingRadius: horizontal ? 22 : 24
+            topLeadingRadius: ArcRadius.xl,
+            bottomLeadingRadius: horizontal ? ArcRadius.xl : 0,
+            bottomTrailingRadius: horizontal ? ArcRadius.xl : 0,
+            topTrailingRadius: ArcRadius.xl,
+            style: .continuous
         )
         content()
-            .background(ArcTheme.surfaceGlassTint, in: shape)
-            .background(.ultraThinMaterial, in: shape)
+            .background {
+                shape
+                    .fill(.regularMaterial)
+                    .environment(\.colorScheme, .dark)
+                    .ignoresSafeArea(edges: horizontal ? [] : .bottom)
+            }
             .clipShape(shape)
-            .overlay { shape.strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5).allowsHitTesting(false) }
+            .overlay { shape.strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+            .shadow(color: horizontal ? .black.opacity(0.36) : .clear, radius: 22, x: 0, y: 10)
+            .environment(\.colorScheme, .dark)
     }
 }
 
@@ -213,15 +242,18 @@ struct ArcDrawerGroup<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
+        let shape = RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
             content()
         }
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.white.opacity(0.06), in: shape)
-        .overlay { shape.strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5).allowsHitTesting(false) }
+        .overlay { shape.strokeBorder(.white.opacity(0.10), lineWidth: 0.5).allowsHitTesting(false) }
     }
 }
 
@@ -230,9 +262,20 @@ struct ArcSpringPressStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.93 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
             .opacity(configuration.isPressed ? 0.86 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
+    }
+}
+
+struct ArcCardPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.968 : 1)
+            .brightness(configuration.isPressed ? 0.03 : 0)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.76), value: configuration.isPressed)
     }
 }
 
@@ -240,28 +283,43 @@ struct ArcPrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var width: CGFloat? = nil
-    var height: CGFloat = 50
+    var height: CGFloat = 48
+    var onDarkMedia = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.headline).frame(minWidth: width, maxWidth: width ?? .infinity, minHeight: height)
-            .foregroundStyle(Color(hex: 0x08090C))
-            .background(.white, in: Capsule())
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
-            .opacity(isEnabled ? 1 : 0.48)
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
+        configuration.label
+            .font(.headline)
+            .frame(minWidth: width, maxWidth: width ?? .infinity, minHeight: height)
+            .foregroundStyle(onDarkMedia ? Color(hex: 0x080A0F) : ArcTheme.ctaForeground)
+            .background(onDarkMedia ? Color.white : ArcTheme.ctaBackground, in: Capsule())
+            .shadow(color: onDarkMedia ? .white.opacity(0.20) : ArcTheme.accent.opacity(0.14), radius: 12, x: 0, y: 4)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.965 : 1)
+            .opacity(isEnabled ? 1 : 0.45)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
     }
 }
 
 struct ArcHairlineProgress: View {
     let value: Double
+    var onDarkMedia = false
 
     var body: some View {
         let fraction = min(1, max(0, value))
-        GeometryReader { proxy in
-            Capsule().fill(.white.opacity(0.24))
-                .overlay(alignment: .leading) {
-                    Capsule().fill(ArcTheme.accent).frame(width: proxy.size.width * fraction)
-                }
+        let trackColor = onDarkMedia ? Color.white.opacity(0.28) : Color.primary.opacity(0.14)
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let radius = size.height / 2
+            let full = CGRect(origin: .zero, size: size)
+            context.fill(Path(roundedRect: full, cornerRadius: radius), with: .color(trackColor))
+            let fillWidth = size.width * fraction
+            if fillWidth > 0 {
+                let filled = CGRect(x: 0, y: 0, width: fillWidth, height: size.height)
+                let gradient = Gradient(colors: [ArcTheme.accent, Color(hex: 0x7DD3FC)])
+                context.fill(
+                    Path(roundedRect: filled, cornerRadius: radius),
+                    with: .linearGradient(gradient, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0))
+                )
+            }
         }
         .frame(height: 3)
         .accessibilityLabel("播放进度")
@@ -270,25 +328,8 @@ struct ArcHairlineProgress: View {
 }
 
 struct ArcShimmerModifier: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func body(content: Content) -> some View {
-        content.overlay {
-            if !reduceMotion {
-                PhaseAnimator([false, true]) { phase in
-                    GeometryReader { proxy in
-                        Rectangle().fill(LinearGradient(colors: [.clear, .white.opacity(0.12), .clear],
-                                                       startPoint: .leading, endPoint: .trailing))
-                            .frame(width: proxy.size.width * 0.55, height: proxy.size.height * 2)
-                            .rotationEffect(.degrees(20))
-                            .position(x: proxy.size.width * (phase ? 1.75 : -0.75), y: proxy.size.height / 2)
-                    }
-                } animation: { phase in
-                    phase ? .linear(duration: 1.35) : .linear(duration: 0)
-                }
-                .clipped().allowsHitTesting(false).accessibilityHidden(true)
-            }
-        }
+        content.redacted(reason: .placeholder)
     }
 }
 
@@ -297,9 +338,9 @@ struct ArcSettingRowIcon: View {
     let tint: Color
 
     var body: some View {
-        Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+        Image(systemName: symbol).font(.footnote.weight(.semibold))
             .foregroundStyle(tint).frame(width: 28, height: 28)
-            .background(tint.opacity(0.20), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: ArcRadius.xs, style: .continuous))
             .accessibilityHidden(true)
     }
 }
@@ -316,6 +357,7 @@ struct ArcScrubber: View {
     let onCancel: () -> Void
     var onAdjust: ((Double) -> Void)? = nil
     @State private var dragAnchor: DragAnchor?
+    @State private var selectionFeedback = UISelectionFeedbackGenerator()
     @GestureState private var trackingDrag = false
 
     private var hasDuration: Bool { duration.isFinite && duration > 0 }
@@ -329,19 +371,19 @@ struct ArcScrubber: View {
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
-            let height: CGFloat = editing ? 8 : 4
-            let knob: CGFloat = editing ? 15 : 8
+            let height: CGFloat = editing ? 7 : 4
+            let knob: CGFloat = editing ? 14 : 8
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.24)).frame(height: height)
                 if hasDuration {
-                    Capsule().fill(.white.opacity(0.48)).frame(width: width * fraction(buffered), height: height)
-                    Capsule().fill(ArcTheme.accent).frame(width: width * fraction(position), height: height)
+                    Capsule().fill(.white.opacity(0.46)).frame(width: width * fraction(buffered), height: height)
+                    Capsule().fill(ArcTheme.progressGradient).frame(width: width * fraction(position), height: height)
                     ForEach(Array(chapters.enumerated()), id: \.offset) { _, time in
                         Capsule().fill(.black.opacity(0.72)).frame(width: 2, height: height)
                             .offset(x: min(max(0, width - 2), width * fraction(time)))
                     }
                     Circle().fill(.white).frame(width: knob)
-                        .shadow(color: editing ? ArcTheme.accent.opacity(0.75) : .clear, radius: 5)
+                        .shadow(color: editing ? ArcTheme.accent.opacity(0.70) : .clear, radius: 5)
                         .offset(x: width * fraction(position) - knob / 2)
                 }
             }
@@ -351,9 +393,10 @@ struct ArcScrubber: View {
                 .onChanged { value in
                     guard enabled, width > 0 else { return }
                     let wasDragging = dragAnchor != nil
+                    if !wasDragging { selectionFeedback.prepare() }
                     let target = dragTarget(value, width: width)
                     if wasDragging, chapters.contains(where: { min(position, target) < $0 && $0 <= max(position, target) }) {
-                        UISelectionFeedbackGenerator().selectionChanged()
+                        selectionFeedback.selectionChanged()
                     }
                     onChange(target, min(1, max(0, value.location.x / width)))
                 }

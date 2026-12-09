@@ -218,6 +218,88 @@ final class JellyfinProtocolTests: XCTestCase {
     }
 
     @MainActor
+    func testSessionProbeRecognizesOnlyTheSignedInUserAcrossUUIDSpellings() async throws {
+        var random = JellyfinPropertySeed(state: 0x132b5f)
+        for index in 0..<120 {
+            let id = random.uuid()
+            let compact = id.replacingOccurrences(of: "-", with: "")
+            let other = random.uuid()
+            let fixture: Fixture
+            switch index % 4 {
+            case 0: fixture = Fixture(200, #"{"Id":"\#(id.uppercased())"}"#)
+            case 1: fixture = Fixture(200, #"{"Id":"\#(other)"}"#)
+            case 2: fixture = Fixture(200, #"{"Name":"Missing ID"}"#)
+            default: fixture = Fixture(401)
+            }
+            let (server, client) = try makeClient { request in
+                request.url?.path == "/proxy/Users/Me" ? fixture : Fixture(401)
+            }
+            defer { unregister(server) }
+            let profile = AccountProfile(server: server, serverName: "Archive", userID: compact, username: "Viewer")
+            let signedIn = try JellyfinAccount(profile: profile, keychainCredential: Data("fixture-token".utf8))
+            do {
+                _ = try await client.items(for: signedIn, parentID: "restricted")
+                XCTFail("The original 401 must still fail")
+            } catch {
+                XCTAssertEqual(error as? JellyfinError, index.isMultiple(of: 4) ? .forbidden : .sessionExpired)
+            }
+        }
+    }
+
+    @MainActor
+    func testFallbackPersonPagingReturnsEveryUniqueValidPersonInOrder() async throws {
+        var random = JellyfinPropertySeed(state: 0x0f4271)
+        for trial in 0..<120 {
+            let rowCount = 1 + random.integer(75)
+            let poolCount = 1 + random.integer(25)
+            let raw: [Int?] = (0..<rowCount).map { _ in
+                random.integer(4) == 0 ? nil : random.integer(poolCount)
+            }
+            let alphabet = ["Ada", "Bela", "Cora", "Dara"]
+            let rows = raw.map { id in
+                id.map { #"{"Id":"p\#($0)","Name":"\#(alphabet[$0 % 4])"}"# } ?? #"{"Id":""}"#
+            }
+            let (server, client) = try makeClient { request in
+                guard let url = request.url, url.path == "/proxy/Persons",
+                      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                      !query.contains(where: { $0.name == "startIndex" }),
+                      let limit = query.first(where: { $0.name == "limit" })?.value.flatMap(Int.init)
+                else { return Fixture(400) }
+                let prefix = rows.prefix(limit).joined(separator: ",")
+                return Fixture(200, #"{"Items":[\#(prefix)],"TotalRecordCount":\#(rows.count)}"#)
+            }
+            defer { unregister(server) }
+            let signedIn = try account(server)
+            let descending = trial.isMultiple(of: 3)
+            let fromLetter = trial % 3 == 1 ? "C" : nil
+            var seen: Set<Int> = []
+            var unique = raw.compactMap { $0 }.filter { seen.insert($0).inserted }
+            if fromLetter != nil { unique = unique.filter { alphabet[$0 % 4] >= "C" } }
+            if descending {
+                unique.sort {
+                    let first = alphabet[$0 % 4], second = alphabet[$1 % 4]
+                    return first == second ? "p\($0)" < "p\($1)" : first > second
+                }
+            }
+            var actual: [String] = []
+            var offset = 0
+            for _ in 0...rowCount {
+                let limit = 1 + random.integer(8)
+                let page = try await client.personPage(for: signedIn, fromLetter: fromLetter,
+                                                       sort: descending ? .nameDescending : .nameAscending,
+                                                       offset: offset, limit: limit, supportsScopedPaging: false)
+                XCTAssertLessThanOrEqual(page.items.count, limit)
+                actual += page.items.map(\.id)
+                guard let next = page.nextOffset else { break }
+                XCTAssertGreaterThan(next, offset)
+                XCTAssertEqual(next, actual.count)
+                offset = next
+            }
+            XCTAssertEqual(actual, unique.map { "p\($0)" }, "Trial \(trial)")
+        }
+    }
+
+    @MainActor
     func testEnforcesMaximumReceivedBytes() async throws {
         let (server, _) = try makeClient { _ in Fixture(200, String(repeating: "x", count: 9_000)) }
         defer { unregister(server) }
@@ -396,12 +478,56 @@ final class JellyfinProtocolTests: XCTestCase {
                 """
             return try JSONDecoder().decode(MediaStreamInfo.self, from: Data(payload.utf8))
         }
-        let offered = try subtitle("/Videos/show/source/Subtitles/4/Stream.ass?ApiKey=fixture-token&Index=9")
+        let offered = try subtitle("/Videos/show/source/Subtitles/4/Stream.ass?Index=9")
         let local = try client.externalSubtitleURL(for: signedIn, itemID: "show", sourceID: "source", stream: offered)
         XCTAssertEqual(local.absoluteString, "https://jellyfin.example.net/proxy/Videos/show/source/Subtitles/4/Stream.ass")
         let foreign = try subtitle("https://foreign.example.net/Videos/show/source/Subtitles/4/Stream.ass")
         XCTAssertThrowsError(try client.externalSubtitleURL(for: signedIn, itemID: "show", sourceID: "source", stream: foreign)) {
             XCTAssertEqual($0 as? JellyfinError, .invalidMediaRoute)
+        }
+    }
+
+    func testSubtitleRoutesNormalizeBothUUIDsAndRejectUnsafeAlternatives() throws {
+        let server = try ServerAddress("https://media.example.net/proxy")
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let signedIn = try account(server)
+        var random = JellyfinPropertySeed(state: 0xb0f175)
+        for trial in 0..<160 {
+            let item = random.uuid(), source = random.uuid(), other = random.uuid()
+            func render(_ id: String, hyphenated: Bool) -> String {
+                hyphenated ? id.uppercased() : id.replacingOccurrences(of: "-", with: "")
+            }
+            let itemID = render(item, hyphenated: trial.isMultiple(of: 2))
+            let sourceID = render(source, hyphenated: trial.isMultiple(of: 3))
+            let offeredItem = render(item, hyphenated: !trial.isMultiple(of: 2))
+            let offeredSource = render(source, hyphenated: !trial.isMultiple(of: 3))
+            let route = "/Videos/\(offeredItem)/\(offeredSource)/Subtitles/4"
+            let file = "/Stream.ass"
+            func local(_ url: String) throws -> URL {
+                let payload = #"{"Index":4,"Type":"Subtitle","Codec":"ass","IsExternal":true,"DeliveryUrl":"\#(url)"}"#
+                let stream = try JSONDecoder().decode(MediaStreamInfo.self, from: Data(payload.utf8))
+                return try client.externalSubtitleURL(for: signedIn, itemID: itemID, sourceID: sourceID, stream: stream)
+            }
+            let localURL = try local(route + "/\(random.integer(10_000))" + file)
+            XCTAssertEqual(localURL.path, "/proxy/Videos/\(itemID)/\(sourceID)/Subtitles/4" + file)
+            XCTAssertEqual(JellyfinUUID.normalized(item), JellyfinUUID.normalized(offeredItem))
+            XCTAssertEqual(JellyfinUUID.normalized(source), JellyfinUUID.normalized(offeredSource))
+            for invalid in [
+                "/Videos/\(other)/\(offeredSource)/Subtitles/4" + file,
+                "/Videos/\(offeredItem)/\(other)/Subtitles/4" + file,
+                route + "/%2e%2e" + file,
+                route + "/%252e%252e" + file,
+                route + file + "?ApiKey=fixture-token",
+                route + file + "?nested=%2566ixture-token",
+                "https://viewer:fixture-token@media.example.net/proxy" + route + file,
+            ] {
+                XCTAssertThrowsError(try local(invalid)) {
+                    XCTAssertEqual($0 as? JellyfinError, .invalidMediaRoute)
+                }
+            }
+        }
+        for invalid in ["", "xyz", String(repeating: "g", count: 32), "a0000000000-4000-8000-000000000000"] {
+            XCTAssertNil(JellyfinUUID.normalized(invalid))
         }
     }
 
@@ -458,6 +584,24 @@ final class JellyfinProtocolTests: XCTestCase {
     private func account(_ server: ServerAddress) throws -> JellyfinAccount {
         let profile = AccountProfile(server: server, serverName: "Archive", userID: "viewer", username: "Viewer")
         return try JellyfinAccount(profile: profile, keychainCredential: Data("fixture-token".utf8))
+    }
+}
+
+struct JellyfinPropertySeed {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return state
+    }
+
+    mutating func integer(_ upperBound: Int) -> Int { Int((next() >> 32) % UInt64(upperBound)) }
+
+    mutating func uuid() -> String {
+        let first = next(), second = next()
+        return String(format: "%08llx-%04llx-%04llx-%04llx-%012llx",
+                      first >> 32, (first >> 16) & 0xffff, (first & 0x0fff) | 0x4000,
+                      (second >> 48) & 0x3fff | 0x8000, second & 0xffffffffffff)
     }
 }
 

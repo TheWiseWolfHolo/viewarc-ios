@@ -128,14 +128,7 @@ actor AITranslationS3Transport {
         let credentials = Credentials(accessKeyID: accessKeyID, secretAccessKey: secret, sessionToken: token?.isEmpty == false ? token : nil)
         let data = try JSONEncoder().encode(credentials)
         let query = attributes(for: location)
-        let values: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(values) { _, next in next } as CFDictionary, nil)
-        }
+        let status = KeychainStore.save(data, matching: query)
         guard status == errSecSuccess else { throw AITranslationS3Failure.keychain }
     }
 
@@ -146,25 +139,9 @@ actor AITranslationS3Transport {
 
     func read(_ location: AITranslationS3Location) async throws -> AITranslationSyncTransport.Remote? {
         let request = try signedRequest(method: "GET", location: location)
-        let (bytes, response) = try await send(request)
-        defer { bytes.task.cancel() }
+        let (data, response) = try await send(request, readsBody: true)
         if response.statusCode == 404 { return nil }
         guard response.statusCode == 200 else { throw failure(for: response.statusCode) }
-        let limit = AITranslationProfile.maximumBytes
-        guard response.expectedContentLength <= Int64(limit) else { throw AITranslationSyncFailure.tooLarge }
-        var data = Data()
-        data.reserveCapacity(max(0, Int(response.expectedContentLength)))
-        do {
-            for try await byte in bytes {
-                guard data.count < limit else { throw AITranslationSyncFailure.tooLarge }
-                data.append(byte)
-            }
-        } catch let error as AITranslationSyncFailure {
-            throw error
-        } catch {
-            try Task.checkCancellation()
-            throw AITranslationS3Failure.network
-        }
         let eTag = response.value(forHTTPHeaderField: "ETag").flatMap(AITranslationSyncTransport.strongETag)
         return AITranslationSyncTransport.Remote(data: data, eTag: eTag)
     }
@@ -179,8 +156,7 @@ actor AITranslationS3Transport {
             signedHeaders["if-none-match"] = "*"
         }
         let request = try signedRequest(method: "PUT", location: location, body: data, headers: signedHeaders)
-        let (bytes, response) = try await send(request)
-        defer { bytes.task.cancel() }
+        let (_, response) = try await send(request, readsBody: false)
         switch response.statusCode {
         case 200, 201, 204: return
         case 409, 412: throw AITranslationSyncFailure.changed
@@ -243,15 +219,12 @@ actor AITranslationS3Transport {
         return Data(code)
     }
 
-    private func send(_ request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    private func send(_ request: URLRequest, readsBody: Bool) async throws -> (Data, HTTPURLResponse) {
         do {
-            try Task.checkCancellation()
-            let (bytes, response) = try await AITranslationSyncTransport.session.bytes(for: request)
-            guard let response = response as? HTTPURLResponse else {
-                bytes.task.cancel()
-                throw AITranslationS3Failure.network
-            }
-            return (bytes, response)
+            return try await BoundedHTTPReader.read(request, configuration: AITranslationSyncTransport.sessionConfiguration,
+                limit: AITranslationProfile.maximumBytes) { readsBody && $0.statusCode == 200 }
+        } catch BoundedHTTPReader.Failure.tooLarge {
+            throw AITranslationSyncFailure.tooLarge
         } catch {
             try Task.checkCancellation()
             throw AITranslationS3Failure.network

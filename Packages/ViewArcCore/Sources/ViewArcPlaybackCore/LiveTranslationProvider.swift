@@ -174,10 +174,95 @@ enum TranslationPrompt {
     }
 }
 
-final class TranslationRedirectBlocker: NSObject, URLSessionTaskDelegate {
+final class TranslationRedirectBlocker: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private typealias ResponseBody = (Data, HTTPURLResponse)
+
+    private final class Transfer {
+        let continuation: CheckedContinuation<ResponseBody, any Error>
+        var response: HTTPURLResponse?
+        var limit = 0
+        var data = Data()
+
+        init(continuation: CheckedContinuation<ResponseBody, any Error>) { self.continuation = continuation }
+    }
+
+    private static let bodyLimit = 512 * 1_024
+    private static let errorBodyLimit = 16 * 1_024
+    // Registration, completion and buffer mutations all use this lock.
+    private let lock = NSLock()
+    private var transfers: [Int: Transfer] = [:]
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    func read(_ request: URLRequest, in session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        let cancellation = TranslationTransferCancellation()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                lock.withLock { transfers[task.taskIdentifier] = Transfer(continuation: continuation) }
+                cancellation.start(task)
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        let result = lock.withLock { () -> Result<ResponseBody, any Error>? in
+            guard let transfer = transfers[dataTask.taskIdentifier] else { return .failure(CancellationError()) }
+            guard let response = response as? HTTPURLResponse else { return .failure(LiveTranslationError.invalidResponse) }
+            if (300..<400).contains(response.statusCode) { return .failure(LiveTranslationError.redirected) }
+            let successful = (200..<300).contains(response.statusCode)
+            if response.expectedContentLength > Int64(Self.bodyLimit) {
+                return successful ? .failure(LiveTranslationError.invalidResponse) : .success((Data(), response))
+            }
+            transfer.response = response
+            transfer.limit = successful ? Self.bodyLimit : Self.errorBodyLimit
+            transfer.data.reserveCapacity(min(transfer.limit, max(0, Int(clamping: response.expectedContentLength))))
+            return nil
+        }
+        if let result {
+            finish(dataTask, with: result)
+            completionHandler(.cancel)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let result = lock.withLock { () -> Result<ResponseBody, any Error>? in
+            guard let transfer = transfers[dataTask.taskIdentifier], let response = transfer.response else { return nil }
+            let remaining = transfer.limit - transfer.data.count
+            if transfer.limit == Self.errorBodyLimit, data.count >= remaining {
+                transfer.data.append(data.prefix(remaining))
+                return .success((transfer.data, response))
+            }
+            guard data.count <= remaining else { return .failure(LiveTranslationError.invalidResponse) }
+            transfer.data.append(data)
+            return nil
+        }
+        if let result {
+            finish(dataTask, with: result)
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let transfer = lock.withLock { transfers.removeValue(forKey: task.taskIdentifier) }
+        guard let transfer else { return }
+        if let error { transfer.continuation.resume(throwing: error) }
+        else if let response = transfer.response { transfer.continuation.resume(returning: (transfer.data, response)) }
+        else { transfer.continuation.resume(throwing: LiveTranslationError.invalidResponse) }
+    }
+
+    private func finish(_ task: URLSessionTask, with result: Result<ResponseBody, any Error>) {
+        let transfer = lock.withLock { transfers.removeValue(forKey: task.taskIdentifier) }
+        transfer?.continuation.resume(with: result)
     }
 
     static func configuration() -> URLSessionConfiguration {
@@ -193,6 +278,29 @@ final class TranslationRedirectBlocker: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private final class TranslationTransferCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func start(_ task: URLSessionDataTask) {
+        let wasCancelled = lock.withLock {
+            self.task = task
+            return cancelled
+        }
+        task.resume()
+        if wasCancelled { task.cancel() }
+    }
+
+    func cancel() {
+        let task = lock.withLock {
+            cancelled = true
+            return self.task
+        }
+        task?.cancel()
+    }
+}
+
 struct TranslationHTTPFailure: Error {
     let status: Int
     let retryAfter: Double?
@@ -201,8 +309,9 @@ struct TranslationHTTPFailure: Error {
 }
 
 enum TranslationTransport {
+    private static let delegate = TranslationRedirectBlocker()
     private static let session = URLSession(configuration: TranslationRedirectBlocker.configuration(),
-                                            delegate: TranslationRedirectBlocker(), delegateQueue: nil)
+                                            delegate: delegate, delegateQueue: nil)
 
     static func jsonRequest(_ url: URL, header: String, key: String, body: [String: Any]) throws -> URLRequest {
         var request = URLRequest(url: url)
@@ -245,27 +354,7 @@ enum TranslationTransport {
     }
 
     private static func transfer(_ request: URLRequest) async throws -> Data {
-        let limit = 512 * 1_024
-        #if canImport(Darwin)
-        let (bytes, rawResponse) = try await session.bytes(for: request)
-        defer { bytes.task.cancel() }
-        guard let response = rawResponse as? HTTPURLResponse else { throw LiveTranslationError.invalidResponse }
-        if (300..<400).contains(response.statusCode) { throw LiveTranslationError.redirected }
-        var data = Data()
-        let bodyLimit = (200..<300).contains(response.statusCode) ? limit : 16 * 1_024
-        data.reserveCapacity(min(bodyLimit, max(0, Int(clamping: response.expectedContentLength))))
-        for try await byte in bytes {
-            if data.count == bodyLimit {
-                if bodyLimit == limit { throw LiveTranslationError.invalidResponse }
-                break
-            }
-            data.append(byte)
-        }
-        #else
-        let (data, rawResponse) = try await session.data(for: request)
-        guard let response = rawResponse as? HTTPURLResponse, data.count <= limit else { throw LiveTranslationError.invalidResponse }
-        if (300..<400).contains(response.statusCode) { throw LiveTranslationError.redirected }
-        #endif
+        let (data, response) = try await delegate.read(request, in: session)
         guard !(200..<300).contains(response.statusCode) else { return data }
         let message = String(decoding: data.prefix(16 * 1_024), as: UTF8.self).lowercased()
         let namesThinking = message.contains("thinkingconfig") || message.contains("thinkinglevel")

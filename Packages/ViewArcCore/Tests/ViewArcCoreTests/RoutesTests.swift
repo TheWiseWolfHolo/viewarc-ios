@@ -100,6 +100,41 @@ final class RoutesTests: XCTestCase {
         XCTAssertEqual(compatible["VideoBitRate"], "19500000")
     }
 
+    func testVideoIncompatibilityReasonsNeverNegotiateCopyOrLeakTokens() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        let reasons = [
+            "VideoResolutionNotSupported", "VideoFramerateNotSupported",
+            "AnamorphicVideoNotSupported", "InterlacedVideoNotSupported",
+        ]
+        var random = JellyfinPropertySeed(state: 0x402f)
+        for trial in 0..<160 {
+            let reason = reasons[trial % reasons.count]
+            let name = random.integer(2) == 0 ? "TranscodeReasons" : "transcodereasons"
+            let value = random.integer(2) == 0 ? reason.uppercased() : reason
+            let codec = random.integer(2) == 0 ? "hevc" : "h264"
+            let offered = "/Videos/show/master.m3u8?\(name)=ContainerNotSupported%2C\(value)&api_key=fixture-secret"
+            let source = try info("""
+                {"Id":"hls","SupportsTranscoding":true,"TranscodingUrl":"\(offered)",
+                 "MediaStreams":[{"Index":0,"Type":"Video","Codec":"\(codec)"}]}
+                """)
+            XCTAssertThrowsError(try client.playbackRoute(for: account, itemID: "show", info: source)) {
+                XCTAssertEqual($0 as? JellyfinError, .transcodingRequired)
+            }
+            let authorized = try client.playbackRoute(for: account, itemID: "show", info: source, allowTranscode: true)
+            XCTAssertEqual(authorized.mode, .transcode)
+            XCTAssertFalse(authorized.url.absoluteString.contains("fixture-secret"))
+            XCTAssertFalse(authorized.url.absoluteString.contains("VideoCodec=copy"))
+        }
+        let hidden = try info("""
+            {"Id":"hls","SupportsTranscoding":true,"TranscodingUrl":"/Videos/show/master.m3u8?custom=%2566ixture-secret",
+             "MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}
+            """)
+        XCTAssertThrowsError(try client.playbackRoute(for: account, itemID: "show", info: hidden, allowTranscode: true)) {
+            XCTAssertEqual($0 as? JellyfinError, .invalidMediaRoute)
+        }
+    }
+
     func testCompatibilityRequestDisablesCopyAndUsesConservativeCodecs() throws {
         let request = PlaybackInfoRequest(userId: "jellyfin-user", mediaSourceId: "hls-source",
                                           audioStreamIndex: 4, subtitleStreamIndex: 7,

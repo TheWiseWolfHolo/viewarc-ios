@@ -1,5 +1,14 @@
 # 实现与验证记录
 
+## 2026-12-09 全量加固、音频止卡与视觉翻新
+
+已将 `feature/ai-live-translation` 合入 `main` 并对齐远端，当前工作基线切回 `main`。本轮围绕 iPhone 音频卡顿根治、系统隐含不变量修复、性能热点优化、深浅色与 iPad／iPhone 界面翻新、新图标替换及自动化静态门禁完成重构。
+
+- **三引擎播放与 iPhone 音频止卡**：保留 AVPlayer（普通直放）、NativeVR（FFmpeg + VideoToolbox 硬解 + Direct Metal 渲染）和 libmpv（广格式与回退）三引擎架构。NativeVR 仅在首轮预卷等待视频帧，播放中不再因视频掉队暂停音频时钟；音频缓冲区下限改为 30 ms 滞回至 350 ms 恢复，预卷增至 250 ms，音频解码线程提升至 `.userInteractive` QoS，修复 FFmpeg seek 越界符号反转与自动 flush 后音频失声。配置 48 kHz 音频会话与 20 ms I/O 缓冲，为 libmpv 补齐音频缓冲与 iPhone 内存上限，并统一单源 `CMMotionManager`。
+- **渲染、VR 数学与协议不变量**：`DirectMetalVRRenderer` 画面与参数未变化时跳过 `nextDrawable()`，`CAMetalLayer` 属性变更回归主线程；修正 Metal 与 GLSL 的 EAC 3×2 边缘采样与标量 PQ 传递函数；修正持续偏航、极点、VR180 边界与校平数学；中继缓存按 AI 翻译开启按需采集，允许同路径与强 ETag 的 CDN 节点切换；替换全仓逐字节 HTTP 读流为块读，修复时间轴损坏静默清空、外挂字幕 UUID 归一化、目录回放缓存失效及 Keychain 重复写入。
+- **界面翻新与图标**：统一 `ArcTheme` 与响应式 `ArcLayout`，补齐浅色模式可读性、移除媒体卡片 `GeometryReader` 与 9 层叠加字幕描边、拆分播放器高频状态宿主并节流锁屏 Now Playing 刷新、升级播放器抽屉分段滑块与卡片按压微动效，并替换 1024×1024 应用图标。
+- **可自动执行约束与测试**：新增 `scripts/static-audit.py` 静态门禁；在 `Packages/ViewArcCore/Tests` 新增 20 组固定种子属性测试，在 `Tests/ViewArcTests` 修复旧测试并补齐音频缓冲、中继按需缓存、VR 边界、EAC 采样和播放生命周期回归测试；打包脚本改为按 `identity == "mpvkit"` 读取 `Package.resolved`。
+
 ## 2026-12-03 功能分支源码审计
 
 从 `feature/ai-live-translation` 的 `e745b69` 接手。审计开始时工作区干净，领先私有远端的 `ffc47a6` 三个提交。配置中的 Build 仍为 11。

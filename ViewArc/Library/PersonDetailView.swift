@@ -9,6 +9,8 @@ struct PersonDetailView: View {
     let name: String
     var initial: MediaItem?
     var initialTag: String?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var person: MediaItem?
     @State private var works: [MediaItem] = []
     @State private var profileIssue: String?
@@ -22,12 +24,16 @@ struct PersonDetailView: View {
     @State private var generation = UUID()
     @State private var expanded = false
     @State private var replaceWorksOnSuccess = false
+    @State private var scrolledPastHero = false
 
+    private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
+    private var headerHeight: CGFloat { verticalSizeClass == .compact ? 210 : 272 }
     private var context: Context { Context(personID: personID, sort: sort, filters: filters) }
     private var profile: MediaItem? { person?.id == personID ? person : initial }
     private var visibleWorks: [MediaItem] { loadedContext == context ? works : [] }
 
     var body: some View {
+        let height = headerHeight
         ScrollView {
             personHeader
             VStack(alignment: .leading, spacing: 18) {
@@ -46,13 +52,35 @@ struct PersonDetailView: View {
                 CatalogVideoFilterPills(filters: $filters)
                 worksGrid
             }
-            .padding(16).frame(maxWidth: 1060).frame(maxWidth: .infinity)
+            .padding(ArcLayout.pageInset(regularWidth: regularWidth)).frame(maxWidth: 1060).frame(maxWidth: .infinity)
         }
         .background(ArcPalette.background)
         .ignoresSafeArea(.container, edges: .top)
-        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > height * 0.65
+        } action: { _, visible in
+            withAnimation(.easeOut(duration: 0.2)) { scrolledPastHero = visible }
+        }
+        .navigationTitle(scrolledPastHero ? (profile?.name ?? name) : "").navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackground(scrolledPastHero ? .visible : .hidden, for: .navigationBar)
+        .toolbar {
+            if let profile {
+                ToolbarItem(placement: .topBarTrailing) {
+                    let favorite = model.userData.value(.favorite, item: profile, account: account)
+                    Button {
+                        Task { await setFavorite(profile, favorite: !favorite) }
+                    } label: {
+                        Image(systemName: favorite ? "heart.fill" : "heart")
+                            .foregroundStyle(favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
+                            .symbolEffect(.bounce, value: favorite)
+                    }
+                    .accessibilityLabel(favorite ? "取消收藏演员" : "收藏演员")
+                    .disabled(model.userData.isPending(.favorite, item: profile, account: account))
+                }
+            }
+        }
         .task(id: personID) { await loadProfile() }
         .task(id: context) { await reloadWorks() }
         .refreshable {
@@ -75,10 +103,10 @@ struct PersonDetailView: View {
                     .clipped()
                 HStack(alignment: .bottom, spacing: 14) {
                     PersonPortrait(model: model, account: account, personID: personID, name: name, tag: tag, diameter: 112)
-                        .overlay { Circle().strokeBorder(.white.opacity(0.26), lineWidth: 1) }
-                        .shadow(color: .black.opacity(0.4), radius: 18)
+                        .overlay { Circle().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 1) }
+                        .shadow(color: .black.opacity(0.28), radius: 16, x: 0, y: 6)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(name).font(.system(size: 28, weight: .bold)).accessibilityAddTraits(.isHeader)
+                        Text(name).font(.title.bold()).accessibilityAddTraits(.isHeader)
                         if let date = profile?.birthDate, !date.isEmpty {
                             Text(date.split(separator: "T", maxSplits: 1).first.map(String.init) ?? date)
                                 .font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
@@ -88,29 +116,17 @@ struct PersonDetailView: View {
                         }
                     }
                     Spacer(minLength: 0)
-                }.padding(16)
-            }
-            .overlay(alignment: .topTrailing) {
-                if let profile {
-                    let favorite = model.userData.value(.favorite, item: profile, account: account)
-                    ArcGlassCircleButton(title: favorite ? "取消收藏演员" : "收藏演员", symbol: favorite ? "heart.fill" : "heart", size: 40) {
-                        Task { await setFavorite(profile, favorite: !favorite) }
-                    }
-                    .foregroundStyle(favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
-                    .symbolEffect(.bounce, value: favorite)
-                    .disabled(model.userData.isPending(.favorite, item: profile, account: account))
-                    .padding(.trailing, 16).padding(.top, max(60, proxy.safeAreaInsets.top + 8))
-                }
+                }.padding(.horizontal, ArcLayout.pageInset(regularWidth: regularWidth)).padding(.bottom, 16)
             }
         }
-        .frame(height: 230)
+        .frame(height: headerHeight)
     }
 
     @ViewBuilder private var worksGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 12)], spacing: 16) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 16) {
             ForEach(visibleWorks) { item in
                 NavigationLink(value: item) { MediaCard(model: model, account: account, item: item, ratio: 2 / 3) }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ArcCardPressStyle())
             }
         }
         if let worksIssue {
@@ -219,6 +235,7 @@ struct PersonDetailView: View {
 struct FavoritesView: View {
     let model: AppModel
     let account: JellyfinAccount
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var entries: [MediaItem] = []
     @State private var scope = Scope.all
     @State private var offset: Int? = 0
@@ -238,8 +255,8 @@ struct FavoritesView: View {
                         ForEach(Scope.allCases, id: \.self) { item in
                             ArcFilterPill(title: item.rawValue, selected: scope == item) { scope = item }
                         }
-                    }.scrollTargetLayout()
-                }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+                    }
+                }.scrollIndicators(.hidden)
                 if visible.isEmpty, !loading, offset == nil, issue == nil {
                     ContentUnavailableView("没有收藏", systemImage: "heart")
                 }
@@ -274,7 +291,8 @@ struct FavoritesView: View {
     }
 
     private var grid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 12)], spacing: 16) {
+        let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 16) {
             ForEach(visible) { item in
                 NavigationLink(value: item) {
                     if item.kind == "Person" {
@@ -291,7 +309,7 @@ struct FavoritesView: View {
                     } else {
                         MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
                     }
-                }.buttonStyle(.plain)
+                }.buttonStyle(ArcCardPressStyle())
             }
         }
     }

@@ -4,7 +4,7 @@
 
 ## 登录与地址
 
-支持 HTTPS、自定义端口和反向代理路径。粘贴 Jellyfin Web 登录页地址时会清掉 `/web/index.html` 和页面参数。省略协议时，局域网地址和端口 8096 默认使用 HTTP，其余默认使用 HTTPS。访问 HTTP 需要在发送凭据前确认。iOS 按系统策略验证 TLS 和允许的请求。密码通过 POST JSON 交给服务器，Quick Connect 轮询按协议发送短期 secret。两个请求拒绝重定向。普通 GET 和 HEAD 允许原协议、原主机、原端口及原反向代理前缀内的重定向。 [用户端点](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/UserController.cs)、[Quick Connect](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/QuickConnectController.cs)
+支持 HTTPS、自定义端口和反向代理路径。粘贴 Jellyfin Web 登录页地址时会清掉 `/web/index.html` 和页面参数。省略协议时，局域网地址和端口 8096 默认使用 HTTP，其余默认使用 HTTPS。`Config/Info.plist` 启用 `NSAllowsLocalNetworking = true`（不开启 `NSAllowsArbitraryLoads`），仅局域网明文 HTTP 可经用户确认后连接，公网地址须使用 HTTPS。访问 HTTP 需要在发送凭据前确认。iOS 按系统策略验证 TLS 和允许的请求。密码通过 POST JSON 交给服务器，Quick Connect 轮询按协议发送短期 secret。两个请求拒绝重定向。普通 GET 和 HEAD 允许原协议、原主机、原端口及原反向代理前缀内的重定向。 [用户端点](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/UserController.cs)、[Quick Connect](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/QuickConnectController.cs)
 
 Token 放入设备专用 Keychain 项，API 请求为新旧服务器提供 `Authorization` 和 `X-Emby-Authorization` 两种请求头。账号移除会删除本机凭据。Jellyfin 在权限不足时也会返回 401，应用此时会向同一服务器请求当前用户身份。身份仍有效就提示权限不足，身份失效才重新登录。 [授权头解析](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Server.Implementations/Security/AuthorizationContext.cs)、[目录可见性](https://github.com/jellyfin/jellyfin/blob/83d0d0e7f76e23e2e085c8ff67d28b772d35967d/Jellyfin.Api/Controllers/ItemsController.cs)
 

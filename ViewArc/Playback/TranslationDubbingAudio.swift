@@ -5,53 +5,25 @@ import Foundation
 final class TranslationDubbingAudio: @unchecked Sendable {
     enum Event: Sendable { case started, drained, unavailable }
 
-    private struct Chunk {
-        let pcm: Data
-        let time: Double
-        var frames: Int { pcm.count / 2 }
-        var end: Double { time + Double(frames) / 24_000 }
-    }
-
     private let audioQueue = DispatchQueue(label: "app.viewarc.translation-audio", qos: .userInitiated)
     private let onEvent: @Sendable (Event) -> Void
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var format: AVAudioFormat?
-    private var pending: [Chunk] = []
+    private var timeline = TranslationDubbingQueue()
     private var scheduledCount = 0
     private var scheduledThrough = 0.0
     private var outputGeneration: UInt64 = 0
-    private var interrupted = false
     private var position = 0.0
     private var volume: Float = 1
     private var stopped = false
-    private var sessionObservers: [any NSObjectProtocol] = []
     private var engineObserver: (any NSObjectProtocol)?
 
     init(onEvent: @escaping @Sendable (Event) -> Void) {
         self.onEvent = onEvent
-        let center = NotificationCenter.default
-        let session = AVAudioSession.sharedInstance()
-        sessionObservers = [center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: nil) { [weak self] note in
-            guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
-            let interrupted = type == .began
-            self?.audioQueue.async { [weak self] in
-                guard let self, !self.stopped else { return }
-                self.interrupted = interrupted
-                self.resetOutput()
-            }
-        }, center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: nil) { [weak self] _ in
-            self?.audioQueue.async { [weak self] in
-                guard let self, !self.stopped else { return }
-                self.interrupted = false
-                self.resetOutput()
-            }
-        }]
     }
 
     deinit {
-        for observer in sessionObservers { NotificationCenter.default.removeObserver(observer) }
         if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
     }
 
@@ -69,14 +41,18 @@ final class TranslationDubbingAudio: @unchecked Sendable {
 
     func enqueue(_ pcm: Data, at position: Double) {
         audioQueue.async {
-            guard !self.stopped, pcm.count >= 2,
-                  pcm.count.isMultiple(of: 2), position.isFinite else { return }
-            let lastEnd = self.pending.last?.end ?? self.scheduledThrough
-            let delay = lastEnd - position
-            let chunk = Chunk(pcm: pcm, time: delay > 0 && delay <= 0.25 ? lastEnd : position)
-            guard chunk.end > self.position, position <= self.position + 6, self.pending.count < 60 else { return }
-            self.pending.append(chunk)
+            guard !self.stopped else { return }
+            self.timeline.enqueue(pcm, at: position, playhead: self.position)
             self.deliver()
+        }
+    }
+
+    func setInterrupted(_ interrupted: Bool) {
+        audioQueue.async {
+            guard !self.stopped, interrupted != self.timeline.interrupted else { return }
+            self.timeline.interrupted = interrupted
+            if interrupted { self.resetOutput() }
+            else { self.deliver() }
         }
     }
 
@@ -87,7 +63,7 @@ final class TranslationDubbingAudio: @unchecked Sendable {
     private func stopOutput() {
         guard !stopped else { return }
         stopped = true
-        pending.removeAll()
+        timeline.clear()
         resetOutput()
     }
 
@@ -107,10 +83,9 @@ final class TranslationDubbingAudio: @unchecked Sendable {
     }
 
     private func deliver() {
-        guard !interrupted, position.isFinite else { return }
+        guard !timeline.interrupted, position.isFinite else { return }
         if engine?.isRunning == false { resetOutput() }
-        while let next = pending.first, next.time <= position + 0.08 {
-            pending.removeFirst()
+        while let next = timeline.takeReady(at: position, scheduledThrough: scheduledThrough) {
             let start = max(position, scheduledThrough, next.time)
             guard next.end > start else { continue }
             if engine == nil, !configureOutput() {
@@ -172,4 +147,36 @@ final class TranslationDubbingAudio: @unchecked Sendable {
         self.format = format
         return true
     }
+}
+
+struct TranslationDubbingQueue {
+    struct Chunk {
+        let pcm: Data
+        let time: Double
+        var frames: Int { pcm.count / 2 }
+        var end: Double { time + Double(frames) / 24_000 }
+    }
+
+    private var pending: [Chunk] = []
+    var interrupted = false
+
+    mutating func enqueue(_ pcm: Data, at time: Double, playhead: Double) {
+        guard pcm.count >= 2, pcm.count.isMultiple(of: 2), time.isFinite,
+              time <= playhead + 6, pending.count < 60 else { return }
+        let chunk = Chunk(pcm: pcm, time: time)
+        guard chunk.end > playhead else { return }
+        let index = pending.firstIndex { $0.time > time } ?? pending.endIndex
+        pending.insert(chunk, at: index)
+    }
+
+    mutating func takeReady(at position: Double, scheduledThrough: Double) -> Chunk? {
+        guard !interrupted, let next = pending.first else { return nil }
+        let delay = scheduledThrough - next.time
+        let time = delay > 0 && delay <= 0.25 ? scheduledThrough : next.time
+        guard time <= position + 0.08 else { return nil }
+        pending.removeFirst()
+        return Chunk(pcm: next.pcm, time: time)
+    }
+
+    mutating func clear() { pending.removeAll() }
 }

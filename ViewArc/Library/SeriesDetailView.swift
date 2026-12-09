@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 import ViewArcCore
 
 @MainActor
@@ -7,6 +6,9 @@ struct SeriesDetailView: View {
     let model: AppModel
     let account: JellyfinAccount
     let item: MediaItem
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
     @State private var seasons: [MediaItem] = []
     @State private var seasonID: String?
     @State private var episodes: [MediaItem] = []
@@ -23,37 +25,50 @@ struct SeriesDetailView: View {
     private var loading: Bool { loadingSeasons || loadingEpisodes }
 
     var body: some View {
-        let pad = UIDevice.current.userInterfaceIdiom == .pad
-        let heroHeight: CGFloat = pad ? 480 : 380
+        let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
+        let heroHeight = ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact)
+        let inset = ArcLayout.pageInset(regularWidth: regularWidth)
         ScrollView {
             ArcDetailHero(model: model, account: account, item: displayedItem, height: heroHeight) {
-                Text(displayedItem.name).font(.system(size: 28, weight: .bold))
+                Text(displayedItem.name).font(.title.bold())
                     .lineLimit(2).accessibilityAddTraits(.isHeader)
             }
             LazyVStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 7) {
                     if let year = displayedItem.productionYear { Text(String(year)).foregroundStyle(ArcTheme.textSecondary) }
                     if let score = displayedItem.catalogRating {
-                        Label(score, systemImage: "star.fill").foregroundStyle(Color(hex: 0xE9B95D))
+                        Label(score, systemImage: "star.fill").foregroundStyle(ArcTheme.ratingGold)
                     }
                 }.font(.subheadline.monospacedDigit())
                 if let next = episodes.first(where: { !model.userData.value(.watched, item: $0, account: account) }) ?? episodes.first {
                     NavigationLink(value: CatalogRoute.play(item: next, siblings: episodes)) {
                         Label("观看下一集", systemImage: "play.fill")
-                    }.buttonStyle(ArcPrimaryButtonStyle())
+                    }.buttonStyle(ArcPrimaryButtonStyle(width: regularWidth ? 260 : nil))
                 }
                 if let overview = displayedItem.overview, !overview.isEmpty {
                     MediaSynopsis(text: overview, expanded: $overviewExpanded)
                 }
                 CastShelf(model: model, account: account, people: displayedItem.people)
-                HStack {
+                HStack(alignment: .center) {
                     ArcSectionHeader(title: "剧集")
                     Spacer()
                     if !seasons.isEmpty {
-                        LabeledContent("季") {
+                        let currentSeasonName = seasons.first(where: { $0.id == seasonID })?.name ?? "选择季"
+                        Menu {
                             Picker("季", selection: $seasonID) {
                                 ForEach(seasons, id: \.id) { Text($0.name).tag(Optional($0.id)) }
-                            }.pickerStyle(.menu)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(currentSeasonName).lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ArcTheme.accent)
+                            .padding(.horizontal, 12).frame(minHeight: 34)
+                            .background(ArcTheme.surfacePillSelected, in: Capsule())
+                            .overlay { Capsule().strokeBorder(ArcTheme.accent.opacity(0.45), lineWidth: 0.5) }
+                            .frame(minHeight: 44).contentShape(Rectangle())
                         }
                     }
                 }
@@ -61,23 +76,36 @@ struct SeriesDetailView: View {
                 if let issue { LoadProblem(message: issue) { Task { await loadSeasons() } } }
                 if !loading, episodes.isEmpty, issue == nil { ContentUnavailableView("没有可见剧集", systemImage: "tv") }
                 ForEach(episodes, id: \.id) { episode in
+                    let rowShape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
                     NavigationLink(value: CatalogRoute.episode(item: episode, siblings: episodes)) {
                         HStack(spacing: 12) {
                             MediaArtwork(model: model, account: account, item: episode, width: 300, ratio: 16 / 9,
-                                         preferred: [.thumb, .backdrop, .primary]).frame(width: 120)
+                                         preferred: [.thumb, .backdrop, .primary], cornerRadius: ArcRadius.sm)
+                                .frame(width: 124)
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(episode.name).font(.headline)
-                                if let index = episode.indexNumber { Text("第 \(index) 集").font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary) }
+                                Text(episode.name).font(.subheadline.weight(.semibold)).foregroundStyle(ArcTheme.textPrimary).lineLimit(2)
+                                if let index = episode.indexNumber {
+                                    Text("第 \(index) 集").font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary)
+                                }
                                 if model.userData.value(.watched, item: episode, account: account) {
                                     Label("已观看", systemImage: "checkmark.circle.fill").font(.caption2).foregroundStyle(ArcTheme.watched)
                                 }
                             }
                             Spacer(minLength: 0)
                         }
-                    }.buttonStyle(.plain)
+                        .padding(10)
+                        .background(ArcTheme.surfaceCard, in: rowShape)
+                        .overlay {
+                            if colorScheme == .dark {
+                                rowShape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
+                            }
+                        }
+                        .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
+                        .contentShape(rowShape)
+                    }.buttonStyle(ArcCardPressStyle())
                     .contextMenu { CatalogItemActions(model: model, account: account, item: episode) }
                 }
-            }.padding(.horizontal, pad ? 24 : 16).padding(.bottom, 20)
+            }.padding(.horizontal, inset).padding(.bottom, 20)
                 .frame(maxWidth: 960).frame(maxWidth: .infinity)
         }
         .background(ArcPalette.background)

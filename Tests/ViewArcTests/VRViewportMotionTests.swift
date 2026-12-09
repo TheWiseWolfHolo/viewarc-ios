@@ -72,6 +72,77 @@ final class VRViewportMotionTests: XCTestCase {
         XCTAssertEqual(reversed.x, edge - 0.06, accuracy: 0.0001)
     }
 
+    func testYawStaysContinuousAcrossRepeatedFullTurns() {
+        for horizonLock in [false, true] {
+            var previous: Double?
+            var viewport = VRViewportMotion()
+            let limit = Double.pi / 2
+            for degrees in stride(from: 150, through: 570, by: 5) {
+                let yaw = Double(degrees) * .pi / 180
+                let rotation = ProjectionMath.orientation(yaw: yaw, pitch: 0)
+                let pose = VRViewportMotion.deviceAngles(rotation, previousYaw: previous, horizonLock: horizonLock)
+                XCTAssertEqual(pose.x, yaw, accuracy: 0.00001)
+                previous = pose.x
+                XCTAssertEqual(viewport.angles(device: SIMD2(pose.x, pose.y), tilt: 0, yawLimit: limit).x,
+                               limit, accuracy: 0.00001)
+            }
+        }
+    }
+
+    func testHorizonFlickDoesNotFlipPitch() {
+        let yaw = 2.3
+        let pitch = 0.04
+        let rotation = ProjectionMath.orientation(yaw: yaw, pitch: pitch)
+        let pose = VRViewportMotion.deviceAngles(rotation, previousYaw: 0, horizonLock: true)
+        XCTAssertEqual(pose.x, yaw, accuracy: 0.00001)
+        XCTAssertEqual(pose.y, pitch, accuracy: 0.00001)
+    }
+
+    func testTinyDragAtEitherBoundaryNeverJumpsWhenGyroscopeReverses() {
+        let limit = 0.6
+        for side in [-1.0, 1.0] {
+            var original = VRViewportMotion()
+            _ = original.angles(device: SIMD2(side * 1.1, 0), tilt: 0, yawLimit: limit)
+            for drag in [-0.001, -0.00001, 0, 0.00001, 0.001] {
+                var viewport = original
+                var control = original
+                viewport.rotate(yaw: drag, pitch: 0)
+                _ = viewport.angles(device: SIMD2(side * 1.1, 0), tilt: 0, yawLimit: limit)
+                let reverse = SIMD2(side * 1.06, 0)
+                let moved = viewport.angles(device: reverse, tilt: 0, yawLimit: limit).x
+                let reference = control.angles(device: reverse, tilt: 0, yawLimit: limit).x
+                XCTAssertLessThanOrEqual(abs(moved - reference), abs(drag) + 0.000001)
+            }
+        }
+    }
+
+    @MainActor
+    func testCalibrateLevelPreservesViewInBothViewports() {
+        var settings = VRSettings()
+        settings.projection = .vr180
+        settings.motionEnabled = false
+        settings.tiltOffset = 12
+        let normal = VRStateController()
+        let direct = DirectVRViewport()
+        let owner = NSObject()
+        _ = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                         resetGeneration: 0, targetTimestamp: 1, frameInterval: 1.0 / 60)
+        normal.rotate(yaw: 0.7, pitch: -0.15)
+        direct.submit(.rotate(0.7, -0.15))
+        let beforeNormal = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                                        resetGeneration: 0, targetTimestamp: 2, frameInterval: 1.0 / 60)
+        let beforeDirect = direct.frame(settings: settings, orientation: .landscapeLeft, targetTimestamp: 2, interval: 1.0 / 60)
+        normal.calibrateLevel()
+        direct.submit(.calibrate)
+        let afterNormal = normal.frame(settings: settings, interface: .landscapeLeft, owner: owner,
+                                       resetGeneration: 0, targetTimestamp: 3, frameInterval: 1.0 / 60)
+        let afterDirect = direct.frame(settings: settings, orientation: .landscapeLeft, targetTimestamp: 3, interval: 1.0 / 60)
+        XCTAssertFalse(VRViewportMotion.rotationChanged(beforeNormal.rotation, afterNormal.rotation))
+        XCTAssertFalse(VRViewportMotion.rotationChanged(beforeDirect.rotation, afterDirect.rotation))
+        XCTAssertEqual(afterNormal.subtitleAnchorYaw, 0.7, accuracy: 0.00001)
+        XCTAssertEqual(afterDirect.subtitleAnchorYaw, 0.7, accuracy: 0.00001)
+    }
+
     func testIntegratedInertiaMovesOnFirstCallbackAndIsRefreshRateIndependent() {
         var at120Hz = VRViewportMotion()
         var at60Hz = VRViewportMotion()

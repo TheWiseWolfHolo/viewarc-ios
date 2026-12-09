@@ -105,7 +105,7 @@ private struct AppRoot: View {
         }
         .sheet(isPresented: $showingSettings) {
             NavigationStack {
-                SettingsView(model: model) { addingFromSettings = true }
+                SettingsView(model: model, showsDismissButton: true) { addingFromSettings = true }
             }
             .sheet(isPresented: $addingFromSettings) { NavigationStack { ServerLoginView(model: model) } }
         }
@@ -132,7 +132,15 @@ private struct AppRoot: View {
                         Button("重试") { Task { await model.retryPlaybackReport() } }
                             .frame(minHeight: 44)
                     }
-                    ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 28) { model.clearReportIssue() }
+                    Button { model.clearReportIssue() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(ArcTheme.textSecondary)
+                            .frame(minWidth: 40, minHeight: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭提示")
                 }
                 .padding(.leading, 12)
                 .background(.regularMaterial, in: .rect(cornerRadius: 12))
@@ -528,7 +536,21 @@ final class AppModel {
         return active.keychainCredential == account.keychainCredential
     }
 
+    private static let preferenceIDLock = NSLock()
+    private static var preferenceIDCache: [String: String] = [:]
+
     static func preferenceID(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        preferenceIDLock.lock()
+        if let cached = preferenceIDCache[value] {
+            preferenceIDLock.unlock()
+            return cached
+        }
+        preferenceIDLock.unlock()
+        let hashed = SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        preferenceIDLock.lock()
+        if preferenceIDCache.count >= 512 { preferenceIDCache.removeAll(keepingCapacity: true) }
+        preferenceIDCache[value] = hashed
+        preferenceIDLock.unlock()
+        return hashed
     }
 }

@@ -22,7 +22,7 @@ final class DirectVRViewport: @unchecked Sendable {
 
     private let pending = OSAllocatedUnfairLock(initialState: [Input]())
     private let renderLock = NSLock()
-    private let motion = MotionOrientation()
+    private let motion = MotionOrientation.Tracker()
     private var viewport = VRViewportMotion()
     private var current = ProjectionMath.orientation(yaw: 0, pitch: 0)
     private var previousDeviceYaw: Double?
@@ -47,6 +47,7 @@ final class DirectVRViewport: @unchecked Sendable {
             return result
         }
         let fov = settings.constrainedFieldOfView
+        let tilt = settings.constrainedTiltOffset * .pi / 180
         for input in inputs {
             switch input {
             case let .pan(horizontal, vertical, height):
@@ -64,14 +65,15 @@ final class DirectVRViewport: @unchecked Sendable {
                 previousDeviceYaw = nil
                 subtitleAnchorYaw = 0
             case .calibrate:
-                subtitleAnchorYaw = Float(VRViewportMotion.deviceAngles(current, previousYaw: nil, horizonLock: false).x)
+                let angles = VRViewportMotion.deviceAngles(current, previousYaw: nil, horizonLock: false)
+                subtitleAnchorYaw = Float(angles.x)
+                viewport.preserveView(at: SIMD2(angles.x, angles.y), tilt: tilt)
                 motion.reset()
                 previousDeviceYaw = nil
             }
         }
         let motionEnabled = settings.projection != .flat && settings.motionEnabled
         motion.setActive(motionEnabled)
-        let tilt = settings.constrainedTiltOffset * .pi / 180
         if !motionEnabled, previousDeviceYaw != nil {
             let held = VRViewportMotion.deviceAngles(current, previousYaw: nil, horizonLock: true)
             viewport.preserveView(at: SIMD2(held.x, held.y), tilt: tilt)
@@ -88,9 +90,6 @@ final class DirectVRViewport: @unchecked Sendable {
         if motionEnabled {
             let pose = motion.orientation(for: orientation, targetTimestamp: targetTimestamp)
             device = VRViewportMotion.deviceAngles(pose, previousYaw: previousDeviceYaw, horizonLock: settings.horizonLock)
-            if let limit, abs(device.x) > limit, let previousDeviceYaw {
-                device.x = previousDeviceYaw + (device.x - previousDeviceYaw).remainder(dividingBy: 2 * .pi)
-            }
             previousDeviceYaw = device.x
         }
         let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: tilt, yawLimit: limit)

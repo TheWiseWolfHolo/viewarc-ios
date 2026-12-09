@@ -1,4 +1,5 @@
 import CoreVideo
+import Foundation
 import MetalKit
 import XCTest
 import simd
@@ -31,6 +32,72 @@ final class PanoramaRenderingTests: XCTestCase {
         let direction = PanoramaHemisphere.inFront(backward).act(SIMD3<Float>(0, 0, 1))
         XCTAssertGreaterThan(direction.z, 0)
         XCTAssertEqual(simd_length(direction), 1, accuracy: 0.00001)
+    }
+
+    func testBothGLSLEACPassesKeepPaddingInsideEachTile() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "PanoramaGPU", withExtension: "glsl"))
+        let shader = try String(contentsOf: url, encoding: .utf8)
+        let tile = "vec2 tile = vec2(1.0 / 3.0 - padding.x * 2.0, 0.5 - padding.y * 2.0);"
+        let lower = "vec2 lower = vec2(padding.x + grid.x / 3.0, padding.y + grid.y * 0.5);"
+        XCTAssertEqual(shader.components(separatedBy: tile).count - 1, 2)
+        XCTAssertEqual(shader.components(separatedBy: lower).count - 1, 2)
+    }
+
+    func testMetalEACFrontFaceSamplesInsideItsPaddedTileAtBothEdges() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable on this simulator") }
+        let library = try XCTUnwrap(device.makeDefaultLibrary())
+        let pipelineDescription = MTLRenderPipelineDescriptor()
+        pipelineDescription.vertexFunction = try XCTUnwrap(library.makeFunction(name: "panoramaVertex"))
+        pipelineDescription.fragmentFunction = try XCTUnwrap(library.makeFunction(name: "panoramaFragment"))
+        pipelineDescription.colorAttachments[0].pixelFormat = .rgba8Unorm
+        let pipeline = try device.makeRenderPipelineState(descriptor: pipelineDescription)
+        let commands = try XCTUnwrap(device.makeCommandQueue())
+
+        let width = 30
+        let height = 20
+        let atlasDescription = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        atlasDescription.storageMode = .shared
+        atlasDescription.usage = .shaderRead
+        let atlas = try XCTUnwrap(device.makeTexture(descriptor: atlasDescription))
+        let pixels: [UInt8] = (0..<(width * height)).flatMap { position -> [UInt8] in
+            let isFrontInterior = (12..<18).contains(position % width) && (2..<8).contains(position / width)
+            return isFrontInterior ? [0, 255, 0, 255] : [255, 0, 0, 255]
+        }
+        pixels.withUnsafeBytes { bytes in
+            atlas.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                          withBytes: bytes.baseAddress!, bytesPerRow: width * 4)
+        }
+
+        let outputDescription = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        outputDescription.storageMode = .shared
+        outputDescription.usage = .renderTarget
+        let output = try XCTUnwrap(device.makeTexture(descriptor: outputDescription))
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = output
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        var uniforms = PanoramaUniforms(rotation: SIMD4(0, 0, 0, 1), toneCurve: .zero,
+            eyeSize: SIMD2(Float(width), Float(height)), eyeOrigin: .zero, projection: 9, colorFlags: 0,
+            ycbcrLevels: .zero, ycbcrWeights: .zero, geometry: SIMD4(1, 1, Float(width), Float(height)),
+            optics: .zero, layout: .zero, appearance: .zero, fisheyeParams: .zero, fisheyeOffsets: .zero, fisheyePoly: .zero)
+        for yaw in [-0.78, 0.78] {
+            uniforms.rotation = ProjectionMath.orientation(yaw: yaw, pitch: 0).vector
+            let command = try XCTUnwrap(commands.makeCommandBuffer())
+            let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentTexture(atlas, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<PanoramaUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            var pixel = [UInt8](repeating: 0, count: 4)
+            pixel.withUnsafeMutableBytes { bytes in
+                output.getBytes(bytes.baseAddress!, bytesPerRow: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
+            }
+            XCTAssertEqual(pixel, [0, 255, 0, 255], "Yaw \(yaw) sampled outside the padded front face")
+        }
     }
 
     @MainActor

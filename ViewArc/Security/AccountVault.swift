@@ -15,9 +15,13 @@ struct AccountVault {
         try check(status)
         guard let records = raw as? [[String: Any]] else { throw AccountVaultError.invalidRecord }
         let decoder = JSONDecoder()
-        return records.compactMap { attributes in
-            guard let metadata = attributes[kSecAttrGeneric as String] as? Data else { return nil as AccountProfile? }
-            return try? decoder.decode(AccountProfile.self, from: metadata)
+        return records.compactMap { attributes -> AccountProfile? in
+            guard let metadata = attributes[kSecAttrGeneric as String] as? Data,
+                  let profile = try? decoder.decode(AccountProfile.self, from: metadata),
+                  attributes[kSecAttrAccount as String] as? String == profile.id else {
+                return nil
+            }
+            return profile
         }
         .sorted { lhs, rhs in
             let order = lhs.serverName.localizedStandardCompare(rhs.serverName)
@@ -29,23 +33,8 @@ struct AccountVault {
     func save(_ account: JellyfinAccount) throws {
         let profile = account.profile
         let query = baseQuery(profile)
-        let values: [String: Any] = [
-            kSecValueData as String: account.keychainCredential,
-            kSecAttrGeneric as String: try JSONEncoder().encode(profile),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updated = SecItemUpdate(query as CFDictionary, values as CFDictionary)
-        if updated == errSecItemNotFound {
-            let record = query.merging(values) { _, new in new }
-            let added = SecItemAdd(record as CFDictionary, nil)
-            if added == errSecDuplicateItem {
-                try check(SecItemUpdate(query as CFDictionary, values as CFDictionary))
-            } else {
-                try check(added)
-            }
-        } else {
-            try check(updated)
-        }
+        let metadata = try JSONEncoder().encode(profile)
+        try check(KeychainStore.save(account.keychainCredential, matching: query, metadata: metadata))
     }
 
     func account(for profile: AccountProfile) throws -> JellyfinAccount {

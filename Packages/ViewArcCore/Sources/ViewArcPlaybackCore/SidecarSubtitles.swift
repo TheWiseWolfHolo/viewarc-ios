@@ -79,6 +79,8 @@ public struct SidecarSubtitleDocument: Sendable {
     public enum InvalidSubtitle: Error, Equatable { case encoding, format, empty, sizeLimit }
     public static let maximumBytes = 8 * 1024 * 1024
     public let cues: [SidecarSubtitleCue]
+    private static let italicMarker = try! NSRegularExpression(pattern: #"(?i)<i>|\\i1"#)
+    private static let markup = try! NSRegularExpression(pattern: #"\{[^}]*\}|<[^>]*>"#)
     private let latestEnds: [Double]
 
     public init(data: Data, format: SidecarSubtitleFormat, encoding: SidecarSubtitleEncoding = .automatic) throws {
@@ -174,8 +176,9 @@ public struct SidecarSubtitleDocument: Sendable {
     }
 
     private static func cue(start: Double, end: Double, text: String) -> SidecarSubtitleCue? {
-        let italic = text.range(of: #"(?i)<i>|\\i1"#, options: .regularExpression) != nil
-        var caption = text.replacingOccurrences(of: #"\{[^}]*\}|<[^>]*>"#, with: "", options: .regularExpression)
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let italic = italicMarker.firstMatch(in: text, range: range) != nil
+        var caption = markup.stringByReplacingMatches(in: text, range: range, withTemplate: "")
             .replacingOccurrences(of: "\\N", with: "\n").replacingOccurrences(of: "\\n", with: "\n")
             .replacingOccurrences(of: "\\h", with: " ")
         for (encoded, value) in [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&amp;", "&")] {

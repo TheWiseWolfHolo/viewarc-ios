@@ -18,9 +18,8 @@ struct CatalogVideoFilterPills: View {
                 if showsFavorite {
                     ArcFilterPill(title: "已收藏", selected: filters.favorite) { filters.favorite.toggle() }
                 }
-            }.scrollTargetLayout()
+            }
         }
-        .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
         .scrollIndicators(.hidden)
     }
 }

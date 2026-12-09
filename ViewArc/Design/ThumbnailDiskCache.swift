@@ -50,6 +50,7 @@ actor ThumbnailDiskCache {
     private var clearedThrough = 0
     private var accountClearedThrough: [String: Int] = [:]
     private var disabledAccounts: Set<String> = []
+    private var createdDirectories: Set<String> = []
     private var enabled = true
 
     init(directory: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
@@ -66,7 +67,6 @@ actor ThumbnailDiskCache {
               let file = fileURL(key) else { return nil }
         let now = Date()
         guard now.timeIntervalSince(entry.written) < Self.maxAge,
-              let info = entryInfo(at: file), info.bytes == entry.bytes,
               let data = try? Data(contentsOf: file), data.count == entry.bytes else {
             _ = discard(key)
             return nil
@@ -90,8 +90,11 @@ actor ThumbnailDiskCache {
         guard bytes - oldBytes + data.count <= byteLimit,
               !addsEntry || (entries?.count ?? 0) < Self.entryLimit else { return }
         do {
-            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true,
-                                            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            if !createdDirectories.contains(key.accountDigest) {
+                try fileManager.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+                createdDirectories.insert(key.accountDigest)
+            }
             try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             let now = Date()
             entries?[key] = Entry(bytes: data.count, written: now, accessed: now, persistedAccess: now)
@@ -130,6 +133,7 @@ actor ThumbnailDiskCache {
             if fileManager.fileExists(atPath: target.path) { try fileManager.removeItem(at: target) }
             if let accountDigest {
                 disabledAccounts.remove(accountDigest)
+                createdDirectories.remove(accountDigest)
                 if let keys = entries?.keys.filter({ $0.accountDigest == accountDigest }) {
                     for key in keys { bytes -= entries?.removeValue(forKey: key)?.bytes ?? 0 }
                 }
@@ -137,6 +141,7 @@ actor ThumbnailDiskCache {
                 entries = nil
                 bytes = 0
                 disabledAccounts.removeAll()
+                createdDirectories.removeAll()
                 enabled = true
             }
             return true

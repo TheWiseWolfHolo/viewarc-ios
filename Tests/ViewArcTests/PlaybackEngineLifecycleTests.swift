@@ -1,3 +1,6 @@
+import AVFAudio
+import Foundation
+import SwiftUI
 import ViewArcCore
 import XCTest
 @testable import ViewArc
@@ -57,6 +60,68 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
         await next.flush()
         let events = await log.events
         XCTAssertEqual(events, [.started(2, -1), .stopped(8, -1), .started(0, -1)])
+    }
+
+    @MainActor
+    func testAudioInterruptionGatesOrderedDubbingChunksUntilPlaybackReactivates() {
+        let lifecycle = AudioLifecycleController()
+        var timeline = TranslationDubbingQueue()
+        var wantsResume = false
+        lifecycle.observe { event in
+            switch event {
+            case .interruptionBegan: timeline.interrupted = true
+            case .interruptionEnded(let shouldResume): wantsResume = shouldResume
+            default: break
+            }
+        }
+        defer { lifecycle.stopObserving() }
+
+        let session = AVAudioSession.sharedInstance()
+        let center = NotificationCenter.default
+        center.post(name: AVAudioSession.interruptionNotification, object: session, userInfo: [
+            AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue
+        ])
+        let pcm = Data(repeating: 0, count: 4_800)
+        timeline.enqueue(pcm, at: 1.05, playhead: 1)
+        timeline.enqueue(pcm, at: 1.01, playhead: 1)
+        XCTAssertNil(timeline.takeReady(at: 1, scheduledThrough: 0))
+        center.post(name: AVAudioSession.interruptionNotification, object: session, userInfo: [
+            AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue,
+            AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue
+        ])
+        XCTAssertTrue(wantsResume)
+        XCTAssertNil(timeline.takeReady(at: 1, scheduledThrough: 0))
+        timeline.interrupted = false
+        XCTAssertEqual(timeline.takeReady(at: 1, scheduledThrough: 0)?.time, 1.01)
+        XCTAssertEqual(timeline.takeReady(at: 1, scheduledThrough: 0)?.time, 1.05)
+        XCTAssertNil(timeline.takeReady(at: 1, scheduledThrough: 0))
+    }
+
+    @MainActor
+    func testRejectedRelayLeavesPlaybackFailedAfterLaterLifecycleEvents() async throws {
+        let client = JellyfinClient()
+        let server = try ServerAddress("https://media.example")
+        let otherServer = try ServerAddress("https://other.example")
+        let profile = AccountProfile(server: server, serverName: "Test", userID: "1", username: "testing")
+        let otherProfile = AccountProfile(server: otherServer, serverName: "Other", userID: "1", username: "testing")
+        let account = try JellyfinAccount(profile: profile, keychainCredential: Data("fixture-token".utf8))
+        let otherAccount = try JellyfinAccount(profile: otherProfile, keychainCredential: Data("other-fixture-token".utf8))
+        let info = try JSONDecoder().decode(PlaybackInfo.self, from: Data(
+            #"{"MediaSources":[{"Id":"source","Container":"mp4","SupportsDirectPlay":true}]}"#.utf8))
+        let route = try client.playbackRoute(for: account, itemID: "fixture", info: info)
+        let playback = PlaybackController()
+        await playback.open(.init(route: route, authorization: client.playbackAuthorization(for: otherAccount)))
+        let generation = playback.transportGeneration
+        XCTAssertEqual(playback.status, .failed)
+        XCTAssertNil(playback.player.currentItem)
+        playback.setScenePhase(.background)
+        playback.setScenePhase(.active)
+        playback.seek(to: 1)
+        playback.togglePlayback()
+        XCTAssertEqual(playback.status, .failed)
+        XCTAssertEqual(playback.transportGeneration, generation)
+        XCTAssertFalse(playback.isPlaying)
+        playback.close()
     }
 
     func testSubtitleOptionsReserveSpaceAndRetainOriginalASSStyling() {

@@ -10,6 +10,7 @@ struct PersonPortrait: View {
     let tag: String?
     var diameter: CGFloat = 84
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
     @State private var loaded: (request: PortraitRequest, image: UIImage)?
 
     private var reference: ImageReference? {
@@ -24,26 +25,28 @@ struct PersonPortrait: View {
         let width = width
         let request = PortraitRequest(accountID: account.profile.id, reference: reference, width: width)
         let cached = reference.flatMap { model.thumbnails.cachedImage(for: account, reference: $0, width: width) }
-        GeometryReader { geometry in
-            ZStack {
-                if let image = cached ?? (loaded?.request == request ? loaded?.image : nil) {
-                    Image(uiImage: image)
-                        .resizable().scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
-                } else {
-                    Circle()
-                        .fill(LinearGradient(colors: [Color(hex: 0x242836), Color(hex: 0x151822)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Text(String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)))
-                        .font(.system(size: diameter * 0.37, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
+        ZStack {
+            if let image = cached ?? (loaded?.request == request ? loaded?.image : nil) {
+                Image(uiImage: image)
+                    .resizable().scaledToFill()
+                    .frame(width: diameter, height: diameter, alignment: .top)
+            } else {
+                Circle()
+                    .fill(LinearGradient(colors: [ArcTheme.accent.opacity(colorScheme == .dark ? 0.28 : 0.16),
+                                                  ArcTheme.vrTint.opacity(colorScheme == .dark ? 0.32 : 0.18)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                Text(String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)))
+                    .font(.system(size: diameter * 0.37, weight: .semibold))
+                    .foregroundStyle(ArcTheme.textPrimary)
             }
-            .frame(width: diameter, height: diameter)
-            .clipShape(Circle())
-            .overlay { Circle().strokeBorder(ArcTheme.artworkGloss, lineWidth: 0.5) }
         }
         .frame(width: diameter, height: diameter)
+        .clipShape(Circle())
+        .overlay {
+            Circle().strokeBorder(colorScheme == .dark ? AnyShapeStyle(ArcTheme.cardSpecularBorder) : AnyShapeStyle(ArcTheme.strokeHairline),
+                                  lineWidth: 0.5)
+        }
+        .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
         .accessibilityHidden(true)
         .task(id: request) {
             if let cached { loaded = (request, cached); return }
@@ -114,7 +117,7 @@ struct CastShelf: View {
             .multilineTextAlignment(.center)
             .frame(width: 94, alignment: .top)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ArcCardPressStyle())
     }
 
 }

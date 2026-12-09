@@ -3,6 +3,18 @@ import Foundation
 import FoundationNetworking
 #endif
 
+public enum JellyfinUUID: Sendable {
+    public static func normalized(_ raw: String) -> String? {
+        if raw.utf8.count == 36, let uuid = UUID(uuidString: raw) {
+            return uuid.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        guard raw.utf8.count == 32, raw.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }) else { return nil }
+        return raw.lowercased()
+    }
+}
+
 public extension JellyfinClient {
     func imageRequest(for account: JellyfinAccount, itemID: String, kind: ImageKind, tag: String? = nil,
                       width: Int, index: Int? = nil) throws -> URLRequest {
@@ -33,6 +45,7 @@ public extension JellyfinClient {
         try await thumbnailPermits.withPermit {
             let request = try imageRequest(for: account, itemID: itemID, kind: kind, tag: tag, width: width, index: index)
             return try await data(for: request, within: account.profile.server, token: account.accessToken,
+                                  expectedUserID: account.profile.userID,
                                   byteLimit: (kind == .backdrop ? 5 : 3) * 1024 * 1024)
         }
     }
@@ -45,7 +58,8 @@ public extension JellyfinClient {
             let request = try request(["Videos", itemID, "Trickplay", String(width), "\(index).jpg"],
                                       server: account.profile.server, query: query, token: account.accessToken, accept: "image/jpeg")
             return try await data(for: request, within: account.profile.server,
-                                  token: account.accessToken, byteLimit: 5 * 1024 * 1024)
+                                  token: account.accessToken, expectedUserID: account.profile.userID,
+                                  byteLimit: 5 * 1024 * 1024)
         }
     }
 
@@ -65,6 +79,10 @@ public extension JellyfinClient {
         let path = ["Videos", itemID, sourceID, "Subtitles", String(stream.index)]
         let expected = try server.apiURL(path + ["Stream.\(format)"])
         guard let supplied = stream.deliveryURL, !supplied.isEmpty else { return expected }
+        guard let suppliedParts = URLComponents(string: supplied),
+              suppliedParts.queryItems?.contains(where: { ServerAddress.isCredentialQuery($0.name) }) != true else {
+            throw JellyfinError.invalidMediaRoute
+        }
         let candidate = try server.playbackURL(supplied)
         let directory = expected.deletingLastPathComponent().pathComponents
         let components = candidate.pathComponents
@@ -74,9 +92,10 @@ public extension JellyfinClient {
                   let actual = components[offset]
                   let intended = directory[offset]
                   if actual.caseInsensitiveCompare(intended) == .orderedSame { return true }
-                  // Jellyfin uses a hyphenless item ID in JSON and a hyphenated UUID in its subtitle URL.
-                  guard offset == itemOffset, let actualID = Self.subtitleItemUUID(actual),
-                        let intendedID = Self.subtitleItemUUID(intended) else { return false }
+                  // The JSON and subtitle route may use different UUID spellings for either ID.
+                  guard offset == itemOffset || offset == itemOffset + 1,
+                        let actualID = JellyfinUUID.normalized(actual),
+                        let intendedID = JellyfinUUID.normalized(intended) else { return false }
                   return actualID == intendedID
               }),
               !playbackAuthorization(for: account).containsCredential(in: candidate) else {
@@ -91,15 +110,5 @@ public extension JellyfinClient {
         }
         // Use the full subtitle timeline and keep the caller's IDs and stream index.
         return try server.apiURL(path + [file])
-    }
-
-    private static func subtitleItemUUID(_ value: String) -> String? {
-        if let uuid = UUID(uuidString: value) {
-            return uuid.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        }
-        guard value.utf8.count == 32, value.utf8.allSatisfy({
-            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
-        }) else { return nil }
-        return value.lowercased()
     }
 }

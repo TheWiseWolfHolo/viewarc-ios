@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 import ViewArcCore
 
 @MainActor
@@ -9,6 +8,7 @@ struct DirectoryView: View {
     let folder: MediaItem?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage private var layout: CatalogLayout
     @State private var query = ""
     @State private var sort: MediaSort
@@ -57,7 +57,8 @@ struct DirectoryView: View {
             .filter { $0 }.count
     }
     private var hasFilters: Bool { filter != MediaFilter() || vrOnly }
-    private var pageInset: CGFloat { UIDevice.current.userInterfaceIdiom == .pad ? 24 : 16 }
+    private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
+    private var pageInset: CGFloat { ArcLayout.pageInset(regularWidth: regularWidth) }
     private var hasMore: Bool { offsets.contains(where: { $0 != nil }) }
     private var displayedItems: [MediaItem] {
         guard loadedContext == context else { return [] }
@@ -123,8 +124,10 @@ struct DirectoryView: View {
                 }
             } label: { Label("排序与显示方式", systemImage: "line.3.horizontal.decrease.circle") }
         }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
+        if !regularWidth {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
+            }
         }
     }
 
@@ -146,11 +149,12 @@ struct DirectoryView: View {
                     filter.recursive = filter.recursive == true ? nil : true
                 }
                 advancedMenu
-            }.scrollTargetLayout()
+            }
         }
         .contentMargins(.horizontal, pageInset, for: .scrollContent)
-        .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
-        .scrollIndicators(.hidden).background(.ultraThinMaterial)
+        .scrollIndicators(.hidden)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
     }
 
     private var advancedMenu: some View {
@@ -178,10 +182,14 @@ struct DirectoryView: View {
             }
         } label: {
             Label(advancedCount == 0 ? "更多筛选" : "更多筛选 · \(advancedCount)", systemImage: "slider.horizontal.3")
-                .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(height: 30)
+                .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(minHeight: 34)
                 .background(advancedCount == 0 ? ArcTheme.surfacePill : ArcTheme.surfacePillSelected, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(advancedCount == 0 ? ArcTheme.strokeHairline : ArcTheme.accent.opacity(0.55),
+                                           lineWidth: advancedCount == 0 ? 0.5 : 1)
+                }
                 .frame(minHeight: 44).contentShape(Rectangle())
-                .foregroundStyle(advancedCount == 0 ? ArcTheme.textSecondary : ArcTheme.accent)
+                .foregroundStyle(advancedCount == 0 ? ArcTheme.textPrimary : ArcTheme.accent)
         }
     }
 
@@ -203,19 +211,22 @@ struct DirectoryView: View {
 
     private func itemGrid(_ entries: [MediaItem], isFolder: Bool) -> some View {
         let list = layout == .list || dynamicTypeSize.isAccessibilitySize
-        let minimum: CGFloat = isFolder || layout == .wide ? 145 : layout == .poster ? 78 : 105
+        let minimum: CGFloat = isFolder || layout == .wide
+            ? (regularWidth ? 240 : 168)
+            : layout == .poster
+                ? (regularWidth ? 120 : 100)
+                : (regularWidth ? 152 : 124)
         let columns = [GridItem(list ? .flexible() : .adaptive(minimum: minimum), spacing: 12, alignment: .top)]
-        return LazyVGrid(columns: columns, spacing: layout == .list ? 6 : 16) {
+        return LazyVGrid(columns: columns, spacing: list ? 8 : 16) {
             ForEach(entries) { item in
                 NavigationLink(value: item) {
                     if list {
                         MediaRow(model: model, account: account, item: item)
-                            .padding(8).background(ArcPalette.surface, in: .rect(cornerRadius: 12))
                     } else {
                         MediaCard(model: model, account: account, item: item,
                                   ratio: isFolder || layout == .wide ? 16 / 9 : 2 / 3)
                     }
-                }.buttonStyle(.plain)
+                }.buttonStyle(ArcCardPressStyle())
             }
         }
     }

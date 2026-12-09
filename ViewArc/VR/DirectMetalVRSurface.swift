@@ -76,11 +76,18 @@ struct DirectMetalVRSurface: UIViewRepresentable {
 
         func publishConfiguration() {
             let scene = window?.windowScene
+            let orientation: UIInterfaceOrientation
+            if let scene {
+                if #available(iOS 26, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
+                else { orientation = scene.interfaceOrientation }
+            } else {
+                orientation = .unknown
+            }
             let screen = scene?.screen
             let scale = screen?.nativeScale ?? traitCollection.displayScale
             let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
             renderer?.configure(.init(active: active && window != nil, drawableSize: size,
-                orientation: scene?.interfaceOrientation ?? .unknown, supportsEDR: (screen?.potentialEDRHeadroom ?? 1) > 1,
+                orientation: orientation, supportsEDR: (screen?.potentialEDRHeadroom ?? 1) > 1,
                 wideGamut: traitCollection.displayGamut == .P3, edrHeadroom: Float(screen?.currentEDRHeadroom ?? 1),
                 settings: settings, audioDelay: audioDelay))
         }

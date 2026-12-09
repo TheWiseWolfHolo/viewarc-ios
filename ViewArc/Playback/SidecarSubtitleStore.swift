@@ -38,17 +38,14 @@ enum SidecarSubtitleStore {
                   target.host == "127.0.0.1", target.port != nil, target.user == nil, target.password == nil else {
                 throw URLError(.unsupportedURL)
             }
-            let (bytes, response) = try await URLSession.shared.bytes(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
-            guard http.expectedContentLength <= Int64(SidecarSubtitleDocument.maximumBytes) else {
+            do {
+                let (received, response) = try await BoundedHTTPReader.read(URLRequest(url: url),
+                    configuration: URLSession.shared.configuration, limit: SidecarSubtitleDocument.maximumBytes) { (200..<300).contains($0.statusCode) }
+                guard (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
+                data = received
+            } catch BoundedHTTPReader.Failure.tooLarge {
                 throw SidecarSubtitleDocument.InvalidSubtitle.sizeLimit
             }
-            var received = Data()
-            for try await byte in bytes {
-                guard received.count < SidecarSubtitleDocument.maximumBytes else { throw SidecarSubtitleDocument.InvalidSubtitle.sizeLimit }
-                received.append(byte)
-            }
-            data = received
         }
         return try await Task.detached(priority: .userInitiated) {
             try SidecarSubtitleDocument(data: data, format: format, encoding: encoding)

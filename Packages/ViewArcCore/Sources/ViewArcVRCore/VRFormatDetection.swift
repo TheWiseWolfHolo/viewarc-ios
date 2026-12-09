@@ -74,7 +74,7 @@ public struct VRFormatDetection: Equatable, Sendable {
             else { [] }
         let jellyfinStereo = StereoHint.jellyfin(video3DFormat)
         var stereo = jellyfinStereo ?? labels.explicitStereo ?? names.explicitStereo
-        if stereo == nil, let directional = names.compoundStereo { stereo = directional }
+        if stereo == nil { stereo = labels.compoundStereo ?? names.compoundStereo }
         if stereo == nil, fisheyeLens != nil,
            fisheyeLens?.isDualLens == true || names.hasDualFisheye || labels.hasDualFisheye || context.hasDualFisheye
             || (aspect.map { $0 >= 1.55 } ?? false) {
@@ -102,7 +102,8 @@ public struct VRFormatDetection: Equatable, Sendable {
         if explicitMono { stereo = nil }
         settings.stereo = stereo?.layout ?? .mono
         settings.packing = stereo?.packing ?? .automatic
-        settings.eyeSwap = !explicitMono && (stereo?.reversed == true || labels.eyeSwap || names.eyeSwap || fisheyeLens?.swapsEyes == true)
+        settings.eyeSwap = settings.stereo != .mono
+            && (stereo?.reversed == true || labels.eyeSwap || names.eyeSwap || fisheyeLens?.swapsEyes == true)
         if let special {
             settings.projection = special
         } else if angles.count == 1 {

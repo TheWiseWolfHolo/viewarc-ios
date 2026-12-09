@@ -69,7 +69,8 @@ public enum ProgressiveMediaRange {
         public var range: String { "bytes=\(start + bytesSent)-\(end)" }
 
         public init?(status: Int, contentRange: String?, length: Int64?, eTag: String?, contentEncoding: String?) {
-            guard contentEncoding.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() == "identity" }) ?? true,
+            guard status == 200 || status == 206,
+                  contentEncoding.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() == "identity" }) ?? true,
                   let length, length > 0, let eTag = eTag?.trimmingCharacters(in: .whitespaces),
                   eTag.utf8.count <= 256, eTag.first == "\"", eTag.last == "\"", eTag.count >= 2,
                   !eTag.dropFirst().dropLast().contains("\""), !eTag.contains("\r"), !eTag.contains("\n") else { return nil }
@@ -100,6 +101,10 @@ public enum ProgressiveMediaRange {
 
     public static func contentLength(status: Int, requestedRange: String?, contentRange: String?,
                               contentLength: String?, contentEncoding: String?) -> Result<Int64?, Failure> {
+        guard status == 200 || status == 206 else { return .failure(.invalidContentRange) }
+        if let contentEncoding, contentEncoding.trimmingCharacters(in: .whitespaces).lowercased() != "identity" {
+            return .failure(.encodedContent)
+        }
         guard let requestedRange else {
             return status == 206 ? .failure(.mismatchedOffset) : .success(nil)
         }
@@ -110,9 +115,6 @@ public enum ProgressiveMediaRange {
             return number(parts[0]) == 0 && parts[1].isEmpty ? .success(nil) : .failure(.ignored)
         }
 
-        if let contentEncoding, contentEncoding.trimmingCharacters(in: .whitespaces).lowercased() != "identity" {
-            return .failure(.encodedContent)
-        }
         guard let contentRange, contentRange.utf8.count <= 512, let bounds = Bounds(contentRange),
               bounds.end - bounds.start < Int64.max else {
             return .failure(.invalidContentRange)

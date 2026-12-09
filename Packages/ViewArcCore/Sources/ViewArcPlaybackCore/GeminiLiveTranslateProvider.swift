@@ -85,6 +85,8 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
     private let setup: Data
     private let targetLanguage: String
     private let transport: URLSession
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private var socket: URLSessionWebSocketTask?
     private var connecting: (socket: URLSessionWebSocketTask, task: Task<Void, any Error>)?
     private var reader: Task<Void, Never>?
@@ -143,18 +145,13 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         guard (2...16_000).contains(pcm.count), pcm.count.isMultiple(of: 2), startTime.isFinite, startTime >= 0,
               duration.isFinite, duration > 0, duration <= 0.5 else { throw LiveTranslationError.invalidAudio }
         let fields = ["audio": ["mimeType": "audio/pcm;rate=16000", "data": pcm.base64EncodedString()]]
-        let data = try JSONSerialization.data(withJSONObject: ["realtimeInput": fields])
-        let socket = try await availableSocket()
-        // Record the submitted audio before awaiting network send. A caption may arrive while send is suspended.
-        let wireDuration = Double(pcm.count) / 32_000
-        let checkpoint = InputCheckpoint(offset: audioOffset, recordedOffset: audioOffset + wireDuration, intervals: inputIntervals)
-        noteInput(start: startTime, duration: duration, audioDuration: wireDuration)
-        try await send(data, to: socket, checkpoint: checkpoint)
+        let data = try encoder.encode(["realtimeInput": fields])
+        try await send(.string(String(decoding: data, as: UTF8.self)),
+                       audio: (startTime, duration, Double(pcm.count) / 32_000))
     }
 
     public func endAudioStream() async throws {
-        let socket = try await availableSocket()
-        try await send(Data(#"{"realtimeInput":{"audioStreamEnd":true}}"#.utf8), to: socket)
+        try await send(.string(#"{"realtimeInput":{"audioStreamEnd":true}}"#))
     }
 
     public func close() { stop(error: nil) }
@@ -188,17 +185,31 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         throw LiveTranslationError.interrupted
     }
 
-    private func send(_ data: Data, to socket: URLSessionWebSocketTask, checkpoint: InputCheckpoint? = nil) async throws {
-        do {
-            try await socket.send(.string(String(decoding: data, as: UTF8.self)))
-        } catch {
-            if Task.isCancelled || isClosed { throw CancellationError() }
-            if let checkpoint, audioOffset == checkpoint.recordedOffset {
-                audioOffset = checkpoint.offset
-                inputIntervals = checkpoint.intervals
+    private func send(_ message: URLSessionWebSocketTask.Message,
+                      audio: (start: Double, duration: Double, wireDuration: Double)? = nil) async throws {
+        for attempt in 0...1 {
+            let socket = try await availableSocket()
+            let checkpoint = audio.map {
+                InputCheckpoint(offset: audioOffset, recordedOffset: audioOffset + $0.wireDuration, intervals: inputIntervals)
             }
-            if self.socket === socket { await disconnected(socket, planned: false) }
-            _ = try await availableSocket()
+            // A transcription can arrive while the send is suspended.
+            if let audio { noteInput(start: audio.start, duration: audio.duration, audioDuration: audio.wireDuration) }
+            do {
+                try await socket.send(message)
+                return
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if let checkpoint, audioOffset == checkpoint.recordedOffset {
+                    audioOffset = checkpoint.offset
+                    inputIntervals = checkpoint.intervals
+                }
+                if attempt == 1 {
+                    if self.socket === socket { stop(error: .interrupted) }
+                    throw error
+                }
+                if isClosed { throw error }
+                if self.socket === socket { await disconnected(socket, planned: false) }
+            }
         }
     }
 
@@ -208,9 +219,8 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         let task = transport.webSocketTask(with: request)
         task.maximumMessageSize = 512 * 1_024
         let handshake = Task { [weak self] in
-            try await Self.handshake(task, setup: data)
             guard let self else { throw CancellationError() }
-            try await self.finishHandshake(task)
+            try await self.handshake(task, setup: data)
         }
         connecting = (task, handshake)
         do {
@@ -240,7 +250,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         return try JSONSerialization.data(withJSONObject: ["setup": settings])
     }
 
-    private static func handshake(_ socket: URLSessionWebSocketTask, setup: Data) async throws {
+    private func handshake(_ socket: URLSessionWebSocketTask, setup: Data) async throws {
         socket.resume()
         let timeout = Task {
             do { try await Task.sleep(for: .seconds(8)) } catch { return false }
@@ -254,16 +264,23 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
                 try Task.checkCancellation()
                 let packet = try decode(try await socket.receive())
                 if let error = packet.error { throw error.userFacing }
-                if packet.setupComplete != nil { return }
+                if packet.setupComplete != nil {
+                    try finishHandshake(socket)
+                    return
+                }
                 if packet.goAway != nil { throw LiveTranslationError.interrupted }
             }
         } catch {
             timeout.cancel()
             if Task.isCancelled { throw CancellationError() }
-            if await timeout.value { throw LiveTranslationError.timedOut }
-            if let response = socket.response as? HTTPURLResponse, !(200...299).contains(response.statusCode), response.statusCode != 101 {
-                if (300...399).contains(response.statusCode) { throw LiveTranslationError.redirected }
-                throw LiveTranslationError.httpStatus(response.statusCode)
+            let didTimeOut = await timeout.value
+            if didTimeOut { throw LiveTranslationError.timedOut }
+            if let response = socket.response as? HTTPURLResponse {
+                let status = response.statusCode
+                if status != 101 && !(200...299).contains(status) {
+                    if (300...399).contains(status) { throw LiveTranslationError.redirected }
+                    throw LiveTranslationError.httpStatus(status)
+                }
             }
             if let error = error as? LiveTranslationError { throw error }
             throw LiveTranslationError.network
@@ -274,8 +291,8 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         reader = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    let packet = try Self.decode(try await socket.receive())
-                    if await self?.receive(packet, from: socket) != true { return }
+                    let message = try await socket.receive()
+                    if try await self?.receive(message, from: socket) != true { return }
                 } catch let error as LiveTranslationError {
                     await self?.terminate(socket, with: error)
                     return
@@ -291,8 +308,9 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         if self.socket === socket { stop(error: error) }
     }
 
-    private func receive(_ packet: GeminiLiveServerMessage, from socket: URLSessionWebSocketTask) async -> Bool {
+    private func receive(_ message: URLSessionWebSocketTask.Message, from socket: URLSessionWebSocketTask) async throws -> Bool {
         guard !isClosed, self.socket === socket else { return false }
+        let packet = try decode(message)
         if let error = packet.error {
             if error.userFacing == .filtered {
                 emptyTurns += 1
@@ -423,27 +441,42 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         }
     }
 
-    private func publishCue(final: Bool, turnComplete: Bool = false) {
-        guard let bounds = currentBounds(), TranslationPrompt.useful(targetText) else { return }
+    @discardableResult
+    private func publishCue(final: Bool, turnComplete: Bool = false) -> Bool {
+        let lastBounds = turnComplete ? inputIntervals.last.map { (start: $0.mediaStart, end: $0.mediaEnd) } : nil
+        guard let bounds = currentBounds() ?? lastBounds, TranslationPrompt.useful(targetText),
+              let range = Self.cueRange(bounds: bounds, lastFinalEnd: lastFinalEnd, confirmedInputEnd: confirmedInputEnd,
+                                        outputPosition: outputPosition, textCount: targetText.count,
+                                        turnComplete: turnComplete) else { return false }
+        continuation.yield(.translation(result: LiveTranslationResult(source: sourceText, translated: targetText),
+                                        startTime: range.start, endTime: range.end, isFinal: final))
+        if final { lastFinalEnd = range.end }
+        return true
+    }
+
+    static func cueRange(bounds: (start: Double, end: Double), lastFinalEnd: Double?, confirmedInputEnd: Double?,
+                         outputPosition: Double?, textCount: Int, turnComplete: Bool) -> AITranslationTimeRange? {
         let start = max(0, bounds.start, lastFinalEnd ?? 0)
         let span = bounds.end - start
-        guard span > 0 else { return }
         let end: Double
-        if turnComplete, let confirmedInputEnd, confirmedInputEnd > start {
+        if span <= 0 {
+            guard turnComplete else { return nil }
+            end = max(start.nextUp, start + 0.02)
+        } else if turnComplete, let confirmedInputEnd, confirmedInputEnd > start {
             end = confirmedInputEnd
         } else {
             let remaining = min(0.25, span / 3)
-            let estimate = max(outputPosition ?? start, start + max(0.35, Double(targetText.count) / 14))
+            let estimate = max(outputPosition ?? start, start + max(0.35, Double(textCount) / 14))
             end = min(bounds.end - remaining, estimate)
         }
-        continuation.yield(.translation(result: LiveTranslationResult(source: sourceText, translated: targetText),
-                                        startTime: start, endTime: end, isFinal: final))
-        if final { lastFinalEnd = end }
+        let range = AITranslationTimeRange(start: start, end: end)
+        return range.isValid ? range : nil
     }
 
     private func finishCue(turnComplete: Bool = false) {
-        publishCue(final: true, turnComplete: turnComplete)
-        clearCue()
+        if publishCue(final: true, turnComplete: turnComplete) || turnComplete || !TranslationPrompt.useful(targetText) {
+            clearCue()
+        }
     }
 
     private func clearCue() {
@@ -462,7 +495,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
 
     private static func primaryLanguage(_ code: String) -> Substring? { code.lowercased().split(separator: "-").first }
 
-    private static func decode(_ message: URLSessionWebSocketTask.Message) throws -> GeminiLiveServerMessage {
+    private func decode(_ message: URLSessionWebSocketTask.Message) throws -> GeminiLiveServerMessage {
         let data: Data
         switch message {
         case let .data(payload): data = payload
@@ -470,7 +503,7 @@ public actor GeminiLiveTranslationSession: CustomStringConvertible, CustomReflec
         @unknown default: throw LiveTranslationError.invalidResponse
         }
         guard data.count <= 512 * 1_024 else { throw LiveTranslationError.invalidResponse }
-        do { return try JSONDecoder().decode(GeminiLiveServerMessage.self, from: data) }
+        do { return try decoder.decode(GeminiLiveServerMessage.self, from: data) }
         catch { throw LiveTranslationError.invalidResponse }
     }
 }

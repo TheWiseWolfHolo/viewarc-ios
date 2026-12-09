@@ -31,16 +31,16 @@ struct ServerLoginView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     Image(systemName: "viewfinder.circle")
-                        .font(.system(size: 38, weight: .medium))
-                        .foregroundStyle(ArcPalette.accent)
+                        .font(.largeTitle.weight(.medium))
+                        .foregroundStyle(ArcTheme.accent)
                         .accessibilityHidden(true)
                     Text("ViewArc")
-                        .font(.system(size: 32, weight: .bold))
+                        .font(.largeTitle.bold())
                     Text("连接 Jellyfin")
                         .font(.title3)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ArcTheme.textSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: 14) {
@@ -70,7 +70,7 @@ struct ServerLoginView: View {
 
                 if let issue {
                     Label(issue, systemImage: "exclamationmark.circle")
-                        .font(.footnote).foregroundStyle(.red)
+                        .font(.footnote).foregroundStyle(ArcTheme.error)
                 }
 
                 VStack(spacing: 12) {
@@ -154,7 +154,6 @@ struct ServerLoginView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(ArcPalette.background.ignoresSafeArea())
-        .preferredColorScheme(.dark)
         .confirmUnencryptedHTTP($pendingHTTP) { action in
             switch action {
             case .signIn(let server, let quick):
@@ -187,10 +186,15 @@ struct ServerLoginView: View {
 
     private func loginField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.subheadline.weight(.medium))
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(ArcTheme.textPrimary)
             content()
-                .padding(.horizontal, 13).frame(minHeight: 48)
-                .background(ArcPalette.surface, in: RoundedRectangle(cornerRadius: 11))
+                .padding(.horizontal, 14).frame(minHeight: 48)
+                .background(ArcTheme.surfaceCard, in: RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
+                        .strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityLabel(title)
         }
     }
@@ -288,7 +292,9 @@ struct ServerLoginView: View {
 @MainActor
 struct SettingsView: View {
     let model: AppModel
+    var showsDismissButton = false
     let addAccount: () -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var toRemove: AccountProfile?
     @State private var pendingHTTP: AccountProfile?
     @State private var clearingCache = false
@@ -322,7 +328,7 @@ struct SettingsView: View {
                         }
                     } label: {
                         HStack(spacing: 10) {
-                            ArcSettingRowIcon(symbol: "server.rack", tint: .blue)
+                            ArcSettingRowIcon(symbol: "server.rack", tint: ArcTheme.accent)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(profile.serverName).foregroundStyle(.primary)
                                 Text(profile.username).font(.footnote).foregroundStyle(.secondary)
@@ -330,6 +336,7 @@ struct SettingsView: View {
                             Spacer()
                             if model.active?.profile.id == profile.id {
                                 Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(ArcTheme.accent)
                                     .accessibilityLabel("当前账号")
                             }
                         }
@@ -339,8 +346,7 @@ struct SettingsView: View {
                     }
                 }
                 Button("添加服务器或账号", systemImage: "plus", action: addAccount)
-                if let profile = model.active?.profile {
-                    LabeledContent("当前服务器", value: profile.serverName)
+                if model.active?.profile != nil {
                     Button("退出当前 Jellyfin 会话", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmLogout = true }
                         .disabled(signingOut)
                 }
@@ -415,7 +421,7 @@ struct SettingsView: View {
                     .scrollContentBackground(.hidden).background(ArcPalette.background)
                     .navigationTitle("VR 默认设置")
                 } label: {
-                    settingLabel("VR 默认设置", symbol: "viewfinder", tint: .purple, summary: vrDefaults.display.title)
+                    settingLabel("VR 默认设置", symbol: "viewfinder", tint: ArcTheme.vrTint, summary: vrDefaults.display.title)
                 }
                 NavigationLink {
                     List {
@@ -430,7 +436,7 @@ struct SettingsView: View {
                     .navigationTitle("字幕默认设置")
                 } label: {
                     let language = subtitleDefaults.preferredSubtitleLanguage
-                    settingLabel("字幕默认设置", symbol: "captions.bubble", tint: .blue,
+                    settingLabel("字幕默认设置", symbol: "captions.bubble", tint: ArcTheme.accent,
                                  summary: language.isEmpty ? "自动" : (Locale.current.localizedString(forLanguageCode: language) ?? language))
                 }
             }.listRowBackground(ArcTheme.surfaceCard)
@@ -459,11 +465,11 @@ struct SettingsView: View {
                 NavigationLink {
                     DiagnosticsDetailView(diagnostic: model.latestPlaybackDiagnostic ?? "", notice: model.playbackReportIssue, canSave: true)
                 } label: {
-                    settingLabel("播放诊断", symbol: "waveform.path.ecg", tint: .green)
+                    settingLabel("播放诊断", symbol: "waveform.path.ecg", tint: ArcTheme.watched)
                 }
                 NavigationLink {
                     SavedDiagnosticsView()
-                } label: { settingLabel("已保存的诊断", symbol: "folder", tint: .blue) }
+                } label: { settingLabel("已保存的诊断", symbol: "folder", tint: ArcTheme.accent) }
                 NavigationLink {
                     List {
                         Group {
@@ -475,7 +481,7 @@ struct SettingsView: View {
                     .scrollContentBackground(.hidden).background(ArcPalette.background)
                     .navigationTitle("隐私")
                 } label: {
-                    settingLabel("隐私", symbol: "lock", tint: .orange)
+                    settingLabel("隐私", symbol: "lock", tint: ArcTheme.warning)
                 }
                 let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
                 let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
@@ -488,6 +494,13 @@ struct SettingsView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("设置")
+        .toolbar {
+            if showsDismissButton {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
         .task(id: diskMiB) {
             await model.thumbnails.setDiskLimit(diskMiB * 1024 * 1024)
             cacheBytes = await model.thumbnails.totalBytes()

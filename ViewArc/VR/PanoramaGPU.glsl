@@ -204,8 +204,8 @@ ArcSample arcCube(vec3 ray, bool equiangular, vec2 fullEyePixels) {
         padding = vec2(2.0) / fullEyePixels;
     }
     vec2 grid = vec2(float(face % 3), float(face / 3));
-    vec2 tile = vec2((1.0 - padding.x * 2.0) / 3.0, 0.5 - padding.y * 2.0);
-    vec2 lower = vec2(padding.x + grid.x * tile.x, padding.y + grid.y * 0.5);
+    vec2 tile = vec2(1.0 / 3.0 - padding.x * 2.0, 0.5 - padding.y * 2.0);
+    vec2 lower = vec2(padding.x + grid.x / 3.0, padding.y + grid.y * 0.5);
     vec2 upper = lower + tile;
     return ArcSample(lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, true, 1.0);
 }
@@ -411,8 +411,8 @@ ArcSample arcCube(vec3 ray, bool equiangular, vec2 fullEyePixels) {
         padding = vec2(2.0) / fullEyePixels;
     }
     vec2 grid = vec2(float(face % 3), float(face / 3));
-    vec2 tile = vec2((1.0 - padding.x * 2.0) / 3.0, 0.5 - padding.y * 2.0);
-    vec2 lower = vec2(padding.x + grid.x * tile.x, padding.y + grid.y * 0.5);
+    vec2 tile = vec2(1.0 / 3.0 - padding.x * 2.0, 0.5 - padding.y * 2.0);
+    vec2 lower = vec2(padding.x + grid.x / 3.0, padding.y + grid.y * 0.5);
     vec2 upper = lower + tile;
     return ArcSample(lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, true, 1.0);
 }

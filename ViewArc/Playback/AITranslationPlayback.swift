@@ -49,6 +49,8 @@ final class AITranslationPlayback {
 
     @ObservationIgnored private var input: Input?
     @ObservationIgnored private var session: AITranslationSessionCoordinator?
+    @ObservationIgnored private var extractorRevision: UInt64 = 0
+    @ObservationIgnored private var isSeekingSession = false
     @ObservationIgnored private var extractor: AudioLookaheadExtractor?
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var reader: Task<Void, Never>?
@@ -61,6 +63,7 @@ final class AITranslationPlayback {
     @ObservationIgnored private var playing = false
     @ObservationIgnored private var pauseRevision: UInt64 = 0
     @ObservationIgnored private var audioAvailable = true
+    @ObservationIgnored private var audioInterrupted = false
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var playbackWaiter: (id: UInt64, continuation: CheckedContinuation<Void, any Error>)?
     @ObservationIgnored private var gain: Float = 1
@@ -136,7 +139,12 @@ final class AITranslationPlayback {
         let changed = self.playing != playing
         let wasRequestingDubbing = requestsDubbing
         self.playing = playing
-        if changed { pauseRevision &+= 1 }
+        if changed {
+            pauseRevision &+= 1
+            if !playing, let timelineKey {
+                Task { try? await AITranslationStorage.store.flush(for: timelineKey) }
+            }
+        }
         if self.rate != rate { self.rate = rate }
         if requestsDubbing != wasRequestingDubbing, let input {
             start(input, at: self.position, preserveTimeline: true)
@@ -159,7 +167,40 @@ final class AITranslationPlayback {
 
     func seek(to position: Double) {
         guard enabled, position.isFinite, let input else { return }
-        start(input, at: max(0, position), preserveTimeline: true)
+        let offset = max(0, position)
+        guard let session else {
+            start(input, at: offset, preserveTimeline: true)
+            return
+        }
+        let previous = worker
+        stopExtractor()
+        isSeekingSession = true
+        self.position = offset
+        draft = nil
+        issue = nil
+        audioAvailable = true
+        stopDubbingOutput()
+        status = AITranslationCue.active(in: timeline, at: offset) == nil ? .buffering : .cacheHit
+        updateCaption()
+
+        let generation = generation
+        let lookahead = mode.lookahead
+        worker = Task { [weak self] in
+            await previous?.value
+            guard let self, self.isCurrent(generation) else { return }
+            let requestGeneration = await session.seek(to: offset)
+            guard self.isCurrent(generation) else { return }
+            self.isSeekingSession = false
+            await self.extract(input, at: offset, lookahead: lookahead, session: session,
+                               generation: generation, requestGeneration: requestGeneration)
+        }
+    }
+
+    func setAudioInterrupted(_ interrupted: Bool) {
+        guard interrupted != audioInterrupted else { return }
+        audioInterrupted = interrupted
+        output?.audio.setInterrupted(interrupted)
+        updateDubbingClock()
     }
 
     func detach(keepEnabled: Bool = true) {
@@ -220,6 +261,9 @@ final class AITranslationPlayback {
                                                       options: .init(targetLanguage: language, vocabulary: words,
                                                                      skipSilence: settings.skipSilence,
                                                                      playLiveAudio: requestsDubbing))
+            let offset = max(0, position)
+            let requestGeneration = await job.start(at: offset)
+            guard isCurrent(generation) else { await job.stop(); return }
             session = job
             reader = Task { [weak self] in
                 for await event in job.events {
@@ -227,23 +271,43 @@ final class AITranslationPlayback {
                     await self.consume(event, from: job, generation: generation)
                 }
             }
-            let offset = max(0, position)
-            let requestGeneration = await job.start(at: offset)
-            guard isCurrent(generation) else { return }
             await job.setPaused(!playing, revision: pauseRevision)
             guard isCurrent(generation) else { return }
+            await extract(input, at: offset, lookahead: settings.mode.lookahead, session: job,
+                          generation: generation, requestGeneration: requestGeneration)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrent(generation) else { return }
+            if let configuration = error as? AITranslationConfigurationError {
+                status = .unconfigured
+                issue = translationErrorMessage(configuration)
+            } else if let provider = error as? LiveTranslationError {
+                status = .unavailable
+                issue = translationErrorMessage(provider)
+            } else {
+                status = .unavailable
+                issue = "播放缓存暂时无法提供这段音频。"
+            }
+        }
+    }
+
+    private func extract(_ input: Input, at offset: Double, lookahead: Double, session job: AITranslationSessionCoordinator,
+                         generation: UInt64, requestGeneration: UInt64) async {
+        let revision = extractorRevision
+        do {
             let audio = AudioLookaheadExtractor(cache: input.cache, audioStreamIndex: input.audioStreamIndex,
-                                                startTime: offset, generation: requestGeneration, lookaheadSeconds: settings.mode.lookahead)
+                                                startTime: offset, generation: requestGeneration, lookaheadSeconds: lookahead)
             extractor = audio
             defer {
                 audio.close()
-                if self.generation == generation { extractor = nil }
+                if extractorRevision == revision { extractor = nil }
             }
             audio.updatePlaybackTime(self.position, playing: playing)
             var delay = 250
             var statusBeforeDelay: Status?
             while isCurrent(generation) {
-                try await waitForPlayback(generation)
+                try await waitForPlayback(generation, extractorRevision: revision)
                 let chunk: AudioLookaheadChunk
                 do {
                     guard let next = try await audio.next() else { break }
@@ -260,17 +324,12 @@ final class AITranslationPlayback {
                 guard isCurrent(generation), chunk.generation == requestGeneration else { return }
                 if status == .buffering, let statusBeforeDelay { status = statusBeforeDelay }
                 statusBeforeDelay = nil
-                try await waitForPlayback(generation)
+                try await waitForPlayback(generation, extractorRevision: revision)
                 await job.append(pcm: chunk.pcm, startTime: chunk.startPTS, generation: requestGeneration)
             }
             if isCurrent(generation) { await job.endInput(generation: requestGeneration) }
         } catch is CancellationError {
             return
-        } catch let configuration as AITranslationConfigurationError {
-            if isCurrent(generation) {
-                status = .unconfigured
-                issue = translationErrorMessage(configuration)
-            }
         } catch {
             if isCurrent(generation) {
                 status = .unavailable
@@ -283,7 +342,8 @@ final class AITranslationPlayback {
                 reader?.cancel()
                 audioAvailable = false
                 updateDubbingClock()
-                if let session { await session.stop() }
+                session = nil
+                await job.stop()
             }
         }
     }
@@ -296,12 +356,13 @@ final class AITranslationPlayback {
             case .ready: status = .ready
             case .cacheHit: status = .cacheHit
             case .degraded, .failed:
+                guard !isSeekingSession else { return }
+                let revision = extractorRevision
                 let failure = await job.lastFailure
-                guard isCurrent(generation) else { return }
+                guard isCurrent(generation), revision == extractorRevision else { return }
                 status = value == .degraded ? .degraded : .unavailable
                 issue = failure.map(translationErrorMessage) ?? "翻译未完成，可切换引擎。"
-                worker?.cancel()
-                extractor?.close()
+                stopExtractor()
                 audioAvailable = false
                 updateDubbingClock()
             }
@@ -310,6 +371,7 @@ final class AITranslationPlayback {
             canExport = !cues.isEmpty
             updateCaption()
         case .draft(let cue):
+            guard !isSeekingSession || cue == nil else { return }
             draft = cue
             updateCaption()
         case .audio(let pcm, let startTime):
@@ -331,7 +393,9 @@ final class AITranslationPlayback {
     }
 
     private var requestsDubbing: Bool { rate == 1 && dubbing && mode == .live }
-    private var canDub: Bool { enabled && playing && requestsDubbing && audioAvailable }
+    private var canDub: Bool {
+        enabled && playing && requestsDubbing && audioAvailable && !audioInterrupted && !isSeekingSession
+    }
 
     private func updateDubbingClock() {
         guard canDub else {
@@ -390,17 +454,17 @@ final class AITranslationPlayback {
         }
     }
 
-    private func waitForPlayback(_ generation: UInt64) async throws {
+    private func waitForPlayback(_ generation: UInt64, extractorRevision: UInt64) async throws {
         guard isCurrent(generation) else { throw CancellationError() }
         if playing { return }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 if !isCurrent(generation) { continuation.resume(throwing: CancellationError()) }
                 else if playing { continuation.resume() }
-                else { playbackWaiter = (generation, continuation) }
+                else { playbackWaiter = (extractorRevision, continuation) }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.cancelWaiter(generation) }
+            Task { @MainActor [weak self] in self?.cancelWaiter(extractorRevision) }
         }
     }
 
@@ -412,20 +476,32 @@ final class AITranslationPlayback {
         waiter.continuation.resume(throwing: CancellationError())
     }
 
-    private func stop() {
-        cancelWaiter(generation)
-        generation &+= 1
+    private func stopExtractor() {
+        isSeekingSession = false
+        cancelWaiter(extractorRevision)
+        extractorRevision &+= 1
         worker?.cancel()
         worker = nil
-        reader?.cancel()
-        reader = nil
         extractor?.close()
         extractor = nil
-        if let session {
+    }
+
+    private func stop() {
+        generation &+= 1
+        stopExtractor()
+        reader?.cancel()
+        reader = nil
+        let session = session
+        let key = timelineKey
+        if session != nil || key != nil {
             let prior = cleanup
-            cleanup = Task { await prior?.value; await session.stop() }
+            cleanup = Task {
+                await prior?.value
+                await session?.stop()
+                if let key { try? await AITranslationStorage.store.flush(for: key) }
+            }
         }
-        session = nil
+        self.session = nil
         timelineKey = nil
         timeline.removeAll()
         draft = nil

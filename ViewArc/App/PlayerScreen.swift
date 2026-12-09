@@ -17,6 +17,8 @@ struct PlayerScreen: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var controller = PlaybackController()
     @State private var controls = true
     @State private var controlsRevision = 0
@@ -103,11 +105,7 @@ struct PlayerScreen: View {
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
             if !nativeWorldSubtitle {
-                VRSubtitleOverlay(text: controller.displayedSubtitleText, preferences: controller.subtitles.preferences,
-                                  settings: controller.vrSettings, controlsVisible: showsControls,
-                                  controlsHeight: transportHeight,
-                                  italic: controller.displayedSubtitleIsItalic)
-                    .allowsHitTesting(false)
+                PlayerSubtitleHost(controller: controller, controlsVisible: showsControls, controlsHeight: transportHeight)
             }
             GeometryReader { proxy in
                 gestures(size: proxy.size)
@@ -133,7 +131,12 @@ struct PlayerScreen: View {
                     ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
                 }
                 .padding(16).frame(maxWidth: 340)
-                .background(ArcTheme.surfaceGlassTint, in: .rect(cornerRadius: 14))
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous)
+                        .strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
             }
 
             if showsControls {
@@ -148,11 +151,6 @@ struct PlayerScreen: View {
                 }
                 VStack(spacing: 0) {
                     header
-                    if let notice = controller.trackSelectionNotice, controller.status != .failed {
-                        Text(notice).font(.footnote)
-                            .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                            .padding(.top, 8)
-                    }
                     Spacer(minLength: 8)
                     if controller.status == .failed { playerError }
                     Spacer(minLength: 8)
@@ -164,82 +162,63 @@ struct PlayerScreen: View {
             }
             if showingStats, !screenLocked, !options {
                 VStack {
-                    HStack { PlayerStatsOverlay(lines: controller.playbackStats); Spacer() }
+                    HStack { PlayerStatsHost(controller: controller); Spacer() }
                     Spacer()
                 }
-                .padding(.leading, 16).padding(.top, 62).allowsHitTesting(false)
+                .padding(.leading, 16).padding(.top, 64).allowsHitTesting(false)
             }
+            if !screenLocked, !options { topStatusPill }
             if options, !screenLocked {
                 Color.black.opacity(0.001).ignoresSafeArea().contentShape(Rectangle())
                     .onTapGesture(perform: closeDrawer).accessibilityHidden(true)
                 liveDrawer
             }
             if let adjustment, !screenLocked { adjustmentOverlay(adjustment) }
-            if let temporaryRate, !screenLocked {
-                VStack {
-                    Label("\(temporaryRate.formatted())×", systemImage: "forward.fill")
-                        .font(ArcTheme.timecode).padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(.regularMaterial, in: Capsule()).padding(.top, 56)
-                    Spacer()
-                }
-                    .allowsHitTesting(false)
-            }
             if let jumpFeedback, !screenLocked {
                 HStack {
                     if jumpFeedback > 0 { Spacer() }
                     Label("\(jumpFeedback > 0 ? "+" : "")\(jumpFeedback)s", systemImage: jumpFeedback > 0 ? "forward.fill" : "backward.fill")
                         .font(.headline.monospacedDigit()).contentTransition(.numericText(value: Double(jumpFeedback)))
-                        .padding(.horizontal, 22).padding(.vertical, 14)
-                        .background(.regularMaterial, in: Capsule())
+                        .padding(.horizontal, 20).padding(.vertical, 12)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5).allowsHitTesting(false) }
                         .animation(ArcTheme.hudAnimation, value: jumpFeedback)
                     if jumpFeedback < 0 { Spacer() }
-                }.padding(48).allowsHitTesting(false)
+                }.padding(44).allowsHitTesting(false)
             }
             if let segment = activeSegment, !screenLocked, !options, !autoSkipSegments {
-                VStack { Spacer(); HStack { Spacer(); ArcFilterPill(title: segment.kind.lowercased() == "intro" ? "跳过片头" : "跳过片尾") {
+                VStack { Spacer(); HStack { Spacer(); ArcFilterPill(title: segment.kind.lowercased() == "intro" ? "跳过片头" : "跳过片尾", compact: true) {
                     skipSegment(segment)
-                } } }.padding(.trailing, 18).padding(.bottom, showsControls ? max(24, transportHeight + 20) : 24)
-            }
-            if showPanoramaSuggestion, !screenLocked, !options, controller.vrSettings.projection == .flat {
-                VStack {
-                    HStack(spacing: 8) {
-                        ArcFilterPill(title: "2∶1 超高分画面 · 切换 VR180 左右") {
-                            showPanoramaSuggestion = false
-                            controller.selectVR180SideBySide()
-                        }
-                        ArcGlassCircleButton(title: "关闭投影建议", symbol: "xmark", size: 32) { showPanoramaSuggestion = false }
-                    }
-                    .padding(.horizontal, 8).background(.regularMaterial, in: Capsule())
-                    Spacer()
-                }.padding(.top, showsControls ? 66 : 16)
-            }
-            if controller.suggestsFisheyeCalibration, !screenLocked, !options, showsControls {
-                VStack {
-                    ArcFilterPill(title: "疑似鱼眼片源 · 选择镜头预设", symbol: "viewfinder") { openDrawer(.picture) }
-                    Spacer()
-                }.padding(.top, 66)
+                } } }.padding(.trailing, 18).padding(.bottom, showsControls ? max(24, transportHeight + 18) : 24)
             }
             if let seconds = queue?.secondsRemaining, let next = queue?.next {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Text("即将播放 \(next.subtitle ?? next.title)").font(.headline)
                     Text(String(seconds)).font(.title2.monospacedDigit())
-                    HStack {
-                        ArcFilterPill(title: "取消") { autoAdvanceCancelled = true; queue?.cancelAutoAdvance() }
-                        ArcFilterPill(title: "现在播放", selected: true) { openQueueItem(next, automatic: true) }
+                    HStack(spacing: 10) {
+                        ArcFilterPill(title: "取消", compact: true) { autoAdvanceCancelled = true; queue?.cancelAutoAdvance() }
+                        ArcFilterPill(title: "现在播放", selected: true, compact: true) { openQueueItem(next, automatic: true) }
                     }
-                }.padding(14).background(ArcTheme.surfaceGlassTint, in: .rect(cornerRadius: 14))
+                }
+                .padding(16)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous)
+                        .strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
             }
             if let queueIssue { queueIssueOverlay(queueIssue) }
             if screenLocked, showUnlock || voiceOver {
                 VStack {
                     Spacer()
-                    ArcFilterPill(title: "屏幕已锁定 · 点按解锁", symbol: "lock.fill") {
+                    ArcFilterPill(title: "屏幕已锁定 · 点按解锁", symbol: "lock.fill", compact: true) {
                         screenLocked = false
                         showUnlock = false
                         setControls(true)
                     }
                 }
-                .padding(.bottom, 12)
+                .padding(.bottom, 16)
                 .transition(.opacity)
             }
         }
@@ -303,12 +282,12 @@ struct PlayerScreen: View {
         sessionStage
             .background {
                 PlayerPositionObserver(controller: controller) { position in
-                    publishNowPlaying(at: position)
                     refreshActiveSegment(at: position)
                 }
             }
             .onChange(of: controller.isPlaying) { _, _ in publishNowPlaying() }
             .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
+            .onChange(of: controller.duration) { _, _ in publishNowPlaying() }
             .onChange(of: queueItems) { _, items in upgradeQueue(with: items) }
             .onChange(of: controller.status) { _, _ in scheduleAutoAdvance() }
             .onChange(of: controller.canSeek) { _, canSeek in
@@ -436,18 +415,75 @@ struct PlayerScreen: View {
         catch { queueIssue = arcMessage(error) }
     }
 
+    @ViewBuilder private var topStatusPill: some View {
+        let topOffset: CGFloat = showsControls ? 62 : 16
+        VStack {
+            if let temporaryRate {
+                Label("\(temporaryRate.formatted())×", systemImage: "forward.fill")
+                    .font(ArcTheme.timecode).foregroundStyle(.white)
+                    .contentTransition(.numericText())
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+                    .allowsHitTesting(false)
+            } else if showPanoramaSuggestion, controller.vrSettings.projection == .flat {
+                HStack(spacing: 8) {
+                    Button {
+                        showPanoramaSuggestion = false
+                        controller.selectVR180SideBySide()
+                    } label: {
+                        Label("2∶1 超高分 · 切至 VR180", systemImage: "viewfinder")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                            .padding(.leading, 12).padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                    Button { showPanoramaSuggestion = false } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.8))
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
+                    .accessibilityLabel("关闭投影建议")
+                }
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+            } else if controller.suggestsFisheyeCalibration, showsControls {
+                Button { openDrawer(.picture) } label: {
+                    Label("疑似鱼眼片源 · 选择镜头预设", systemImage: "viewfinder")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+                }
+                .buttonStyle(.plain)
+            } else if let notice = controller.trackSelectionNotice, controller.status != .failed, showsControls {
+                Text(notice).font(.footnote).foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+                    .allowsHitTesting(false)
+            }
+            Spacer()
+        }
+        .padding(.top, topOffset)
+        .environment(\.colorScheme, .dark)
+    }
+
     private var header: some View {
         HStack(spacing: 12) {
             ArcGlassCircleButton(title: "关闭播放", symbol: "xmark", size: 40) { dismiss() }
             VStack(alignment: .leading, spacing: 2) {
-                Text(presentation.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                Text(presentation.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                     .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                let resolution: String? = presentation.input.route.source.videoStream?.width
+                    .flatMap { $0 >= 7_680 ? "8K" : $0 >= 3_840 ? "4K" : nil }
                 let badges = [queue?.current?.subtitle,
                               controller.vrSettings.projection != .flat ? controller.vrSettings.projection.title : nil,
-                              presentation.item.catalogBadges.first(where: { $0 == "8K" || $0 == "4K" })].compactMap { $0 }
+                              resolution == "8K" || resolution == "4K" ? resolution : nil].compactMap { $0 }
                 if !badges.isEmpty {
                     Text(badges.joined(separator: " · ")).font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.76)).lineLimit(1)
                 }
             }
             Spacer(minLength: 6)
@@ -480,9 +516,10 @@ struct PlayerScreen: View {
             }
             .background {
                 Capsule().fill(.ultraThinMaterial)
-                    .overlay { Capsule().fill(.black.opacity(0.26)) }
-                    .overlay { Capsule().strokeBorder(ArcTheme.glassGloss, lineWidth: 0.5) }
-                    .frame(height: 40).allowsHitTesting(false)
+                    .environment(\.colorScheme, .dark)
+                    .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5) }
+                    .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
+                    .allowsHitTesting(false)
             }
         }
         .foregroundStyle(.white)
@@ -492,8 +529,8 @@ struct PlayerScreen: View {
 
     private func headerIcon(_ title: String, symbol: String) -> some View {
         Label(title, systemImage: symbol).labelStyle(.iconOnly)
-            .font(.system(size: 16, weight: .semibold))
-            .frame(width: 44, height: 44).contentShape(Rectangle())
+            .font(.system(size: 15, weight: .semibold))
+            .frame(width: 40, height: 40).contentShape(Rectangle())
     }
 
     private var screenOrientationMenu: some View {
@@ -544,45 +581,53 @@ struct PlayerScreen: View {
                 draggedPosition = nil
                 previewFraction = nil
             }, onAdjust: skip)
-            ScrollView(.horizontal) {
-                HStack(spacing: 2) {
-                    if controller.vrSettings.projection != .flat {
-                        quickButton("回正", symbol: "scope") {
-                            controller.resetView()
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            HStack(spacing: 2) {
+                Menu {
+                    projectionPresetButtons
+                } label: {
+                    quickIcon("投影预设", symbol: "viewfinder", active: controller.vrSettings.projection != .flat)
+                }
+                if controller.vrSettings.projection != .flat {
+                    quickButton("回正", symbol: "scope") {
+                        controller.resetView()
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+                    gyroscopeControl
+                }
+                Spacer(minLength: 4)
+                translationQuickControl
+                Menu {
+                    ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { speed in
+                        Button {
+                            controller.setRate(speed)
+                        } label: {
+                            if controller.rate == speed {
+                                Label("\(speed.formatted())×", systemImage: "checkmark")
+                            } else {
+                                Text("\(speed.formatted())×")
+                            }
                         }
                     }
-                    Menu {
-                        projectionPresetButtons
-                    } label: {
-                        quickIcon("投影预设", symbol: "viewfinder", active: controller.vrSettings.projection != .flat)
-                    }
-                    if controller.vrSettings.projection != .flat { gyroscopeControl }
-                    Spacer(minLength: 6)
-                    translationQuickControl
-                    Button { openDrawer(.playback) } label: {
-                        Text("\(controller.rate.formatted())×").font(.subheadline.weight(.semibold)).monospacedDigit()
-                            .minimumScaleFactor(0.7).lineLimit(1)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(ArcSpringPressStyle())
-                    .accessibilityLabel("倍速").accessibilityValue("\(controller.rate.formatted()) 倍")
-                    quickButton("音轨与字幕", symbol: "captions.bubble") { openDrawer(.tracks) }
-                    if let next = queue?.next {
-                        Menu {
-                            Button(next.partContext == nil ? "下一集" : "下一段", systemImage: "forward.end.fill") { openQueueItem(next) }
-                            Button("分段与章节", systemImage: "list.bullet") { openDrawer(.playback) }
-                        } label: { quickIcon("分段与章节", symbol: "list.bullet") }
-                    } else if queue?.items.isEmpty == false || !chapters.isEmpty {
-                        quickButton("分段与章节", symbol: "list.bullet") { openDrawer(.playback) }
-                    }
-                    if flatNative { PlayerAirPlayPicker().frame(width: 44, height: 44).accessibilityLabel("AirPlay") }
+                    Divider()
+                    Button("播放与队列设置", systemImage: "slider.horizontal.3") { openDrawer(.playback) }
+                } label: {
+                    Text("\(controller.rate.formatted())×").font(.subheadline.weight(.semibold)).monospacedDigit()
+                        .contentTransition(.numericText())
+                        .minimumScaleFactor(0.75).lineLimit(1)
+                        .frame(minWidth: 40, minHeight: 44).contentShape(Rectangle())
                 }
-                .scrollTargetLayout()
-                .containerRelativeFrame(.horizontal, alignment: .center) { width, _ in max(width, 330) }
+                .accessibilityLabel("倍速").accessibilityValue("\(controller.rate.formatted()) 倍")
+                quickButton("音轨与字幕", symbol: "captions.bubble") { openDrawer(.tracks) }
+                if let next = queue?.next {
+                    Menu {
+                        Button(next.partContext == nil ? "下一集" : "下一段", systemImage: "forward.end.fill") { openQueueItem(next) }
+                        Button("分段与章节", systemImage: "list.bullet") { openDrawer(.playback) }
+                    } label: { quickIcon("分段与章节", symbol: "list.bullet") }
+                } else if queue?.items.isEmpty == false || !chapters.isEmpty {
+                    quickButton("分段与章节", symbol: "list.bullet") { openDrawer(.playback) }
+                }
+                if flatNative { PlayerAirPlayPicker().frame(width: 40, height: 44).accessibilityLabel("AirPlay") }
             }
-            .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
-            .scrollIndicators(.hidden)
         }
         .frame(maxWidth: 1_080)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { transportHeight = $0 }
@@ -597,10 +642,11 @@ struct PlayerScreen: View {
     }
 
     private var centerControls: some View {
-        HStack(spacing: UIDevice.current.userInterfaceIdiom == .pad ? 68 : 44) {
+        HStack(spacing: ArcLayout.isRegularWidth(horizontalSizeClass) ? 68 : 44) {
             jumpButton("后退 10 秒", symbol: "gobackward.10", delta: -10)
             ArcGlassCircleButton(title: controller.isPlaying ? "暂停" : "播放",
                                  symbol: controller.isPlaying ? "pause.fill" : "play.fill", size: 60) { togglePlayback() }
+                .contentTransition(.symbolEffect(.replace))
             jumpButton("前进 10 秒", symbol: "goforward.10", delta: 10)
         }
         .foregroundStyle(.white)
@@ -634,24 +680,29 @@ struct PlayerScreen: View {
 
     private var translationQuickControl: some View {
         let enabled = controller.aiTranslation.enabled
-        return Button {
-            controller.setAITranslationEnabled(!enabled)
+        return Menu {
+            Button(enabled ? "关闭 AI 翻译" : "开启 AI 翻译", systemImage: enabled ? "waveform.slash" : "waveform.badge.mic") {
+                controller.setAITranslationEnabled(!enabled)
+            }
+            if enabled {
+                Button(controller.aiTranslation.bilingual ? "关闭双语字幕" : "开启双语字幕", systemImage: "text.bubble") {
+                    controller.aiTranslation.setBilingual(!controller.aiTranslation.bilingual)
+                }
+            }
+            Divider()
+            Button("AI 翻译设置", systemImage: "slider.horizontal.3") { openDrawer(.tracks, section: .translation) }
         } label: {
             quickIcon("AI 翻译", symbol: "waveform.badge.mic", active: enabled)
                 .overlay(alignment: .topTrailing) {
                     if controller.aiTranslation.status == .ready {
-                        PhaseAnimator(reduceMotion ? [1.0] : [1.0, 0.36]) { opacity in
-                            Circle().fill(ArcTheme.accent).frame(width: 5, height: 5)
-                                .opacity(opacity)
-                        } animation: { _ in .easeInOut(duration: 0.75) }
-                        .padding(7)
-                        .accessibilityHidden(true)
+                        Circle().fill(ArcTheme.accent).frame(width: 5, height: 5)
+                            .padding(8)
+                            .accessibilityHidden(true)
                     }
                 }
         }
-        .buttonStyle(ArcSpringPressStyle())
-        .highPriorityGesture(LongPressGesture().onEnded { _ in openDrawer(.tracks, section: .translation) })
-        .accessibilityAction(named: Text("翻译配置")) { openDrawer(.tracks, section: .translation) }
+        .accessibilityLabel("AI 翻译")
+        .accessibilityValue(enabled ? controller.aiTranslation.status.title : "关闭")
     }
 
     private var playerError: some View {
@@ -676,47 +727,41 @@ struct PlayerScreen: View {
 
     private var liveDrawer: some View {
         GeometryReader { proxy in
-            let horizontal = proxy.size.width > proxy.size.height
-            PlayerLiveDrawer(selection: $drawerTab, horizontal: horizontal, focusedSection: drawerSection,
-                             onClose: closeDrawer, onDiagnostics: {
-                closeDrawer()
-                showingDiagnostics = true
-            }) {
+            let regular = ArcLayout.isRegularWidth(horizontalSizeClass)
+            let compactLandscape = verticalSizeClass == .compact || proxy.size.width > proxy.size.height
+            let sidePanel = regular || compactLandscape
+            let panelWidth: CGFloat = regular ? 360 : min(340, proxy.size.width * 0.50)
+            let panelHeight: CGFloat = sidePanel ? max(0, proxy.size.height - 24) : min(480, proxy.size.height * 0.58)
+            PlayerLiveDrawer(selection: $drawerTab, horizontal: sidePanel, focusedSection: drawerSection,
+                             onClose: closeDrawer) {
                 pictureOptions
             } tracks: {
                 trackOptions
             } playback: {
                 timelineOptions
             }
-            .frame(width: horizontal ? min(332, proxy.size.width - 24) : proxy.size.width,
-                   height: horizontal ? max(0, proxy.size.height - 24) : proxy.size.height * 0.55)
-            .padding(horizontal ? 12 : 0)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: horizontal ? .trailing : .bottom)
-            .transition(.move(edge: horizontal ? .trailing : .bottom).combined(with: .opacity))
+            .frame(width: sidePanel ? panelWidth : proxy.size.width, height: panelHeight)
+            .padding(sidePanel ? 12 : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: sidePanel ? .trailing : .bottom)
         }
+        .ignoresSafeArea(edges: ArcLayout.isRegularWidth(horizontalSizeClass) || verticalSizeClass == .compact ? [] : .bottom)
+        .transition(.opacity)
     }
 
     @ViewBuilder private var pictureOptions: some View {
         @Bindable var controller = controller
-        ArcDrawerGroup(title: "快速投影") {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 2) {
+        ArcDrawerGroup(title: "投影") {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                ArcFilterPill(title: "自动识别", selected: controller.manualVRFormat == nil, compact: true) {
+                    controller.useAutomaticVRFormat()
+                }
                 presetPill("VR180 SBS", projection: .vr180, action: controller.selectVR180SideBySide)
                 presetPill("鱼眼 190°", projection: .fisheye190) { controller.selectFisheyeLens(.fisheye190) }
-                presetPill("鱼眼 200° (MKX200)", projection: .fisheye200) { controller.selectFisheyeLens(.mkx200) }
+                presetPill("鱼眼 200°", projection: .fisheye200) { controller.selectFisheyeLens(.mkx200) }
                 presetPill("鱼眼 220°", projection: .fisheye220) { controller.selectFisheyeLens(.fisheye220) }
                 presetPill("RF52", projection: .fisheye190, distinguishProfile: true) { controller.selectFisheyeLens(.rf52) }
                 presetPill("360°", projection: .vr360) { controller.selectProjection(.vr360) }
                 presetPill("普通视频", projection: .flat) { controller.selectProjection(.flat) }
-            }
-            ArcLabeledPicker("投影与自动识别", selection: Binding(
-                get: { controller.manualVRFormat?.projection },
-                set: { value in
-                    if let value { controller.selectProjection(value) }
-                    else { controller.useAutomaticVRFormat() }
-                }
-            )) {
-                Text("自动识别").tag(nil as VRProjection?)
-                ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
             }
         }
         ArcDrawerGroup(title: "观看姿态") {
@@ -754,24 +799,24 @@ struct PlayerScreen: View {
                 Button("重置视角", systemImage: "scope") { controller.resetView() }.frame(minHeight: 44)
             }
         }
-        ArcDrawerGroup(title: "高级") {
-            if controller.vrSettings.display == .headset {
-                DisclosureGroup("头显畸变") {
+        ArcDrawerGroup(title: "高级画面") {
+            DisclosureGroup("翻转、布局与镜片") {
+                if controller.vrSettings.display == .headset {
                     ArcLabeledSlider("瞳距偏移", value: $controller.vrSettings.ipdShift, in: -0.15...0.15)
                     ArcLabeledSlider("镜片畸变", value: $controller.vrSettings.distortionK1, in: 0...0.5)
                     ArcLabeledSlider("边缘校正", value: $controller.vrSettings.distortionK2, in: 0...0.5)
                 }
-            }
-            Toggle("水平翻转", isOn: $controller.vrSettings.horizontalFlip)
-            Toggle("垂直翻转", isOn: $controller.vrSettings.verticalFlip)
-            if controller.vrSettings.stereo != .mono {
-                ArcLabeledPicker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: controller.selectPacking)) {
-                    ForEach(StereoPacking.allCases, id: \.self) { Text($0.title).tag($0) }
+                Toggle("水平翻转", isOn: $controller.vrSettings.horizontalFlip)
+                Toggle("垂直翻转", isOn: $controller.vrSettings.verticalFlip)
+                if controller.vrSettings.stereo != .mono {
+                    ArcLabeledPicker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: controller.selectPacking)) {
+                        ForEach(StereoPacking.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    ArcLabeledPicker("眼位", selection: $controller.vrSettings.eye) {
+                        ForEach(VREye.allCases) { Text($0.title).tag($0) }
+                    }
+                    Toggle("互换左右眼", isOn: Binding(get: { controller.vrSettings.eyeSwap }, set: controller.selectEyeSwap))
                 }
-                ArcLabeledPicker("眼位", selection: $controller.vrSettings.eye) {
-                    ForEach(VREye.allCases) { Text($0.title).tag($0) }
-                }
-                Toggle("互换左右眼", isOn: Binding(get: { controller.vrSettings.eyeSwap }, set: controller.selectEyeSwap))
             }
         }
     }
@@ -791,32 +836,32 @@ struct PlayerScreen: View {
     private func presetPill(_ title: String, projection: VRProjection, distinguishProfile: Bool = false,
                             action: @escaping () -> Void) -> some View {
         let rf52 = controller.vrSettings.fisheyeLens == .rf52 || controller.vrSettings.fisheyeLens == .rf52Raw
-        let selected = controller.vrSettings.projection == projection && (projection != .fisheye190 || rf52 == distinguishProfile)
-        return ArcFilterPill(title: title, selected: selected, action: action)
+        let selected = controller.manualVRFormat != nil && controller.vrSettings.projection == projection && (projection != .fisheye190 || rf52 == distinguishProfile)
+        return ArcFilterPill(title: title, selected: selected, compact: true, action: action)
     }
 
     private func tiltPreset(_ title: String, offset: Double) -> some View {
         Button { controller.vrSettings.tiltOffset = offset } label: {
             Text(title).font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity).frame(height: 30)
-                .background(controller.vrSettings.tiltOffset == offset ? ArcTheme.accent.opacity(0.22) : ArcTheme.surfacePill,
+                .foregroundStyle(controller.vrSettings.tiltOffset == offset ? ArcTheme.accent : .white)
+                .frame(maxWidth: .infinity).frame(height: 32)
+                .background(controller.vrSettings.tiltOffset == offset ? ArcTheme.surfacePillSelected : ArcTheme.surfacePill,
                             in: Capsule())
-                .frame(minHeight: 44).contentShape(Rectangle())
+                .frame(minHeight: 36).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 
     private var fisheyeOptions: some View {
         ArcDrawerGroup(title: "鱼眼镜头与校准") {
             ScrollView(.horizontal) {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     ForEach(VRFisheyeLensProfile.allCases) { profile in
-                        ArcFilterPill(title: profile.title, selected: controller.vrSettings.fisheyeLens == profile) {
+                        ArcFilterPill(title: profile.title, selected: controller.vrSettings.fisheyeLens == profile, compact: true) {
                             controller.selectFisheyeLens(profile)
                         }
                     }
-                }.scrollTargetLayout()
+                }
             }
-            .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
             .scrollIndicators(.hidden)
             ArcLabeledSlider("镜头视野", value: lensValue(\.fieldOfView), in: 140...250, step: 1) { "\(Int($0))°" }
             ArcLabeledSlider("像圆缩放", value: lensValue(\.circleScale), in: 0.5...1.5) { $0.formatted(.percent.precision(.fractionLength(0))) }
@@ -1010,6 +1055,7 @@ struct PlayerScreen: View {
             requestTransition(.replay(position))
         } else {
             controller.seek(to: position)
+            publishNowPlaying(at: position)
         }
     }
 
@@ -1237,11 +1283,16 @@ struct PlayerScreen: View {
                     Button("重试") {
                         dismissQueueIssue()
                         requestTransition(queueRetry)
-                    }.frame(minHeight: 44)
+                    }.frame(minHeight: 36)
                 }
-                ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 32, action: dismissQueueIssue)
-            }.padding(.leading, 12).background(.regularMaterial, in: Capsule())
-        }.padding(.bottom, 116)
+                ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 28, hitSize: 36, action: dismissQueueIssue)
+            }
+            .padding(.leading, 14).padding(.trailing, 4)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5).allowsHitTesting(false) }
+        }
+        .padding(.bottom, showsControls ? max(24, transportHeight + 18) : 24)
+        .environment(\.colorScheme, .dark)
     }
 
     private func hideQueueIssue() async {
@@ -1403,6 +1454,32 @@ struct PlayerScreen: View {
     }
 }
 
+private struct PlayerStatsHost: View {
+    let controller: PlaybackController
+
+    var body: some View {
+        PlayerStatsOverlay(lines: controller.playbackStats)
+    }
+}
+
+private struct PlayerSubtitleHost: View {
+    let controller: PlaybackController
+    let controlsVisible: Bool
+    let controlsHeight: CGFloat
+
+    var body: some View {
+        VRSubtitleOverlay(
+            text: controller.displayedSubtitleText,
+            preferences: controller.subtitles.preferences,
+            settings: controller.vrSettings,
+            controlsVisible: controlsVisible,
+            controlsHeight: controlsHeight,
+            italic: controller.displayedSubtitleIsItalic
+        )
+        .allowsHitTesting(false)
+    }
+}
+
 private struct PlayerPositionObserver: View {
     let controller: PlaybackController
     let update: (Double) -> Void
@@ -1433,7 +1510,9 @@ private struct PlayerProgressControls: View {
         let duration = controller.duration
         let position = draggedPosition ?? controller.sliderPosition
         HStack(spacing: 10) {
-            Text(arcTime(position)).frame(minWidth: 48, alignment: .leading)
+            Text(arcTime(position))
+                .contentTransition(.numericText())
+                .frame(minWidth: 48, alignment: .leading)
             ArcScrubber(position: position, duration: duration, buffered: controller.bufferedPosition,
                         chapters: chapters, editing: draggedPosition != nil, enabled: controller.canSeek,
                         onChange: onChange, onCommit: onCommit, onCancel: onCancel, onAdjust: onAdjust)
@@ -1454,7 +1533,9 @@ private struct PlayerProgressControls: View {
             if duration > 0 {
                 let durationText = remainingTime ? "−" + arcTime(duration - position) : arcTime(duration)
                 Button { remainingTime.toggle() } label: {
-                    Text(durationText).frame(minWidth: 48, minHeight: 44, alignment: .trailing)
+                    Text(durationText)
+                        .contentTransition(.numericText())
+                        .frame(minWidth: 48, minHeight: 44, alignment: .trailing)
                 }.buttonStyle(.plain)
                     .accessibilityLabel(remainingTime ? "剩余时间" : "总时长")
                     .accessibilityValue(durationText)
@@ -1478,8 +1559,9 @@ private struct PlayerProgressControls: View {
         }
         .frame(width: width, height: preview == nil ? 28 : 90)
         .background(.regularMaterial)
-        .clipShape(.rect(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ArcTheme.artworkGloss, lineWidth: 0.5) }
+        .clipShape(.rect(cornerRadius: ArcRadius.sm))
+        .overlay { RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous).strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5) }
+        .shadow(color: .black.opacity(0.32), radius: 10, x: 0, y: 4)
     }
 }
 

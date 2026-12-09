@@ -5,6 +5,8 @@ import ViewArcCore
 struct GlobalSearchView: View {
     let model: AppModel
     let account: JellyfinAccount
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
     @State private var text = ""
     @State private var facet: SearchIntent?
     @State private var scope = Scope.all
@@ -27,6 +29,7 @@ struct GlobalSearchView: View {
     @State private var hintIssue: String?
     @State private var hintRequest: UUID?
 
+    private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
     private var query: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var activeIntent: SearchIntent {
         facet.flatMap { $0.term.trimmingCharacters(in: .whitespacesAndNewlines) == query ? $0 : nil } ?? .keyword(query)
@@ -83,20 +86,21 @@ struct GlobalSearchView: View {
     }
 
     private var searchControls: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Picker("搜索范围", selection: $scope) {
                 ForEach(Scope.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
             }
             .pickerStyle(.segmented)
-            if scope != .people {
-                HStack(spacing: 3) {
-                    if query.isEmpty { Spacer() }
-                    else { CatalogVideoFilterPills(filters: $filters, showsFavorite: true) }
+            if scope != .people && !query.isEmpty {
+                HStack(spacing: 4) {
+                    CatalogVideoFilterPills(filters: $filters, showsFavorite: true)
                     CatalogSortMenu(sort: $sort, allowsRelevance: true, iconOnly: true)
                 }
             }
         }
-        .padding(.horizontal, 16).padding(.top, 4)
+        .padding(.horizontal, ArcLayout.pageInset(regularWidth: regularWidth))
+        .padding(.top, 6)
+        .padding(.bottom, scope != .people && !query.isEmpty ? 4 : 8)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
     }
@@ -122,16 +126,16 @@ struct GlobalSearchView: View {
                                 }
                             }
                     }
-                }.scrollTargetLayout()
-            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+                }
+            }.scrollIndicators(.hidden)
         }
         if scope != .people, !discovered.isEmpty {
             ArcSectionHeader(title: "最近添加")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 12)], spacing: 14) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 14) {
                 ForEach(discovered.filter { scope.accepts($0.kind) }) { item in
                     NavigationLink(value: item) {
                         MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(ArcCardPressStyle())
                 }
             }
         }
@@ -182,17 +186,29 @@ struct GlobalSearchView: View {
             ForEach(entries) { item in
                 NavigationLink(value: item) {
                     if item.kind == "Person" {
+                        let cardShape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
                         HStack(spacing: 12) {
                             PersonPortrait(model: model, account: account, personID: item.id, name: item.name,
                                            tag: item.primaryImageTag, diameter: 52)
-                            Text(item.name).font(.body).lineLimit(2)
+                            Text(item.name).font(.body.weight(.medium)).foregroundStyle(ArcTheme.textPrimary).lineLimit(2)
                             Spacer(minLength: 0)
-                        }.contentShape(Rectangle())
+                            Image(systemName: "chevron.forward").font(.caption.weight(.semibold))
+                                .foregroundStyle(ArcTheme.textTertiary).accessibilityHidden(true)
+                        }
+                        .padding(10)
+                        .background(ArcTheme.surfaceCard, in: cardShape)
+                        .overlay {
+                            if colorScheme == .dark {
+                                cardShape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
+                            }
+                        }
+                        .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
+                        .contentShape(cardShape)
                     } else {
                         MediaRow(model: model, account: account, item: item)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ArcCardPressStyle())
                 .simultaneousGesture(TapGesture().onEnded { remember(query) })
             }
         }

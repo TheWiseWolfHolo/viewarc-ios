@@ -21,7 +21,7 @@ struct VRSubtitleOverlay: View {
             } else if !text.isEmpty {
                 GeometryReader { geometry in
                     let minimum = max(18, geometry.size.height * preferences.bottomFraction)
-                    let bottom = geometry.safeAreaInsets.bottom + max(minimum, controlsVisible ? controlsHeight + 16 : 0)
+                    let bottom = max(minimum, controlsVisible ? controlsHeight + 16 : 0)
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
                         caption(in: geometry.size)
@@ -40,43 +40,21 @@ struct VRSubtitleOverlay: View {
 
     private func caption(in viewport: CGSize, multiplier: Double = 1) -> some View {
         let size = captionFontSize(in: viewport, preferences: preferences) * multiplier
-        let outline = max(0, preferences.outline)
-        let shadow = max(0, preferences.shadow)
-        return ZStack {
-            if outline > 0 {
-                let diagonal = CGFloat(0.7071)
-                let directions: [(CGFloat, CGFloat)] = [(1, 0), (-1, 0), (0, 1), (0, -1),
-                                                          (diagonal, diagonal), (-diagonal, diagonal),
-                                                          (diagonal, -diagonal), (-diagonal, -diagonal)]
-                ForEach(directions.indices, id: \.self) { index in
-                    let direction = directions[index]
-                    styledText(size).foregroundStyle(.black)
-                        .offset(x: direction.0 * outline, y: direction.1 * outline)
-                }
-            }
-            styledText(size).foregroundStyle(color)
-        }
-        .shadow(color: .black.opacity(0.72), radius: shadow, x: 0, y: 1)
+        return SubtitleCaptionLabel(
+            text: text,
+            fontSize: size,
+            color: uiColor,
+            outline: max(0, preferences.outline),
+            shadow: max(0, preferences.shadow),
+            italic: italic
+        )
         .padding(.horizontal, 12).padding(.vertical, 5)
-        .background(.black.opacity(min(max(preferences.backgroundOpacity, 0), 0.9)), in: RoundedRectangle(cornerRadius: 8))
+        .background(.black.opacity(min(max(preferences.backgroundOpacity, 0), 0.9)),
+                    in: RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous))
     }
 
-    private func styledText(_ size: Double) -> some View {
-        Text(text)
-            .italic(italic)
-            .font(.system(size: size, weight: .semibold))
-            .multilineTextAlignment(.center)
-            .lineLimit(3)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var color: Color {
-        switch preferences.color {
-        case .white: Color(hex: 0xF5F5F7)
-        case .yellow: Color(red: 1, green: 1, blue: 0.4)
-        case .cyan: Color(red: 0.40, green: 0.91, blue: 0.98)
-        case .green: Color(red: 0.73, green: 0.97, blue: 0.63)
-        }
+    private var uiColor: UIColor {
+        subtitleUIColor(for: preferences.color)
     }
 
     private func binocular(in size: CGSize) -> some View {
@@ -97,8 +75,66 @@ struct VRSubtitleOverlay: View {
             .distortionEffect(ShaderLibrary.default.viewArcSubtitleLens(
                 .float2(Float(width), Float(size.height)), .float(Float(sign) * Float(settings.constrainedIPDShift)),
                 .float(Float(settings.constrainedDistortionK1)), .float(Float(settings.constrainedDistortionK2))
-            ), maxSampleOffset: CGSize(width: width, height: size.height), isEnabled: width > 0 && size.height > 0)
+            ), maxSampleOffset: CGSize(width: min(width, 96), height: min(size.height, 96)), isEnabled: width > 0 && size.height > 0)
             .clipped()
+    }
+}
+
+func subtitleUIColor(for color: SubtitleColor) -> UIColor {
+    switch color {
+    case .white: UIColor(red: 245 / 255, green: 245 / 255, blue: 247 / 255, alpha: 1)
+    case .yellow: UIColor(red: 1, green: 1, blue: 0.4, alpha: 1)
+    case .cyan: UIColor(red: 0.40, green: 0.91, blue: 0.98, alpha: 1)
+    case .green: UIColor(red: 0.73, green: 0.97, blue: 0.63, alpha: 1)
+    }
+}
+
+struct SubtitleCaptionLabel: UIViewRepresentable {
+    let text: String
+    let fontSize: Double
+    let color: UIColor
+    let outline: Double
+    let shadow: Double
+    var italic = false
+    var maxLines = 3
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = maxLines
+        label.textAlignment = .center
+        label.lineBreakMode = .byTruncatingTail
+        label.backgroundColor = .clear
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        let size = max(12, fontSize)
+        let regular = UIFont.systemFont(ofSize: size, weight: .semibold)
+        let font = italic
+            ? regular.fontDescriptor.withSymbolicTraits(.traitItalic).map { UIFont(descriptor: $0, size: size) }
+                ?? UIFont.italicSystemFont(ofSize: size)
+            : regular
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        if outline > 0 {
+            attributes[.strokeColor] = UIColor.black
+            attributes[.strokeWidth] = -100 * outline / size
+        }
+        label.numberOfLines = maxLines
+        label.attributedText = NSAttributedString(string: text, attributes: attributes)
+        label.layer.shadowColor = UIColor.black.cgColor
+        label.layer.shadowOpacity = shadow > 0 ? 0.76 : 0
+        label.layer.shadowOffset = CGSize(width: 0, height: 1)
+        label.layer.shadowRadius = shadow
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel, context: Context) -> CGSize? {
+        let maxWidth = proposal.width ?? 680
+        let measured = uiView.sizeThatFits(CGSize(width: max(1, maxWidth), height: .greatestFiniteMagnitude))
+        return CGSize(width: min(maxWidth, ceil(measured.width)), height: ceil(measured.height))
     }
 }
 

@@ -39,13 +39,14 @@ final class NativeVRAudioClock: @unchecked Sendable {
             layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &descriptor) == noErr,
             let descriptor else { return nil }
         format = descriptor
-        renderer.audioTimePitchAlgorithm = .timeDomain
+        renderer.audioTimePitchAlgorithm = .lowQualityZeroLatency
         synchronizer.addRenderer(renderer)
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         notification = NotificationCenter.default.addObserver(forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
-            object: renderer, queue: nil) { [weak self] _ in
+            object: renderer, queue: nil) { [weak self] notice in
             guard let self else { return }
-            self.queue.async { self.recoverAutomaticallyFlushedAudio() }
+            let flushTime = (notice.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?.timeValue.seconds
+            self.queue.async { self.recoverAutomaticallyFlushedAudio(at: flushTime) }
         }
     }
 
@@ -80,9 +81,12 @@ final class NativeVRAudioClock: @unchecked Sendable {
 
     func sourceChanged(serial: UInt64) {
         queue.async {
-            guard serial == self.serial, !self.closed else { return }
-            self.arm()
-            self.updateRate()
+            guard serial == self.serial, !self.closed, let source = self.source, !self.isRequesting else { return }
+            let ahead = (self.submitted.last?.end ?? self.startTime) - self.mediaTime
+            // Re-arm in batches while the renderer has enough audio to cover the wait.
+            if source.isFinished || ahead < 0.12 || source.bufferedDuration >= 0.10 {
+                self.arm()
+            }
         }
     }
 
@@ -160,18 +164,24 @@ final class NativeVRAudioClock: @unchecked Sendable {
 
     private func updateRate() {
         let preroll = (submitted.last?.end ?? startTime) - startTime
-        let ready = allowsVideoPreroll || source == nil || preroll >= 0.08 || source?.isDrained == true
+        let ready = allowsVideoPreroll || source == nil || preroll >= 0.25 || source?.isDrained == true
         let next = ready ? requestedRate : 0
         if next != runningRate {
+            if next > 0 {
+                let algorithm: AVAudioTimePitchAlgorithm = abs(next - 1) < 0.001 ? .lowQualityZeroLatency : .timeDomain
+                if renderer.audioTimePitchAlgorithm != algorithm { renderer.audioTimePitchAlgorithm = algorithm }
+            }
             runningRate = next
             synchronizer.rate = next
         }
     }
 
-    private func recoverAutomaticallyFlushedAudio() {
+    private func recoverAutomaticallyFlushedAudio(at flushTime: Double?) {
         guard !closed, source != nil else { return }
-        let time = mediaTime
+        let time = flushTime.flatMap { $0.isFinite ? $0 : nil } ?? mediaTime
         guard time.isFinite else { return }
+        stopRequesting()
+        renderer.flush()
         replay = submitted.compactMap { item in
             guard item.end > time else { return nil }
             guard item.start < time else { return item }
@@ -187,15 +197,17 @@ final class NativeVRAudioClock: @unchecked Sendable {
         arm()
     }
 
-    private func sampleBuffer(_ pcm: NativeVRPCM) -> CMSampleBuffer? {
+    func sampleBuffer(_ pcm: NativeVRPCM) -> CMSampleBuffer? {
+        guard !pcm.data.isEmpty else { return nil }
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
             blockLength: pcm.data.count, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
             offsetToData: 0, dataLength: pcm.data.count, flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &block) == noErr, let block else { return nil }
         let source = speechEnhancement ? compress(pcm.data) : pcm.data
-        let copied = source.withUnsafeBytes { bytes in
-            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes.count)
+        let copied: OSStatus? = source.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return nil }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes.count)
         }
         guard copied == noErr else { return nil }
         var sample: CMSampleBuffer?
@@ -205,10 +217,10 @@ final class NativeVRAudioClock: @unchecked Sendable {
         return sample
     }
 
-    private func compress(_ data: Data) -> Data {
+    func compress(_ data: Data) -> Data {
         var samples = [Float](repeating: 0, count: data.count / MemoryLayout<Float>.stride)
         _ = samples.withUnsafeMutableBytes { data.copyBytes(to: $0) }
-        for index in stride(from: 0, to: samples.count, by: 2) {
+        for index in stride(from: 0, to: samples.count - 1, by: 2) {
             let level = max(abs(samples[index]), abs(samples[index + 1]))
             speechEnvelope += (level - speechEnvelope) * (level > speechEnvelope ? 0.008 : 0.0005)
             let aboveKnee = max(0, speechEnvelope - 0.18)

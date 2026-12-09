@@ -57,17 +57,14 @@ public enum ExternalMediaRedirect {
     }
 
     public static func probeBody(_ data: Data, isComplete: Bool) -> BodyKind {
-        let limit = 128
-        let prefix = data.prefix(limit)
         let bom: [UInt8] = [0xef, 0xbb, 0xbf]
-        let whitespace: [UInt8] = [9, 10, 13, 32]
         let marker = "#EXTM3U".utf8
-        if prefix.count < bom.count, bom.starts(with: prefix), !isComplete { return .needsMore }
-        let afterBOM = prefix.starts(with: bom) ? prefix.dropFirst(bom.count) : prefix[...]
-        let text = afterBOM.drop(while: whitespace.contains)
+        if data.count < bom.count, bom.starts(with: data), !isComplete { return .needsMore }
+        let afterBOM = data.starts(with: bom) ? data.dropFirst(bom.count) : data
+        let text = afterBOM.drop(while: { (9...13).contains($0) || $0 == 32 })
         if text.starts(with: marker) { return .playlist }
         if text.count < marker.count, marker.starts(with: text), !isComplete {
-            return prefix.count == limit ? .playlist : .needsMore
+            return .needsMore
         }
         return .media
     }

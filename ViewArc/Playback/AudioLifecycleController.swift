@@ -54,6 +54,8 @@ final class AudioLifecycleController {
         guard !isActive else { return }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         isActive = true
     }

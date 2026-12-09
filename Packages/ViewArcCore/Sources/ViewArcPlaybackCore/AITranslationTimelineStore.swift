@@ -102,6 +102,11 @@ public actor AITranslationTimelineStore {
         let snapshot: AITranslationTimelineSnapshot
     }
 
+    private struct PendingWrite {
+        var appendCount: Int
+        let timer: Task<Void, any Error>
+    }
+
     public enum Failure: LocalizedError, Sendable {
         case noSubtitles
         case invalidTimeline
@@ -119,6 +124,7 @@ public actor AITranslationTimelineStore {
     private let maxFileSize = 16 * 1024 * 1024
     private var snapshots: [AITranslationTimelineKey: AITranslationTimelineSnapshot] = [:]
     private var recency: [AITranslationTimelineKey] = []
+    private var pendingWrites: [AITranslationTimelineKey: PendingWrite] = [:]
     private var revision: UInt64 = 0
 
     public init(directory: URL) { self.directory = directory }
@@ -129,21 +135,21 @@ public actor AITranslationTimelineStore {
             return cached
         }
         let file = subtitleFile(for: key)
-        guard fileManager.fileExists(atPath: file.path) else {
-            var snapshot = AITranslationTimelineSnapshot.empty
-            snapshot.revision = revision
-            return snapshot
-        }
         let data: Data
         do {
             let attributes = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
             guard attributes.isRegularFile == true, attributes.isSymbolicLink != true,
                   let size = attributes.fileSize, size <= maxFileSize else { throw Failure.invalidTimeline }
             data = try Data(contentsOf: file)
-        } catch {
-            throw Failure.invalidTimeline
+        } catch where Self.isMissing(error) {
+            var snapshot = AITranslationTimelineSnapshot.empty
+            snapshot.revision = revision
+            remember(snapshot, for: key)
+            return snapshot
         }
-        guard let record = try? JSONDecoder().decode(FileRecord.self, from: data), record.key == key else {
+        guard data.count <= maxFileSize else { throw Failure.invalidTimeline }
+        let record = try JSONDecoder().decode(FileRecord.self, from: data)
+        guard record.key == key else {
             throw Failure.invalidTimeline
         }
         let snapshot = AITranslationTimelineSnapshot(cues: SubtitleCuePolisher.normalize(record.snapshot.cues),
@@ -155,15 +161,59 @@ public actor AITranslationTimelineStore {
 
     func append(_ cues: [AITranslationCue], coverage: [AITranslationTimeRange],
                 for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
-        let current = (try? load(for: key)) ?? .empty
+        let current = try load(for: key)
         var next = current.adding(cues, coverage: coverage)
         next.revision = revision &+ 1
-        let encoded = try JSONEncoder().encode(FileRecord(key: key, snapshot: next))
-        guard encoded.count <= maxFileSize else { throw Failure.invalidTimeline }
-        try write(encoded, to: subtitleFile(for: key))
+        let appendCount = (pendingWrites[key]?.appendCount ?? 0) + max(1, cues.count)
+        if appendCount >= 25 {
+            try save(next, for: key)
+        } else if pendingWrites[key] != nil {
+            pendingWrites[key]?.appendCount = appendCount
+        } else {
+            let timer = Task<Void, any Error> { [weak self] in
+                try await Task.sleep(for: .seconds(15))
+                guard let self else { return }
+                try await self.flushAfterDelay(for: key)
+            }
+            pendingWrites[key] = PendingWrite(appendCount: appendCount, timer: timer)
+        }
         revision = next.revision
         remember(next, for: key)
         return next
+    }
+
+    public func flush(for key: AITranslationTimelineKey? = nil) async throws {
+        if let key {
+            try flushPending(for: key)
+        } else {
+            var firstFailure: (any Error)?
+            for key in Array(pendingWrites.keys) {
+                do { try flushPending(for: key) }
+                catch { if firstFailure == nil { firstFailure = error } }
+            }
+            if let firstFailure { throw firstFailure }
+        }
+    }
+
+    public func replace(_ snapshot: AITranslationTimelineSnapshot, for key: AITranslationTimelineKey) throws {
+        var next = snapshot.adding([], coverage: [])
+        next.revision = revision &+ 1
+        try save(next, for: key)
+        revision = next.revision
+        remember(next, for: key)
+    }
+
+    public func delete(for key: AITranslationTimelineKey) throws {
+        let file = subtitleFile(for: key)
+        do {
+            let attributes = try file.resourceValues(forKeys: [.isRegularFileKey])
+            guard attributes.isRegularFile == true else { throw Failure.invalidTimeline }
+            try fileManager.removeItem(at: file)
+        } catch where Self.isMissing(error) || (error as? CocoaError)?.code == .fileNoSuchFile {}
+        pendingWrites.removeValue(forKey: key)?.timer.cancel()
+        snapshots.removeValue(forKey: key)
+        recency.removeAll { $0 == key }
+        revision &+= 1
     }
 
     public func cacheSize() throws -> Int64 {
@@ -182,6 +232,8 @@ public actor AITranslationTimelineStore {
     }
 
     public func clear() throws {
+        for pending in pendingWrites.values { pending.timer.cancel() }
+        pendingWrites.removeAll()
         snapshots.removeAll()
         recency.removeAll()
         revision &+= 1
@@ -194,6 +246,7 @@ public actor AITranslationTimelineStore {
     public func exportSRT(for key: AITranslationTimelineKey, bilingual: Bool = false) throws -> URL {
         let snapshot = try load(for: key)
         guard !snapshot.cues.isEmpty else { throw Failure.noSubtitles }
+        try flushPending(for: key)
         let text = snapshot.cues.enumerated().map { index, cue in
             "\(index + 1)\n\(Self.srtTime(cue.startTime)) --> \(Self.srtTime(cue.endTime))\n\(cue.displayText(bilingual: bilingual))\n"
         }.joined(separator: "\n")
@@ -205,8 +258,15 @@ public actor AITranslationTimelineStore {
 
     private func remember(_ snapshot: AITranslationTimelineSnapshot, for key: AITranslationTimelineKey) {
         touch(key)
-        if recency.count > 8 { snapshots.removeValue(forKey: recency.removeFirst()) }
         snapshots[key] = snapshot
+        trimCache()
+    }
+
+    private func trimCache() {
+        while snapshots.count - pendingWrites.count > 8,
+              let index = recency.firstIndex(where: { pendingWrites[$0] == nil }) {
+            snapshots.removeValue(forKey: recency.remove(at: index))
+        }
     }
 
     private func touch(_ key: AITranslationTimelineKey) {
@@ -221,6 +281,30 @@ public actor AITranslationTimelineStore {
 
     private func subtitleFile(for key: AITranslationTimelineKey) -> URL {
         directory.appendingPathComponent("timeline-\(key.diskIdentifier).json")
+    }
+
+    private static func isMissing(_ error: any Error) -> Bool {
+        let fileError = error as NSError
+        return (fileError.domain == NSCocoaErrorDomain && fileError.code == CocoaError.fileReadNoSuchFile.rawValue)
+            || (fileError.domain == NSPOSIXErrorDomain && fileError.code == Int(POSIXErrorCode.ENOENT.rawValue))
+    }
+
+    private func flushPending(for key: AITranslationTimelineKey) throws {
+        guard pendingWrites[key] != nil, let snapshot = snapshots[key] else { return }
+        try save(snapshot, for: key)
+        trimCache()
+    }
+
+    private func flushAfterDelay(for key: AITranslationTimelineKey) async throws {
+        try Task.checkCancellation()
+        try flushPending(for: key)
+    }
+
+    private func save(_ snapshot: AITranslationTimelineSnapshot, for key: AITranslationTimelineKey) throws {
+        let encoded = try JSONEncoder().encode(FileRecord(key: key, snapshot: snapshot))
+        guard encoded.count <= maxFileSize else { throw Failure.invalidTimeline }
+        try write(encoded, to: subtitleFile(for: key))
+        pendingWrites.removeValue(forKey: key)?.timer.cancel()
     }
 
     private static func isManaged(_ file: URL) -> Bool {

@@ -145,7 +145,13 @@ final class CatalogSnapshotCache {
         let id = AppModel.preferenceID(account.id)
         entries[Key(account: id, scope: .shelf(.resume))]?.invalidated = true
         entries[Key(account: id, scope: .shelf(.nextUp))]?.invalidated = true
+        entries[Key(account: id, scope: .shelf(.recent))]?.invalidated = true
         entries[Key(account: id, scope: .shelf(.favorites))]?.invalidated = true
+        for key in entries.keys where key.account == id {
+            if case .directory = key.scope {
+                entries[key]?.invalidated = true
+            }
+        }
         for item in Set([itemID, parentID].compactMap { $0 }) {
             let itemKey = AppModel.preferenceID(item)
             entries[Key(account: id, scope: .item(itemKey))]?.invalidated = true

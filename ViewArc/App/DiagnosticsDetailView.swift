@@ -15,7 +15,13 @@ struct DiagnosticsDetailView: View {
                 Text(diagnostic.isEmpty ? "暂无播放诊断" : diagnostic)
                     .font(.footnote.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16).background(ArcTheme.surfaceCard, in: .rect(cornerRadius: 14))
+                    .padding(16)
+                    .background(ArcTheme.surfaceCard, in: RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: ArcRadius.lg, style: .continuous)
+                            .strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
             }
             .padding(16)
         }
@@ -54,7 +60,14 @@ struct PlayerStatsOverlay: View {
         Text(lines.joined(separator: "\n"))
             .font(.system(.caption2, design: .monospaced)).monospacedDigit()
             .lineSpacing(3).foregroundStyle(.white)
-            .padding(10).background(.black.opacity(0.70), in: .rect(cornerRadius: 10))
+            .padding(10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous))
+            .environment(\.colorScheme, .dark)
+            .overlay {
+                RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous)
+                    .strokeBorder(ArcTheme.strokeGlass, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
             .allowsHitTesting(false)
             .accessibilityLabel("实时播放统计")
     }

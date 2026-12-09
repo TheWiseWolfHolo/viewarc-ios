@@ -62,15 +62,7 @@ actor AITranslationSyncTransport {
         let password: String
     }
 
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
-    static let session: URLSession = {
+    static var sessionConfiguration: URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -78,8 +70,8 @@ actor AITranslationSyncTransport {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForResource = 20
-        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
-    }()
+        return config
+    }
 
     static func fingerprint(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -95,11 +87,12 @@ actor AITranslationSyncTransport {
     func connectWebDAV(address: String, username: String, password: String) throws -> URL {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard address.utf8.count <= 2_048, var components = URLComponents(string: address),
-              components.scheme?.lowercased() == "https", components.host?.isEmpty == false,
+              components.scheme?.lowercased() == "https", let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
               components.path.lowercased().hasSuffix(".json"),
               components.port.map({ (1...65_535).contains($0) }) ?? true else { throw AITranslationSyncFailure.address }
         components.scheme = "https"
+        components.host = host.lowercased()
         if components.port == 443 { components.port = nil }
         guard let url = components.url else { throw AITranslationSyncFailure.address }
         let username = username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -134,21 +127,9 @@ actor AITranslationSyncTransport {
             }
         case .webDAV(let url):
             let request = try webDAVRequest("GET", url: url)
-            let (bytes, response) = try await response(to: request)
-            defer { bytes.task.cancel() }
+            let (data, response) = try await response(to: request, readsBody: true)
             if response.statusCode == 404 { return (nil, nil) }
             guard response.statusCode == 200 else { throw AITranslationSyncFailure.http(response.statusCode) }
-            guard response.expectedContentLength <= Int64(AITranslationProfile.maximumBytes) else {
-                throw AITranslationSyncFailure.tooLarge
-            }
-            var data = Data()
-            do {
-                for try await byte in bytes {
-                    guard data.count < AITranslationProfile.maximumBytes else { throw AITranslationSyncFailure.tooLarge }
-                    data.append(byte)
-                }
-            } catch let error as AITranslationSyncFailure { throw error }
-            catch { try Task.checkCancellation(); throw AITranslationSyncFailure.network }
             let eTag = response.value(forHTTPHeaderField: "ETag").flatMap(Self.strongETag)
             return (Remote(data: data, eTag: eTag), nil)
         case .s3(let location):
@@ -188,8 +169,7 @@ actor AITranslationSyncTransport {
                 request.setValue("*", forHTTPHeaderField: "If-None-Match")
             }
             request.httpBody = data
-            let (bytes, response) = try await response(to: request)
-            defer { bytes.task.cancel() }
+            let (_, response) = try await response(to: request, readsBody: false)
             if response.statusCode == 412 { throw AITranslationSyncFailure.changed }
             guard [200, 201, 204].contains(response.statusCode) else { throw AITranslationSyncFailure.http(response.statusCode) }
             return nil
@@ -280,14 +260,12 @@ actor AITranslationSyncTransport {
         return request
     }
 
-    private func response(to request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    private func response(to request: URLRequest, readsBody: Bool) async throws -> (Data, HTTPURLResponse) {
         do {
-            let (bytes, response) = try await Self.session.bytes(for: request)
-            guard let response = response as? HTTPURLResponse else {
-                bytes.task.cancel()
-                throw AITranslationSyncFailure.network
-            }
-            return (bytes, response)
+            return try await BoundedHTTPReader.read(request, configuration: Self.sessionConfiguration,
+                limit: AITranslationProfile.maximumBytes) { readsBody && $0.statusCode == 200 }
+        } catch BoundedHTTPReader.Failure.tooLarge {
+            throw AITranslationSyncFailure.tooLarge
         } catch {
             try Task.checkCancellation()
             throw AITranslationSyncFailure.network
@@ -315,13 +293,7 @@ actor AITranslationSyncTransport {
             guard status == errSecSuccess || status == errSecItemNotFound else { throw AITranslationSyncFailure.keychain }
             return
         }
-        let updates: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(login),
-                                      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        var status = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
-        if status == errSecItemNotFound {
-            let attributes = query.merging(updates) { _, new in new }
-            status = SecItemAdd(attributes as CFDictionary, nil)
-        }
+        let status = KeychainStore.save(try JSONEncoder().encode(login), matching: query)
         guard status == errSecSuccess else { throw AITranslationSyncFailure.keychain }
     }
 

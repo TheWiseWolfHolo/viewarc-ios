@@ -57,7 +57,7 @@ struct MPVProjection {
         // Coalesce subpixel gyro motion without losing the eventual accumulated pose.
         let current = simd_normalize(SIMD4<Double>(rotation.vector))
         let prior = simd_normalize(SIMD4<Double>(other.rotation.vector))
-        let halfAngle = 0.12 * Double.pi / 360
+        let halfAngle = 0.35 * Double.pi / 360
         return abs(simd_dot(current, prior)) < cos(halfAngle)
     }
 }

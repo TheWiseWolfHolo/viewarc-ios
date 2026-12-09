@@ -13,7 +13,14 @@ clones="$root/build/SourcePackages"
 derived_data="$root/build/DerivedData"
 lock="$root/ViewArc.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 commit="$(git rev-parse --short HEAD)"
-revision="$(/usr/bin/plutil -extract pins.0.state.revision raw -o - "$lock")"
+revision="$(python3 -c '
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+matches = [p["state"]["revision"] for p in data.get("pins", []) if str(p.get("identity", "")).lower() == "mpvkit"]
+if len(matches) != 1:
+    sys.exit(1)
+print(matches[0])
+' "$lock")"
 if [[ "$revision" != 288527dffbc6d3e63cce147fc7b520c64a791603 ]]; then
     printf '%s\n' 'The shared MPVKit revision differs from the repository pin.' >&2
     exit 1

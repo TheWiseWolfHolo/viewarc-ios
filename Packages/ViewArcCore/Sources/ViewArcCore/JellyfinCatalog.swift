@@ -280,12 +280,20 @@ public extension JellyfinClient {
         // Jellyfin 10.11 does not apply an offset to /Persons. A growing prefix preserves actor-role filtering.
         guard parentID == nil else { throw JellyfinError.invalidResponse }
         guard offset < 2_000 else { return MediaPage(items: [], nextOffset: nil, totalCount: nil) }
-        let cappedEnd = min(2_000, end)
         let needsNameSelection = fromLetter != nil || sort == .nameDescending || sort == .random
-        let requested = needsNameSelection ? 2_000 : cappedEnd
-        parameters.append(.init(name: "limit", value: String(requested)))
-        let raw: ItemList = try await groupedCall(["Persons"], account: account, query: parameters, byteLimit: 8 * 1024 * 1024)
-        let entries = raw.items.filter { person in
+        var requested = needsNameSelection ? 2_000 : min(2_000, end)
+        var entries: [MediaItem]
+        var exhausted: Bool
+        repeat {
+            let query = parameters + [.init(name: "limit", value: String(requested))]
+            let raw: ItemList = try await groupedCall(["Persons"], account: account, query: query, byteLimit: 8 * 1024 * 1024)
+            entries = raw.items
+            exhausted = raw.entries.count < requested
+            // Offsets count valid unique people. Grow the raw prefix when rows were discarded.
+            if exhausted || entries.count >= end || requested == 2_000 { break }
+            requested = min(2_000, requested * 2)
+        } while true
+        entries = entries.filter { person in
             guard let fromLetter else { return true }
             return person.name.localizedStandardCompare(fromLetter) != .orderedAscending
         }
@@ -299,9 +307,10 @@ public extension JellyfinClient {
         default: ordered = entries
         }
         let page = Array(ordered.dropFirst(offset).prefix(limit))
-        let hasMore = cappedEnd < 2_000 && (cappedEnd < ordered.count || (!needsNameSelection && raw.entries.count == requested))
-        let next = sort != .random && hasMore ? cappedEnd : nil
-        return MediaPage(items: page, nextOffset: next, totalCount: raw.entries.count < requested ? ordered.count : nil)
+        let consumed = offset + page.count
+        let hasMore = consumed < ordered.count || (!exhausted && requested < 2_000)
+        let next = sort != .random && !page.isEmpty && hasMore ? consumed : nil
+        return MediaPage(items: page, nextOffset: next, totalCount: exhausted ? ordered.count : nil)
     }
 
     func searchHints(for account: JellyfinAccount, query: String, limit: Int = 16) async throws -> [SearchHint] {
@@ -316,7 +325,7 @@ public extension JellyfinClient {
     }
 
     func logout(account: JellyfinAccount) async throws {
-        try await perform(["Sessions", "Logout"], server: account.profile.server, token: account.accessToken, method: "POST")
+        try await perform(["Sessions", "Logout"], account: account, method: "POST")
     }
 }
 

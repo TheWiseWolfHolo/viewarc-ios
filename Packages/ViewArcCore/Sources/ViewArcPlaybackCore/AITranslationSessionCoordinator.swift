@@ -124,7 +124,11 @@ public actor AITranslationSessionCoordinator {
         pauseRevision = revision
         guard self.paused != paused else { return }
         self.paused = paused
-        guard !paused, started, status != .failed, status != .degraded else { return }
+        if paused {
+            Task { [store, key] in try await store.flush(for: key) }
+            return
+        }
+        guard started, status != .failed, status != .degraded else { return }
         switch engine {
         case .rest(let provider):
             scheduleREST(provider, generation: generation)
@@ -178,6 +182,8 @@ public actor AITranslationSessionCoordinator {
         let connection = cancelWork(shortFirst: false)
         continuation.finish()
         if let connection { await connection.close() }
+        // Failed writes remain pending in the shared store and can be retried explicitly.
+        try? await store.flush(for: key)
     }
 
     public func exportSRT(bilingual: Bool = false) async throws -> URL {

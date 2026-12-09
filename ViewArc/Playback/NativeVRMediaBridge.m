@@ -182,7 +182,7 @@ int32_t VANativeVRSeek(VANativeVRSession *session, double seconds, bool keyframe
     int64_t target = llround(absolute);
     session->io->error = 0;
     session->io->eof_reached = 0;
-    return avformat_seek_file(session->format, -1, INT64_MIN, target, keyframeOnly ? target : INT64_MAX, 0);
+    return avformat_seek_file(session->format, -1, INT64_MIN, target, keyframeOnly ? INT64_MAX : target, 0);
 }
 
 VANativeVRPacket *VANativeVRReadPacket(VANativeVRSession *session, VANativeVRPacketInfo *info, int32_t *result) {

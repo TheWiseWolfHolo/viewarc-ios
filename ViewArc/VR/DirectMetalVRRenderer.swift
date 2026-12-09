@@ -19,10 +19,27 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         var audioDelay = 0.0
     }
 
+    private struct LayerConfiguration: Equatable, Sendable {
+        let size: CGSize
+        let extended: Bool
+        let wide: Bool
+
+        var pixelFormat: MTLPixelFormat { extended ? .rgba16Float : .bgra8Unorm }
+    }
+
+    private struct DrawState: Equatable {
+        let frame: UInt64
+        let uniforms: PanoramaUniforms
+        let layer: LayerConfiguration
+        let captionRevision: UInt64
+        let captionAnchorYaw: Float
+    }
+
     private struct State {
         var configuration = Configuration()
         var running = true
         var presented = false
+        var appliedLayerRevision: UInt64 = 0
         var runLoop: CFRunLoop?
     }
 
@@ -56,8 +73,10 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
     private let captions: WorldSubtitleMetalOverlay
     private var frame: Frame?
     private var timestamp: CFTimeInterval?
-    private var configuredEDR: Bool?
-    private var configuredWideGamut: Bool?
+    private var requestedLayerConfiguration: LayerConfiguration?
+    private var layerRevision: UInt64 = 0
+    private var frameRevision: UInt64 = 0
+    private var lastDraw: DrawState?
     private var drawableFailures = 0
     private var reportedDisplaySupport: Bool?
 
@@ -130,7 +149,11 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
     @objc private func display(_ link: CADisplayLink) {
         let configuration = state.withLockUnchecked { $0.running ? $0.configuration : nil }
         guard let configuration, configuration.active, configuration.drawableSize.width > 0, configuration.drawableSize.height > 0 else {
-            if timestamp != nil { viewport.stop(); timestamp = nil }
+            if timestamp != nil {
+                viewport.stop()
+                timestamp = nil
+                lastDraw = nil
+            }
             return
         }
         autoreleasepool {
@@ -153,10 +176,9 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         if let generation, let next = generation.nextFrame(at: generation.metrics().clockPrepared ? time : -.infinity) {
             guard let mapped = map(next) else { emit(.issue(.unsupportedFrame)); return }
             frame = mapped
+            frameRevision &+= 1
         }
-        guard let frame, inFlight.wait(timeout: .now()) == .success else { return }
-        var committed = false
-        defer { if !committed { inFlight.signal() } }
+        guard let frame else { return }
         let supportsEDR = configuration.supportsEDR && hdr != nil
         let extended = supportsEDR && frame.transfer != 0
         let wide = configuration.wideGamut || extended
@@ -164,15 +186,16 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
             reportedDisplaySupport = supportsEDR
             emit(.displaySupportsEDR(supportsEDR))
         }
-        let pixelFormat: MTLPixelFormat = extended ? .rgba16Float : .bgra8Unorm
-        if configuredEDR != extended || configuredWideGamut != wide {
-            configuredEDR = extended
-            configuredWideGamut = wide
-            layer.pixelFormat = pixelFormat
-            layer.wantsExtendedDynamicRangeContent = extended
-            layer.colorspace = CGColorSpace(name: extended ? CGColorSpace.extendedLinearDisplayP3 : wide ? CGColorSpace.displayP3 : CGColorSpace.sRGB)
-        }
-        if layer.drawableSize != configuration.drawableSize { layer.drawableSize = configuration.drawableSize }
+        let layerConfiguration = LayerConfiguration(size: configuration.drawableSize, extended: extended, wide: wide)
+        var uniforms = uniforms(frame, pose: pose, configuration: configuration, extended: extended, wide: wide,
+                                drawableSize: layerConfiguration.size)
+        let draw = DrawState(frame: frameRevision, uniforms: uniforms, layer: layerConfiguration,
+                             captionRevision: captions.revision, captionAnchorYaw: pose.subtitleAnchorYaw)
+        // The overlay's revision also changes when the asynchronous raster finishes.
+        guard prepareLayer(layerConfiguration), draw != lastDraw,
+              inFlight.wait(timeout: .now()) == .success else { return }
+        var committed = false
+        defer { if !committed { inFlight.signal() } }
         guard let drawable = layer.nextDrawable() else {
             drawableFailures += 1
             if drawableFailures == 20 { emit(.issue(.drawable)) }
@@ -188,15 +211,13 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
             emit(.issue(.command))
             return
         }
-        var uniforms = uniforms(frame, pose: pose, configuration: configuration, extended: extended, wide: wide,
-                                drawableSize: CGSize(width: CGFloat(drawable.texture.width), height: CGFloat(drawable.texture.height)))
         encoder.setRenderPipelineState(extended ? hdr ?? sdr : sdr)
         encoder.setFragmentTexture(frame.luma.texture, index: 0)
         encoder.setFragmentTexture(frame.chroma.texture, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<PanoramaUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         captions.drawPrepared(rotation: uniforms.rotation, aspect: uniforms.geometry.x, tangent: uniforms.geometry.y,
-                              anchorYaw: pose.subtitleAnchorYaw, extended: extended, colorFormat: pixelFormat,
+                              anchorYaw: pose.subtitleAnchorYaw, extended: extended, colorFormat: layerConfiguration.pixelFormat,
                               wideColor: wide, encoder: encoder)
         encoder.endEncoding()
         if !state.withLockUnchecked({ $0.presented }) {
@@ -220,8 +241,32 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
             withExtendedLifetime(frame) { inFlight.signal() }
             if command.status == .error { self?.emit(.issue(.command)) }
         }
+        lastDraw = draw
         committed = true
         command.commit()
+    }
+
+    private func prepareLayer(_ configuration: LayerConfiguration) -> Bool {
+        if requestedLayerConfiguration != configuration {
+            requestedLayerConfiguration = configuration
+            lastDraw = nil
+            layerRevision &+= 1
+            let revision = layerRevision
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.state.withLockUnchecked({ $0.running }) else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.layer.pixelFormat = configuration.pixelFormat
+                self.layer.wantsExtendedDynamicRangeContent = configuration.extended
+                self.layer.colorspace = CGColorSpace(name: configuration.extended ? CGColorSpace.extendedLinearDisplayP3
+                    : configuration.wide ? CGColorSpace.displayP3 : CGColorSpace.sRGB)
+                self.layer.drawableSize = configuration.size
+                CATransaction.commit()
+                self.state.withLockUnchecked { $0.appliedLayerRevision = revision }
+            }
+            return false
+        }
+        return state.withLockUnchecked { $0.appliedLayerRevision == layerRevision }
     }
 
     private func markPresented(_ diagnostics: PanoramaSurfaceDiagnostics) {

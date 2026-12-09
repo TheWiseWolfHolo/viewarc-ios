@@ -58,17 +58,16 @@ public enum SubtitleCuePolisher {
         let durations = groups.map { max(1, width(of: $0)) }
         let totalWidth = durations.reduce(0, +)
         let mediaDuration = endTime - startTime
-        let available = max(mediaDuration, minimumDuration)
+        let cueMinimum = min(minimumDuration, mediaDuration / Double(groups.count))
         let sourcePieces = source.isEmpty ? [] : splitSource(source, count: groups.count)
         var cursor = startTime
         var output: [AITranslationCue] = []
         for (index, group) in groups.enumerated() {
             let fraction = Double(durations[index]) / Double(totalWidth)
             let remainingGroups = groups.count - index - 1
-            let reserved = Double(remainingGroups) * minimumDuration
-            let allocation = min(maximumDuration, max(minimumDuration, available * fraction))
-            let end = min(startTime + max(available, minimumDuration * Double(groups.count)) - reserved,
-                          cursor + allocation)
+            let reserved = Double(remainingGroups) * cueMinimum
+            let allocation = min(maximumDuration, max(cueMinimum, mediaDuration * fraction))
+            let end = min(endTime - reserved, cursor + allocation)
             let piece = index < sourcePieces.count ? sourcePieces[index] : ""
             output.append(AITranslationCue(startTime: cursor, endTime: end, source: piece, translated: group))
             cursor = end
@@ -108,10 +107,20 @@ public enum SubtitleCuePolisher {
                             output.removeLast()
                             cue = merged
                         } else {
-                            let split = max(cue.startTime, min(previous.endTime, previous.startTime + minimumDuration / 2))
+                            let end = max(previous.endTime, cue.endTime)
+                            let preferred = max(cue.startTime, min(previous.endTime, previous.startTime + minimumDuration / 2))
+                            let split = preferred < end ? preferred : previous.startTime + (end - previous.startTime) / 2
+                            if split <= previous.startTime || split >= end {
+                                output[output.count - 1] = AITranslationCue(
+                                    startTime: previous.startTime, endTime: end,
+                                    source: [previous.source, cue.source].filter { !$0.isEmpty }.joined(separator: " "),
+                                    translated: previous.translated + "\n" + cue.translated
+                                )
+                                continue
+                            }
                             output[output.count - 1] = AITranslationCue(startTime: previous.startTime, endTime: split,
                                                                        source: previous.source, translated: previous.translated)
-                            cue = AITranslationCue(startTime: split, endTime: max(cue.endTime, split + minimumDuration / 2),
+                            cue = AITranslationCue(startTime: split, endTime: end,
                                                    source: cue.source, translated: cue.translated)
                         }
                     } else {

@@ -22,6 +22,7 @@ final class NativeVRQueue<Element: Sendable>: @unchecked Sendable {
     init(limit: Int) { self.limit = limit }
 
     var bufferedDuration: Double { condition.withLock { duration } }
+    var isFinished: Bool { condition.withLock { finished } }
     var isDrained: Bool { condition.withLock { finished && count == 0 } }
     var isBackpressured: Bool { condition.withLock { writerWaiting } }
 

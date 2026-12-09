@@ -11,11 +11,13 @@ enum PlayerPanIntent: Equatable {
 
     static func resolve(isVR: Bool, origin: CGFloat, translation: CGPoint, velocity: CGPoint) -> Self? {
         let vertical = isVR ? abs(velocity.y) > abs(velocity.x) * 1.4 && abs(translation.y) >= 4
-                            : abs(velocity.y) > abs(velocity.x)
-        let edge = isVR ? 0.12 : 0.4
+                            : abs(velocity.y) > abs(velocity.x) * 1.25 && abs(translation.y) >= 4
+        let horizontal = abs(velocity.x) > abs(velocity.y) * 1.15 && abs(translation.x) >= 4
+        let edge = isVR ? 0.14 : 0.35
         if vertical, origin < edge { return .brightness }
         if vertical, origin > 1 - edge { return .volume }
         if isVR { return .rotate }
+        if horizontal { return .scrub }
         return vertical ? nil : .scrub
     }
 }

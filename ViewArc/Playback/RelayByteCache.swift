@@ -40,6 +40,11 @@ final class RelayByteCache: @unchecked Sendable {
         case eTag(String)
         case modificationTime(Date, URL)
 
+        var isStrongETag: Bool {
+            if case .eTag = self { return true }
+            return false
+        }
+
         func comparable(to other: Self) -> Bool {
             switch (self, other) {
             case (.eTag, .eTag), (.modificationTime, .modificationTime): true
@@ -110,6 +115,15 @@ final class RelayByteCache: @unchecked Sendable {
     private static let pinnedSize: Int64 = 8 * 1024 * 1024
     private static let defaultWindow = 80 * 1024 * 1024
     private static let smallerWindow = 32 * 1024 * 1024
+    private static let trimMargin = 4 * 1024 * 1024
+    private static let dateParserLock = NSLock()
+    private static let httpDateParser: DateFormatter = {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.timeZone = TimeZone(secondsFromGMT: 0)
+        parser.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return parser
+    }()
 
     private let condition = NSCondition()
     private let maintenance = DispatchQueue(label: "app.viewarc.relay-byte-cache")
@@ -139,7 +153,9 @@ final class RelayByteCache: @unchecked Sendable {
         defer { condition.unlock() }
         guard !closed, failure == nil else { return nil }
         if let representation {
-            guard representation.endpoint == endpoint, representation.length == coverage.total else {
+            let sameValidator = representation.validator == validator && validator?.isStrongETag == true
+            let rotatedHost = sameValidator && Self.matchesExceptForHost(representation.endpoint, endpoint)
+            guard representation.length == coverage.total, representation.endpoint == endpoint || rotatedHost else {
                 invalidate(.changedRepresentation)
                 return nil
             }
@@ -168,8 +184,8 @@ final class RelayByteCache: @unchecked Sendable {
             return write(source, startingAt: writer.position, range: writer.position..<end, total: representation.length)
         }
         if !accepted { invalidate(.changedRepresentation); return }
-        if windowBytes > windowBudget {
-            trimWindow(to: max(0, windowBudget - 4 * 1024 * 1024), total: representation.length)
+        if windowBytes > windowBudget + Self.trimMargin {
+            trimWindow(to: windowBudget, total: representation.length)
         }
         condition.broadcast()
     }
@@ -297,7 +313,7 @@ final class RelayByteCache: @unchecked Sendable {
     }
 
     private func trimWindow(to bytes: Int, total: Int64) {
-        guard windowBytes > bytes else { return }
+        guard windowBytes > bytes, !pages.isEmpty else { return }
         let oldestRead = readers.values.compactMap(\.offset).min()
         let oldest = pages.filter { !isPinned($0.key, total: total) }.sorted { lhs, rhs in
             if let oldestRead {
@@ -314,12 +330,21 @@ final class RelayByteCache: @unchecked Sendable {
     }
 
     private func isPinned(_ start: Int64, total: Int64) -> Bool {
-        start < Self.pinnedSize || start >= tailPinnedOffset(total: total)
+        start < Self.pinnedSize || start >= Self.tailPinnedOffset(total: total)
     }
 
-    private func tailPinnedOffset(total: Int64) -> Int64 {
-        let unaligned = max(0, total - Self.pinnedSize)
-        return (unaligned + Self.pageSize - 1) / Self.pageSize * Self.pageSize
+    static func tailPinnedOffset(total: Int64) -> Int64 {
+        guard total > pinnedSize else { return 0 }
+        let offset = total - pinnedSize
+        let pages = offset / pageSize
+        return (pages + (offset % pageSize == 0 ? 0 : 1)) * pageSize
+    }
+
+    private static func matchesExceptForHost(_ original: URL, _ endpoint: URL) -> Bool {
+        guard let host = original.host, host != endpoint.host,
+              var candidate = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return false }
+        candidate.host = host
+        return candidate.url == original
     }
 
     private func invalidate(_ failure: Failure) {
@@ -338,12 +363,10 @@ final class RelayByteCache: @unchecked Sendable {
         guard authenticated, eTag == nil, let lastModified, let responseDate,
               lastModified.utf8.count == 29, responseDate.utf8.count == 29 else { return nil }
         // Only accept an aged Last-Modified from the authenticated URL, per RFC 9110 §8.8.2.2.
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.timeZone = TimeZone(secondsFromGMT: 0)
-        parser.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        guard let modified = parser.date(from: lastModified), let date = parser.date(from: responseDate),
-              date.timeIntervalSince(modified) >= 60 else { return nil }
-        return .modificationTime(modified, url)
+        return dateParserLock.withLock {
+            guard let modified = httpDateParser.date(from: lastModified), let date = httpDateParser.date(from: responseDate),
+                  date.timeIntervalSince(modified) >= 60 else { return nil }
+            return .modificationTime(modified, url)
+        }
     }
 }

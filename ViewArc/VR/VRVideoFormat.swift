@@ -56,21 +56,6 @@ struct VRVideoFormat: Codable, Equatable, Sendable {
         fisheye = .default(for: projection)
         fisheyeLens = nil
     }
-
-    func refiningMPVStereo(_ value: String?) -> Self {
-        guard !sourceDeclaresMono else { return self }
-        var result = self
-        let layout: VRStereoLayout
-        switch value?.lowercased() {
-        case "sbs2l", "sbs2r": layout = .sideBySide
-        case "ab2l", "ab2r": layout = .topBottom
-        default: return self
-        }
-        if result.stereo != layout { result.packing = .automatic }
-        result.stereo = layout
-        result.eyeSwap = value?.lowercased().hasSuffix("r") == true
-        return result
-    }
 }
 
 enum VRVideoFormatPreferences {

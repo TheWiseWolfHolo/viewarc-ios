@@ -22,7 +22,7 @@ extension JellyfinClient {
                                          startTimeTicks: startPositionTicks, forceCompatibility: forceCompatibility)
         let info: PlaybackInfo = try await call(["Items", itemID, "PlaybackInfo"], server: account.profile.server,
                                                 token: account.accessToken, method: "POST", body: fields,
-                                                byteLimit: 4 * 1024 * 1024)
+                                                expectedUserID: account.profile.userID, byteLimit: 4 * 1024 * 1024)
         if policy?.audio == false, info.mediaSources.contains(where: { !$0.audioStreams.isEmpty }) {
             throw JellyfinError.transcodingNotAllowed
         }
@@ -68,6 +68,9 @@ extension JellyfinClient {
                     let negotiated = try Self.hlsURL(offered, server: server, itemID: itemID)
                     url = try Self.compatibilityURL(negotiated, subtitlesOff: subtitle == -1)
                 }
+                guard mode == .directPlay || !playbackAuthorization(for: account).containsCredential(in: url) else {
+                    throw JellyfinError.invalidMediaRoute
+                }
                 let urlFields = mode == .directPlay ? nil : HLSQuery(url: url)
                 let boundSubtitle = urlFields?.index("SubtitleStreamIndex")
                 let delivery: PlaybackSubtitleDelivery? = if subtitle == -1 || boundSubtitle == -1 {
@@ -102,7 +105,7 @@ extension JellyfinClient {
         }
         let body = PlaybackReport(itemId: itemID, route: route, positionTicks: positionTicks,
                                   isPaused: isPaused, actualTracks: actualTracks, failed: failed)
-        try await perform(path, server: account.profile.server, token: account.accessToken, method: "POST", body: body)
+        try await perform(path, account: account, method: "POST", body: body)
     }
 
     private static func canCopy(_ source: MediaSourceInfo, audioStreamIndex: Int?) -> Bool {
@@ -144,11 +147,15 @@ extension JellyfinClient {
         }
         if subtitleStreamIndex == -1, let boundSubtitle, boundSubtitle >= 0 { return nil }
 
-        let forbiddenReasons = ["bitrate", "directplayerror", "videoprofile", "videolevel", "videobitdepth", "videorangenot"]
+        let forbiddenReasons = [
+            "bitrate", "directplayerror", "videoprofile", "videolevel", "videobitdepth", "videorangenot",
+            "videoresolutionnotsupported", "videoframeratenotsupported", "anamorphicvideonotsupported",
+            "interlacedvideonotsupported",
+        ]
         for field in query.fields {
             let name = field.name.lowercased()
             let value = field.value?.lowercased() ?? ""
-            if ["allowvideostreamcopy", "allowaudiostreamcopy"].contains(name), value == "false" { return nil }
+            if ["allowvideostreamcopy", "allowaudiostreamcopy", "enableautostreamcopy"].contains(name), value == "false" { return nil }
             if name == "alwaysburninsubtitlewhentranscoding", value == "true" { return nil }
             if name == "subtitlemethod", value == "encode", let boundSubtitle, boundSubtitle >= 0 { return nil }
             if name == "transcodereasons", forbiddenReasons.contains(where: value.contains) { return nil }

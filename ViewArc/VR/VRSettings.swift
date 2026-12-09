@@ -221,15 +221,6 @@ struct VRSettings: Codable, Hashable, Sendable {
     var constrainedDistortionK1: Double { distortionK1.isFinite ? min(max(distortionK1, 0), 1) : 0.22 }
     var constrainedDistortionK2: Double { distortionK2.isFinite ? min(max(distortionK2, 0), 1) : 0.24 }
 
-    var gpuOptions: [String] {
-        ["viewarc_projection=\(projection.shaderValue)", "viewarc_stereo=\(stereo.shaderValue)",
-         "viewarc_packing=\(packing.shaderValue)", "viewarc_eye=\(eye.shaderValue)",
-         "viewarc_display=\(display == .headset ? 1 : 0)", "viewarc_eye_swap=\(eyeSwap ? 1 : 0)",
-         "viewarc_flip_x=\(horizontalFlip ? 1 : 0)", "viewarc_flip_y=\(verticalFlip ? 1 : 0)",
-         "viewarc_flat_fill=\(flatFill.shaderValue)", "viewarc_ipd=\(constrainedIPDShift)",
-         "viewarc_k1=\(constrainedDistortionK1)", "viewarc_k2=\(constrainedDistortionK2)"]
-    }
-
     var constrainedFieldOfView: Double { fieldOfView.isFinite ? min(max(fieldOfView, 35), 115) : 80 }
     var constrainedSensitivity: Double { sensitivity.isFinite ? min(max(sensitivity, 0.25), 3) : 1 }
     var projectionYawLimit: Double? {

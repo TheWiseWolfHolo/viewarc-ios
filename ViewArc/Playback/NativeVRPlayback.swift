@@ -30,6 +30,7 @@ final class NativeVRGeneration: @unchecked Sendable {
     struct Progress {
         var clockPrepared = false
         var firstVideo = false
+        var videoExhaustedAtSeek = false
         var videoEnd = 0.0
         var audioEnd = 0.0
         var droppedFrames = 0
@@ -50,23 +51,16 @@ final class NativeVRGeneration: @unchecked Sendable {
     private let lock = NSLock()
     private var progress: Progress
     private var cues: [Cue] = []
-    private var memoryConstrained: Bool
-    private let width: Int32
 
     init(request: NativeVRRequest, width: Int32, lowMemory: Bool, memoryConstrained: Bool) {
         self.request = request
-        self.width = width
-        self.memoryConstrained = memoryConstrained
         progress = Progress(videoEnd: request.position, audioEnd: request.position)
         videoPackets = NativeVRQueue(limit: (lowMemory ? 32 : 64) * 1_024 * 1_024)
-        frames = NativeVRQueue(limit: memoryConstrained ? 2 : width >= 5_000 ? 3 : 6)
+        frames = NativeVRQueue(limit: memoryConstrained ? 3 : width >= 5_000 ? 4 : 6)
     }
 
     func constrainMemory() {
-        lock.withLock {
-            memoryConstrained = true
-            frames.setLimit(2, discardingNewest: true)
-        }
+        frames.setLimit(3)
         videoPackets.setLimit(32 * 1_024 * 1_024)
     }
 
@@ -86,11 +80,6 @@ final class NativeVRGeneration: @unchecked Sendable {
     }
 
     func enqueue(_ frame: NativeVRDecodedFrame) -> Bool {
-        let type = CVPixelBufferGetPixelFormatType(frame.pixelBuffer)
-        let p010 = type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-        lock.withLock {
-            frames.setLimit(memoryConstrained ? 2 : width >= 5_000 ? (p010 ? 3 : 4) : 6)
-        }
         guard frames.push(frame) else { return false }
         lock.withLock {
             progress.firstVideo = true
@@ -101,6 +90,7 @@ final class NativeVRGeneration: @unchecked Sendable {
     }
 
     func recordAudioEnd(_ time: Double) { lock.withLock { progress.audioEnd = max(progress.audioEnd, time) } }
+    func markVideoExhaustedAtSeek() { lock.withLock { progress.videoExhaustedAtSeek = true } }
     func markClockPrepared() { lock.withLock { progress.clockPrepared = true } }
 
     func metrics() -> Progress { lock.withLock { progress } }
@@ -121,9 +111,11 @@ final class NativeVRGeneration: @unchecked Sendable {
 final class NativeVRWorker: @unchecked Sendable {
     private let session: OpaquePointer
     private let condition = NSCondition()
+    private static let subtitleOverrides = try! NSRegularExpression(pattern: #"\{\\[^}]*\}"#)
+
     private let demuxQueue = DispatchQueue(label: "ViewArc.NativeVR.Demux", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "ViewArc.NativeVR.Video", qos: .userInitiated)
-    private let audioQueue = DispatchQueue(label: "ViewArc.NativeVR.Audio", qos: .userInitiated)
+    private let audioQueue = DispatchQueue(label: "ViewArc.NativeVR.Audio", qos: .userInteractive)
     private let lowMemory = ProcessInfo.processInfo.physicalMemory < 5 * 1_024 * 1_024 * 1_024
     private var requested: NativeVRRequest
     private var current: NativeVRGeneration?
@@ -281,8 +273,10 @@ final class NativeVRWorker: @unchecked Sendable {
             if let video {
                 let handle = DecoderHandle(pointer: video)
                 let highResolution = info.width >= 3_840
+                let duration = info.duration
                 videoQueue.async(group: workers) {
-                    self.decodeVideo(handle.pointer, generation: generation, keyframePreview: highResolution, clock: clock)
+                    self.decodeVideo(handle.pointer, generation: generation, keyframePreview: highResolution,
+                                     duration: duration, clock: clock)
                 }
             }
             if let audio {
@@ -293,7 +287,10 @@ final class NativeVRWorker: @unchecked Sendable {
             }
             readPackets(generation, videoIndex: info.videoIndex, subtitle: subtitle, clock: clock)
             workers.wait()
-            if request.videoEnabled, !generation.metrics().firstVideo { fail(Int32(VA_NATIVE_VR_FALLBACK_REQUIRED), serial: request.serial) }
+            let progress = generation.metrics()
+            if request.videoEnabled, !progress.firstVideo, !progress.videoExhaustedAtSeek {
+                fail(Int32(VA_NATIVE_VR_FALLBACK_REQUIRED), serial: request.serial)
+            }
         }
     }
 
@@ -324,6 +321,7 @@ final class NativeVRWorker: @unchecked Sendable {
         // A request made while opening may precede the first demux read.
         VANativeVRInterrupt(session, requested.serial)
         let generation = NativeVRGeneration(request: requested, width: width, lowMemory: lowMemory, memoryConstrained: pressure)
+        pressure = false
         requested.reopenVideo = false
         current = generation
         return generation
@@ -356,7 +354,8 @@ final class NativeVRWorker: @unchecked Sendable {
                 var end = 0.0
                 if let bytes = VANativeVRDecodeText(subtitle, packet.pointer, &start, &end), end > start,
                    let text = String(validatingCString: bytes) {
-                    let plain = text.replacingOccurrences(of: #"\{\\[^}]*\}"#, with: "", options: .regularExpression)
+                    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                    let plain = Self.subtitleOverrides.stringByReplacingMatches(in: text, range: range, withTemplate: "")
                         .replacingOccurrences(of: "\\N", with: "\n").replacingOccurrences(of: "\\n", with: "\n")
                         .replacingOccurrences(of: "\\h", with: " ")
                     generation.addCue(start: start, end: end, text: plain, playhead: clock.mediaTime)
@@ -365,10 +364,12 @@ final class NativeVRWorker: @unchecked Sendable {
         }
     }
 
-    private func decodeVideo(_ decoder: OpaquePointer, generation: NativeVRGeneration, keyframePreview: Bool, clock: NativeVRAudioClock) {
+    private func decodeVideo(_ decoder: OpaquePointer, generation: NativeVRGeneration, keyframePreview: Bool,
+                             duration: Double, clock: NativeVRAudioClock) {
         defer { generation.frames.finish() }
         let request = generation.request
         var firstFrame = true
+        var skippedBeforeSeek = false
         while isCurrent(request.serial) {
             let packet = generation.videoPackets.pop()
             guard isCurrent(request.serial) else { return }
@@ -382,7 +383,10 @@ final class NativeVRWorker: @unchecked Sendable {
             while let pixelBuffer = VANativeVRReceiveVideo(decoder, &timing, &status) {
                 guard timing.pts.isFinite, timing.duration.isFinite else { continue }
                 let preview = firstFrame && (keyframePreview || timing.pts + timing.duration >= request.position)
-                if !preview && timing.pts + timing.duration < request.position { continue }
+                if !preview && timing.pts + timing.duration < request.position {
+                    skippedBeforeSeek = true
+                    continue
+                }
                 let frame = NativeVRDecodedFrame(pixelBuffer: pixelBuffer, timing: timing, serial: request.serial, isSeekPreview: firstFrame)
                 firstFrame = false
                 guard generation.enqueue(frame) else { return }
@@ -391,7 +395,12 @@ final class NativeVRWorker: @unchecked Sendable {
                 if !recoverVideo(status, serial: request.serial, position: clock.mediaTime) { fail(status, serial: request.serial) }
                 return
             }
-            if packet == nil { return }
+            if packet == nil {
+                if firstFrame && (skippedBeforeSeek || (duration > 0 && request.position > 0 && request.position >= duration - 0.05)) {
+                    generation.markVideoExhaustedAtSeek()
+                }
+                return
+            }
         }
     }
 
@@ -458,10 +467,9 @@ final class NativeVRPlayback: PlaybackEngine {
     private var clockAllowsVideoPreroll = false
     private var subtitleDelay = 0.0
     private var pendingPosition: Double
-    private let startPosition: Double
+    private var bufferGate = NativeVRBufferGate()
 
     init?(url: URL, position: Double, audioIndex: Int?, subtitleIndex: Int?) {
-        startPosition = position
         pendingPosition = position
         let initial = NativeVRRequest(position: position, audioIndex: Int32(clamping: audioIndex ?? -1),
                                       subtitleIndex: Int32(clamping: subtitleIndex ?? -1))
@@ -519,6 +527,7 @@ final class NativeVRPlayback: PlaybackEngine {
 
     func seek(to position: Double) {
         pendingPosition = position
+        bufferGate = NativeVRBufferGate()
         clockReady = false
         if let clockRequest {
             clockRate = 0
@@ -567,18 +576,19 @@ final class NativeVRPlayback: PlaybackEngine {
         let request = generation.request
         let progress = generation.metrics()
         let newRequest = clockRequest != request.serial
+        if newRequest { bufferGate = NativeVRBufferGate() }
         let head = newRequest || !progress.clockPrepared ? request.position : currentTime
         let hasAudio = request.audioIndex >= 0
-        let hasVideo = request.videoEnabled
+        let hasVideo = request.videoEnabled && !progress.videoExhaustedAtSeek
         // Let the leading stream advance if its packet queue is blocking demux from reaching the other stream.
         let videoLeading = hasVideo && progress.firstVideo && generation.videoPackets.isBackpressured
             && progress.audioEnd < head + 0.08
         let audioLeading = hasAudio && generation.audioPackets.isBackpressured && progress.audioEnd > head + 0.08
         let videoReady = !hasVideo || progress.firstVideo || audioLeading
         let audioReady = !hasAudio || videoLeading || progress.audioEnd >= request.position + 0.08 || generation.pcm.isDrained
-        let audioLow = hasAudio && !videoLeading && !generation.pcm.isDrained && progress.audioEnd < head + 0.015
-        let videoLow = hasVideo && !audioLeading && !generation.frames.isDrained && progress.videoEnd < head + 0.005
-        let ready = progress.clockPrepared && videoReady && audioReady && !audioLow && !videoLow
+        bufferGate.update(hasAudio: hasAudio, videoLeading: videoLeading, audioDrained: generation.pcm.isDrained,
+                          audioEnd: progress.audioEnd, head: head)
+        let ready = bufferGate.ready(clockPrepared: progress.clockPrepared, videoReady: videoReady, audioReady: audioReady)
         clockReady = ready
         let nextRate = !paused && ready ? rate : 0
         if newRequest || clockRate != nextRate || clockAllowsVideoPreroll != videoLeading {
@@ -594,7 +604,30 @@ final class NativeVRPlayback: PlaybackEngine {
         let end = max(progress.videoEnd, progress.audioEnd)
         return Snapshot(media: media, request: request, position: head, bufferedPosition: max(head, buffered), ready: ready,
             hasVideoFrame: progress.firstVideo,
-            ended: drained && head >= end - 0.018 && (progress.firstVideo || end > startPosition), subtitle: generation.subtitle(at: head - subtitleDelay),
+            ended: progress.clockPrepared && drained && head >= end - 0.018
+                && (progress.videoExhaustedAtSeek || progress.firstVideo || end > request.position),
+            subtitle: generation.subtitle(at: head - subtitleDelay),
             droppedFrames: progress.droppedFrames, hdr: progress.hdr || media?.info.hdr == true, failure: failure)
+    }
+}
+
+struct NativeVRBufferGate {
+    private(set) var audioRebuffering = false
+    private var didPreroll = false
+
+    mutating func ready(clockPrepared: Bool, videoReady: Bool, audioReady: Bool) -> Bool {
+        guard clockPrepared, didPreroll || videoReady, audioReady, !audioRebuffering else { return false }
+        didPreroll = true
+        return true
+    }
+
+    mutating func update(hasAudio: Bool, videoLeading: Bool, audioDrained: Bool, audioEnd: Double, head: Double) {
+        if !hasAudio || videoLeading || audioDrained {
+            audioRebuffering = false
+        } else if audioRebuffering {
+            audioRebuffering = audioEnd < head + 0.35
+        } else {
+            audioRebuffering = audioEnd < head + 0.03
+        }
     }
 }

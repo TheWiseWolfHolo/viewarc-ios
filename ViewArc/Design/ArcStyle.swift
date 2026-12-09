@@ -3,7 +3,7 @@ import UIKit
 import ViewArcCore
 
 enum ArcPalette {
-    static let accent = Color("AccentColor")
+    static let accent = ArcTheme.accent
     static let background = ArcTheme.canvasPrimary
     static let surface = ArcTheme.surfaceCard
     static let placeholder = Color(uiColor: .tertiarySystemFill)
@@ -51,10 +51,11 @@ struct MediaArtwork: View {
     var preferred: [ImageKind] = [.primary]
     var fit = false
     var rounded = true
-    var cornerRadius: CGFloat = 12
+    var cornerRadius: CGFloat = ArcRadius.md
     var contentAlignment: Alignment = .center
     var onImageAvailability: ((Bool) -> Void)? = nil
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage?
     @State private var loaded: Identity?
     @State private var placeholder: (hash: String, image: UIImage)?
@@ -74,58 +75,68 @@ struct MediaArtwork: View {
         let cached = references.lazy.compactMap { model.thumbnails.cachedImage(for: account, reference: $0, width: pixels) }.first
         let placeholderHash = fit ? nil : references.compactMap(\.blurHash).first
         let shape = RoundedRectangle(cornerRadius: rounded ? cornerRadius : 0, style: .continuous)
-        GeometryReader { proxy in
-            ZStack {
-                if !fit { ArcPalette.surface }
-                if let resolved = cached ?? (loaded == identity ? image : nil) {
-                    Image(uiImage: resolved).resizable().aspectRatio(contentMode: fit ? .fit : .fill)
-            } else if let hash = placeholderHash,
-                      let visible = model.thumbnails.cachedPlaceholder(for: hash) ?? (placeholder?.hash == hash ? placeholder?.image : nil) {
-                Image(uiImage: visible).resizable().scaledToFill()
-                } else if !fit {
-                Image(systemName: item.kind == "Person" ? "person.fill" : item.isFolder ? item.collectionSymbol : "film")
-                        .font(.system(size: min(32, max(15, proxy.size.height * 0.22)), weight: .light))
-                        .foregroundStyle(.secondary)
+
+        Color.clear
+            .aspectRatio(ratio, contentMode: .fit)
+            .overlay(alignment: contentAlignment) {
+                ZStack {
+                    if !fit { ArcTheme.surfaceCard }
+                    if let resolved = cached ?? (loaded == identity ? image : nil) {
+                        Image(uiImage: resolved)
+                            .resizable()
+                            .aspectRatio(contentMode: fit ? .fit : .fill)
+                    } else if let hash = placeholderHash,
+                              let visible = model.thumbnails.cachedPlaceholder(for: hash) ?? (placeholder?.hash == hash ? placeholder?.image : nil) {
+                        Image(uiImage: visible).resizable().scaledToFill()
+                    } else if !fit {
+                        Image(systemName: item.kind == "Person" ? "person.fill" : item.isFolder ? item.collectionSymbol : "film")
+                            .font(.title3.weight(.light))
+                            .foregroundStyle(ArcTheme.textTertiary)
+                    }
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: contentAlignment).clipped()
-        }
-        .aspectRatio(ratio, contentMode: .fit)
-        .clipShape(shape)
-        .overlay { if !fit, rounded { shape.strokeBorder(ArcTheme.artworkGloss, lineWidth: 0.5).allowsHitTesting(false) } }
-        .accessibilityHidden(true)
-        .task(id: identity) {
-            if let cached {
-                loaded = identity
-                image = cached
-                onImageAvailability?(true)
-                return
+            .clipShape(shape)
+            .overlay {
+                if !fit, rounded {
+                    shape.strokeBorder(colorScheme == .dark ? AnyShapeStyle(ArcTheme.cardSpecularBorder) : AnyShapeStyle(ArcTheme.strokeHairline),
+                                       lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
             }
-            if loaded == identity, image != nil {
-                onImageAvailability?(true)
-                return
+            .shadow(color: !fit && rounded && colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 8, x: 0, y: 3)
+            .accessibilityHidden(true)
+            .task(id: identity) {
+                if let cached {
+                    loaded = identity
+                    image = cached
+                    onImageAvailability?(true)
+                    return
+                }
+                if loaded == identity, image != nil {
+                    onImageAvailability?(true)
+                    return
+                }
+                loaded = nil
+                image = nil
+                onImageAvailability?(false)
+                guard !references.isEmpty else { return }
+                do {
+                    let result = try await model.thumbnails.image(client: model.client, account: account, item: item,
+                                                                  width: pixels, preferred: preferred)
+                    guard !Task.isCancelled, model.isCurrent(account) else { return }
+                    withAnimation(.easeIn(duration: 0.16)) { loaded = identity; image = result }
+                    onImageAvailability?(true)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    model.handle(error, account: account)
+                }
             }
-            loaded = nil
-            image = nil
-            onImageAvailability?(false)
-            guard !references.isEmpty else { return }
-            do {
-                let result = try await model.thumbnails.image(client: model.client, account: account, item: item,
-                                                              width: pixels, preferred: preferred)
-                guard !Task.isCancelled, model.isCurrent(account) else { return }
-                withAnimation(.easeIn(duration: 0.15)) { loaded = identity; image = result }
-                onImageAvailability?(true)
-            } catch is CancellationError {
-                return
-            } catch {
-                model.handle(error, account: account)
+            .task(id: placeholderHash) {
+                guard cached == nil, let hash = placeholderHash, let image = await model.thumbnails.placeholder(for: hash),
+                      !Task.isCancelled else { return }
+                placeholder = (hash, image)
             }
-        }
-        .task(id: placeholderHash) {
-            guard cached == nil, let hash = placeholderHash, let image = await model.thumbnails.placeholder(for: hash),
-                  !Task.isCancelled else { return }
-            placeholder = (hash, image)
-        }
     }
 }
 
@@ -136,10 +147,12 @@ struct ArcDetailHero<Title: View>: View {
     let height: CGFloat
     @ViewBuilder let title: () -> Title
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         let motionDisabled = reduceMotion
         let heroHeight = height
+        let inset = ArcLayout.pageInset(regularWidth: ArcLayout.isRegularWidth(horizontalSizeClass))
         GeometryReader { proxy in
             MediaArtwork(model: model, account: account, item: item, width: 1280,
                          ratio: max(0.01, proxy.size.width / heroHeight), preferred: [.backdrop, .thumb, .primary], rounded: false)
@@ -153,7 +166,10 @@ struct ArcDetailHero<Title: View>: View {
                 }
                 .overlay { ArcTheme.heroBackdropScrim.allowsHitTesting(false) }
                 .overlay(alignment: .bottomLeading) {
-                    title().padding(.horizontal, UIDevice.current.userInterfaceIdiom == .pad ? 24 : 16).padding(.bottom, 12)
+                    title()
+                        .foregroundStyle(ArcTheme.textPrimary)
+                        .padding(.horizontal, inset)
+                        .padding(.bottom, 14)
                 }
         }
         .frame(height: height)
