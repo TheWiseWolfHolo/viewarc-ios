@@ -75,7 +75,9 @@ struct MediaDetailsView: View {
     private var resumePart: PlaybackQueueItem? { partEntries.first { position(for: $0.item) > 0 } }
     private var resumeItem: MediaItem { resumePart?.item ?? item }
     private var resumeSeconds: Double { position(for: resumeItem) }
+    private var hasResume: Bool { resumeSeconds > 0 }
     private var preparingPlayback: Bool { playOperation != nil }
+    private var waitingForAutoplay: Bool { autoplay && !didAutoplay }
     private var favorite: Bool { model.userData.value(.favorite, item: item, account: account) }
     private var watched: Bool { model.userData.value(.watched, item: item, account: account) }
     private var heroHeight: CGFloat {
@@ -112,18 +114,16 @@ struct MediaDetailsView: View {
                     metadataHeader
 
                     if item.isPlayable || source != nil {
-                        if regularWidth {
-                            HStack(alignment: .top, spacing: 12) {
-                                playButtons.frame(maxWidth: 320, alignment: .leading)
-                                actionBar.frame(maxWidth: 340)
-                            }
-                        } else {
-                            playButtons
-                            actionBar
+                        playbackActions
+                        if preparingPlayback { ProgressView("正在准备播放").font(.subheadline) }
+                        if let compatibilityAttempt {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 8) { compatibilityButtons(compatibilityAttempt) }
+                                VStack(alignment: .leading, spacing: 8) { compatibilityButtons(compatibilityAttempt) }
+                            }.disabled(preparingPlayback)
                         }
-                        technicalBadges
                         if let source {
-                            mediaOptions(source, sources: sourceOptions).disabled(preparingPlayback)
+                            mediaOptions(source, sources: sourceOptions).disabled(preparingPlayback || waitingForAutoplay)
                         } else if sourceOptionsRequest != nil {
                             ProgressView("正在读取音轨与字幕").font(.footnote)
                         }
@@ -168,25 +168,36 @@ struct MediaDetailsView: View {
     private var loadedDetailPage: some View {
         detailPage
             .task(id: model.libraryRevision) {
+                guard !waitingForAutoplay else { return }
                 await reload()
                 if !autoplay { await loadSourceOptions() }
             }
             .task(id: initial.id) {
-                if autoplay, !didAutoplay {
-                    didAutoplay = true
-                    startFromResume()
+                guard waitingForAutoplay else { return }
+                await reload()
+                guard !Task.isCancelled, model.isCurrent(account) else { return }
+                if let targetPartsID = partsItemID {
+                    await loadAdditionalParts(for: targetPartsID)
                 }
+                guard !Task.isCancelled, model.isCurrent(account) else { return }
+                didAutoplay = true
+                if autoplayFromBeginning { startFromBeginning() }
+                else { startFromResume() }
             }
             .task(id: detail?.id) { if detail != nil { await loadSupplemental() } }
-            .task(id: partsItemID) { await loadAdditionalParts(for: partsItemID) }
+            .task(id: partsItemID) {
+                guard !waitingForAutoplay else { return }
+                await loadAdditionalParts(for: partsItemID)
+            }
             .task(id: model.playbackUpdates) {
-                guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
+                guard !waitingForAutoplay, let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
                       update.contains(initial.id) || partEntries.contains(where: { update.contains($0.id) }) else { return }
                 async let title: Void = reload(force: true)
                 async let parts: Void = loadAdditionalParts(for: partsItemID, force: true)
                 _ = await (title, parts)
             }
             .refreshable {
+                guard !waitingForAutoplay else { return }
                 await reload(force: true)
                 async let sources: Void = loadSourceOptions(force: true)
                 async let parts: Void = loadAdditionalParts(for: partsItemID, force: true)
@@ -226,11 +237,11 @@ struct MediaDetailsView: View {
                     compatibilityAttempt = active.attempt.retry(mode: nil, position: position, tracks: tracks)
                 })
             }
-            .alert("允许 Jellyfin 转码？", isPresented: $shouldConfirmConversion, presenting: compatibilityAttempt) { attempt in
-                Button("允许本次转码") { beginPlayback(attempt.retry(mode: .transcode), media: compatibilityItem, part: compatibilityPart) }
+            .alert("允许本次转码？", isPresented: $shouldConfirmConversion, presenting: compatibilityAttempt) { attempt in
+                Button("转码并播放") { beginPlayback(attempt.retry(mode: .transcode), media: compatibilityItem, part: compatibilityPart) }
                 Button("取消", role: .cancel) {}
             } message: { _ in
-                Text("Jellyfin 将重新编码为 H.264／AAC，输出最高 3840 × 2160、30 帧／秒，按 20 Mbps 上限协商。高分辨率片源可能降低画质。")
+                Text("Jellyfin 会转换视频格式，画质可能降低。")
             }
             .alert("影片", isPresented: .init(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
                 Button("好", role: .cancel) { notice = nil }
@@ -256,48 +267,41 @@ struct MediaDetailsView: View {
     }
 
     private var metadataHeader: some View {
-        HStack(spacing: 7) {
-            let end: String? = resumeItem.runtimeTicks.flatMap { ticks in
-                let seconds = max(0, Double(ticks) / 1e7 - resumeSeconds)
-                guard seconds > 0, seconds < 86_400 else { return nil }
-                return "约 " + Date().addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened) + " 结束"
+        ScrollView(.horizontal) {
+            HStack(spacing: 7) {
+                let fields = [item.productionYear.map { String($0) }, item.catalogDuration].compactMap { $0 }
+                if !fields.isEmpty { Text(fields.joined(separator: " · ")).foregroundStyle(ArcTheme.textSecondary) }
+                if let score = item.catalogRating {
+                    Label(score, systemImage: "star.fill").foregroundStyle(ArcTheme.ratingGold)
+                }
+                if watched {
+                    Label("已观看", systemImage: "checkmark").foregroundStyle(ArcTheme.watched)
+                }
+                technicalBadges
             }
-            let fields = [item.productionYear.map { String($0) }, runtime, end].compactMap { $0 }
-            if !fields.isEmpty { Text(fields.joined(separator: " · ")).foregroundStyle(ArcTheme.textSecondary) }
-            if let score = item.catalogRating {
-                Label(score, systemImage: "star.fill").foregroundStyle(ArcTheme.ratingGold)
-            }
+            .font(.subheadline.monospacedDigit()).lineLimit(1)
         }
-        .font(.subheadline.monospacedDigit()).lineLimit(1)
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder private var technicalBadges: some View {
-        if let video = source?.videoStream {
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    if let detectedVRBadge { detailBadge(detectedVRBadge, isVR: true) }
-                    if let width = video.width, width >= 3840 { detailBadge(width >= 7680 ? "8K" : "4K") }
-                    if let range = video.videoRangeType, !range.isEmpty, range != "SDR" { detailBadge(range.uppercased()) }
-                    if let fps = video.averageFrameRate, fps.isFinite, fps >= 1, fps <= 240 { detailBadge("\(Int(fps.rounded())) FPS") }
-                    if let codec = video.codec { detailBadge(codec.uppercased()) }
-                    if source?.subtitleStreams.contains(where: { CatalogSearchMatching.isChinese($0.language) }) == true { detailBadge("中字") }
-                    if let rating = item.officialRating { detailBadge(rating) }
-                }
-            }
-            .scrollIndicators(.hidden)
+        if let detectedVRBadge { ArcBadge(title: detectedVRBadge, isVR: true, style: .inline) }
+        if let width = source?.videoStream?.width ?? item.width, width >= 3840 {
+            ArcBadge(title: width >= 7680 ? "8K" : "4K", style: .inline)
         }
-    }
-
-    private func detailBadge(_ title: String, isVR: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ArcRadius.xs, style: .continuous)
-        return Text(title).font(.caption2.weight(.semibold)).monospacedDigit()
-            .foregroundStyle(isVR ? ArcTheme.vrTint : ArcTheme.textPrimary)
-            .padding(.horizontal, 7).frame(height: 22)
-            .background(isVR ? ArcTheme.vrBadgeSurface : ArcTheme.surfaceBadge, in: shape)
-            .overlay {
-                shape.strokeBorder(isVR ? ArcTheme.vrTint.opacity(0.32) : ArcTheme.strokeHairline, lineWidth: 0.5)
-                    .allowsHitTesting(false)
+        if let video = source?.videoStream {
+            if let range = video.videoRangeType, !range.isEmpty, range != "SDR" {
+                ArcBadge(title: range.uppercased(), style: .inline)
             }
+            if let fps = video.averageFrameRate, fps.isFinite, fps >= 1, fps <= 240 {
+                ArcBadge(title: "\(Int(fps.rounded())) FPS", style: .inline)
+            }
+            if let codec = video.codec { ArcBadge(title: codec.uppercased(), style: .inline) }
+        }
+        if source?.subtitleStreams.contains(where: { CatalogSearchMatching.isChinese($0.language) }) == true {
+            ArcBadge(title: "中字", style: .inline)
+        }
+        if let rating = item.officialRating { ArcBadge(title: rating, style: .inline) }
     }
 
     @ViewBuilder private var catalogLinks: some View {
@@ -324,52 +328,54 @@ struct MediaDetailsView: View {
         }
     }
 
-    private var actionBar: some View {
+    private var playbackActions: some View {
         HStack(spacing: 8) {
-            if resumeSeconds > 2 {
-                detailAction("从头播放", symbol: "arrow.counterclockwise") { beginPlayback(initialAttempt(at: 0)) }
-            }
-            detailAction(favorite ? "已收藏" : "收藏", symbol: favorite ? "heart.fill" : "heart",
-                         selected: favorite, accent: ArcTheme.favorite) { change(.favorite, !favorite) }
-                .symbolEffect(.bounce, value: favorite)
-                .disabled(model.userData.isPending(.favorite, item: item, account: account))
-            detailAction(watched ? "已观看" : "标记已看", symbol: watched ? "checkmark.circle.fill" : "checkmark.circle",
-                         selected: watched, accent: ArcTheme.watched) { change(.watched, !watched) }
-                .symbolEffect(.bounce, value: watched)
-                .disabled(model.userData.isPending(.watched, item: item, account: account))
-            if !externalLinks.isEmpty {
-                Menu {
-                    ForEach(externalLinks, id: \.self) { link in
-                        if let raw = link.url, let url = URL(string: raw) {
-                            Link(link.name ?? "查看外部资料", destination: url)
+            Button(action: startFromResume) {
+                VStack(spacing: 3) {
+                    Label(hasResume ? "继续观看" : "播放", systemImage: "play.fill")
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                    if hasResume, let ticks = resumeItem.runtimeTicks, ticks > 0 {
+                        let position = model.userData.positionTicks(for: resumeItem, account: account)
+                        if let remaining = catalogRemainingTime(runtimeTicks: ticks, positionTicks: position) {
+                            Text(remaining).font(.caption.monospacedDigit()).lineLimit(1)
+                                .minimumScaleFactor(0.75).opacity(0.78)
                         }
+                        ArcHairlineProgress(value: resumeSeconds / (Double(ticks) / 1e7), onDarkMedia: colorScheme == .light)
+                            .opacity(0.72)
                     }
-                } label: {
-                    detailActionLabel("更多", symbol: "ellipsis")
+                }.padding(.horizontal, 16).padding(.vertical, 8)
+            }
+            .buttonStyle(ArcPrimaryButtonStyle())
+            if hasResume {
+                Button(action: startFromBeginning) {
+                    CatalogActionCircle(title: "从头播放", symbol: "gobackward")
+                }.buttonStyle(ArcSpringPressStyle())
+            }
+            Button {
+                change(.favorite, !favorite)
+            } label: {
+                CatalogActionCircle(title: favorite ? "取消收藏" : "收藏",
+                                    symbol: favorite ? "heart.fill" : "heart", favorite: favorite)
+                    .symbolEffect(.bounce, value: favorite)
+            }
+            .buttonStyle(ArcSpringPressStyle())
+            .disabled(model.userData.isPending(.favorite, item: item, account: account))
+            Menu {
+                Button(watched ? "取消已观看" : "标记已观看", systemImage: watched ? "circle" : "checkmark.circle") {
+                    change(.watched, !watched)
+                }.disabled(model.userData.isPending(.watched, item: item, account: account))
+                if !externalLinks.isEmpty { Divider() }
+                ForEach(externalLinks, id: \.self) { link in
+                    if let raw = link.url, let url = URL(string: raw) {
+                        Link(link.name ?? "查看外部资料", destination: url)
+                    }
                 }
-                .frame(maxWidth: .infinity)
-            }
-        }.buttonStyle(ArcSpringPressStyle()).disabled(preparingPlayback)
-    }
-
-    private func detailAction(_ title: String, symbol: String, selected: Bool = false, accent: Color = ArcTheme.favorite,
-                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            detailActionLabel(title, symbol: symbol, selected: selected, accent: accent)
+            } label: {
+                CatalogActionCircle(title: "更多", symbol: "ellipsis")
+            }.buttonStyle(ArcSpringPressStyle())
         }
-    }
-
-    private func detailActionLabel(_ title: String, symbol: String, selected: Bool = false, accent: Color = ArcTheme.favorite) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
-        return VStack(spacing: 4) { Image(systemName: symbol); Text(title).font(.caption).lineLimit(1) }
-            .frame(maxWidth: .infinity).frame(height: 52).contentShape(shape)
-            .foregroundStyle(selected ? accent : ArcTheme.textPrimary)
-            .background(selected ? accent.opacity(0.14) : ArcTheme.surfaceCard, in: shape)
-            .overlay {
-                shape.strokeBorder(selected ? accent.opacity(0.36) : ArcTheme.strokeHairline, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: colorScheme == .light && !selected ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
+        .frame(maxWidth: regularWidth ? 440 : nil, alignment: .leading)
+        .disabled(preparingPlayback || waitingForAutoplay)
     }
 
     @ViewBuilder private var partsShelf: some View {
@@ -483,102 +489,98 @@ struct MediaDetailsView: View {
         }
     }
 
-    private var playButtons: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button(action: startFromResume) {
-                VStack(spacing: 1) {
-                    Label(resumeSeconds > 2 ? "继续观看" : "播放", systemImage: "play.fill")
-                    if resumeSeconds > 2 {
-                        Text(arcTime(resumeSeconds)).font(.caption.monospacedDigit()).opacity(0.66)
-                    }
-                }
-            }
-            .buttonStyle(ArcPrimaryButtonStyle())
-            if resumeSeconds > 2, let ticks = resumeItem.runtimeTicks, ticks > 0 {
-                ArcHairlineProgress(value: resumeSeconds / (Double(ticks) / 1e7))
-            }
-            if let compatibilityAttempt {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 18) { compatibilityButtons(compatibilityAttempt) }
-                    VStack(alignment: .leading, spacing: 9) { compatibilityButtons(compatibilityAttempt) }
-                }.font(.subheadline)
-            }
-            if preparingPlayback { ProgressView("正在准备播放").font(.subheadline) }
-        }
-        .disabled(preparingPlayback)
-    }
-
     @ViewBuilder private func compatibilityButtons(_ attempt: PlaybackAttempt) -> some View {
-        Button("尝试无损转封装") { beginPlayback(attempt.retry(mode: .remux), media: compatibilityItem, part: compatibilityPart) }
-        Button("尝试兼容播放") { shouldConfirmConversion = true }
+        compatibilityButton("保持原画重试", symbol: "film") {
+            beginPlayback(attempt.retry(mode: .remux), media: compatibilityItem, part: compatibilityPart)
+        }
+        compatibilityButton("兼容播放", symbol: "play.rectangle") { shouldConfirmConversion = true }
     }
 
-    private func mediaOptions(_ source: MediaSourceInfo, sources: [MediaSourceInfo]) -> some View {
-        let selectedSourceLabel: String = {
-            guard let sourceID, let chosen = sources.first(where: { $0.id == sourceID }) else { return "片源 · 自动" }
+    private func compatibilityButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ArcTheme.textPrimary)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .background(ArcTheme.surfaceCard, in: .rect(cornerRadius: ArcRadius.sm))
+                .overlay {
+                    RoundedRectangle(cornerRadius: ArcRadius.sm).strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+        }.buttonStyle(ArcSpringPressStyle())
+    }
+
+    @ViewBuilder private func mediaOptions(_ source: MediaSourceInfo, sources: [MediaSourceInfo]) -> some View {
+        if sources.count > 1 || source.audioStreams.count > 1 || !source.subtitleStreams.isEmpty {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) { trackMenus(source, sources: sources) }
+            }.scrollIndicators(.hidden)
+        }
+    }
+
+    @ViewBuilder private func trackMenus(_ source: MediaSourceInfo, sources: [MediaSourceInfo]) -> some View {
+        let selectedSource: String = {
+            guard let sourceID, let chosen = sources.first(where: { $0.id == sourceID }) else { return "自动" }
             return PlaybackLaunchCoordinator.versionTitle(chosen, for: item)
         }()
-        let selectedAudioLabel: String = {
-            guard let audioIndex, let track = source.audioStreams.first(where: { $0.index == audioIndex }) else { return "音轨 · 自动" }
-            return track.displayTitle ?? track.language ?? "音轨 \(track.index)"
+        let selectedAudio: String = {
+            guard let audioIndex, let track = source.audioStreams.first(where: { $0.index == audioIndex }) else { return "自动" }
+            return track.displayTitle ?? track.language ?? String(track.index)
         }()
-        let selectedSubtitleLabel: String = {
-            guard let subtitleIndex else { return "字幕 · 自动" }
-            if subtitleIndex == -1 { return "字幕 · 关闭" }
+        let selectedSubtitle: String = {
+            guard let subtitleIndex else { return "自动" }
+            if subtitleIndex == -1 { return "关闭" }
             if let track = source.subtitleStreams.first(where: { $0.index == subtitleIndex }) {
                 return SubtitleController.label(for: track)
             }
-            return "字幕"
+            return String(subtitleIndex)
         }()
-        return HStack(spacing: 8) {
-            if sources.count > 1 {
-                Menu {
-                    Picker("片源", selection: Binding(
-                        get: { sourceID },
-                        set: { selection in
-                            sourceID = selection
-                            audioIndex = nil
-                            subtitleIndex = nil
-                            compatibilityAttempt = nil
-                        }
-                    )) {
-                        Text("自动选择").tag(nil as String?)
-                        ForEach(Array(sources.enumerated()), id: \.element.id) { index, entry in
-                            Text("\(index + 1) · \(PlaybackLaunchCoordinator.versionTitle(entry, for: item))").tag(Optional(entry.id))
-                        }
+        if sources.count > 1 {
+            Menu {
+                Picker("片源", selection: Binding(
+                    get: { sourceID },
+                    set: { selection in
+                        sourceID = selection
+                        audioIndex = nil
+                        subtitleIndex = nil
+                        compatibilityAttempt = nil
                     }
-                } label: {
-                    optionLabel(selectedSourceLabel, symbol: "rectangle.stack", selected: sourceID != nil)
-                }
-            }
-            if !source.audioStreams.isEmpty {
-                Menu {
-                    Picker("音轨", selection: $audioIndex) {
-                        Text("自动").tag(nil as Int?)
-                        ForEach(source.audioStreams, id: \.index) { track in
-                            Text(track.displayTitle ?? track.language ?? "音轨 \(track.index)").tag(Optional(track.index))
-                        }
+                )) {
+                    Text("自动选择").tag(nil as String?)
+                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, entry in
+                        Text("\(index + 1) · \(PlaybackLaunchCoordinator.versionTitle(entry, for: item))").tag(Optional(entry.id))
                     }
-                } label: {
-                    optionLabel(selectedAudioLabel, symbol: "waveform", selected: audioIndex != nil)
                 }
-            }
-            if !source.subtitleStreams.isEmpty {
-                Menu {
-                    Picker("字幕", selection: $subtitleIndex) {
-                        Text("自动").tag(nil as Int?)
-                        Text("关闭").tag(Optional(-1))
-                        ForEach(source.subtitleStreams, id: \.index) { track in
-                            Text(SubtitleController.label(for: track)).tag(Optional(track.index))
-                        }
-                    }
-                } label: {
-                    optionLabel(selectedSubtitleLabel, symbol: "captions.bubble", selected: subtitleIndex != nil)
-                }
-            }
+            } label: {
+                optionLabel("片源 · \(selectedSource)", symbol: "rectangle.stack", selected: sourceID != nil)
+            }.buttonStyle(ArcSpringPressStyle())
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .buttonStyle(ArcSpringPressStyle())
+        if source.audioStreams.count > 1 {
+            Menu {
+                Picker("音轨", selection: $audioIndex) {
+                    Text("自动").tag(nil as Int?)
+                    ForEach(source.audioStreams, id: \.index) { track in
+                        Text(track.displayTitle ?? track.language ?? "音轨 \(track.index)").tag(Optional(track.index))
+                    }
+                }
+            } label: {
+                optionLabel("音轨 · \(selectedAudio)", symbol: "waveform", selected: audioIndex != nil)
+            }.buttonStyle(ArcSpringPressStyle())
+        }
+        if !source.subtitleStreams.isEmpty {
+            Menu {
+                Picker("字幕", selection: $subtitleIndex) {
+                    Text("自动").tag(nil as Int?)
+                    Text("关闭").tag(Optional(-1))
+                    ForEach(source.subtitleStreams, id: \.index) { track in
+                        Text(SubtitleController.label(for: track)).tag(Optional(track.index))
+                    }
+                }
+            } label: {
+                optionLabel("字幕 · \(selectedSubtitle)", symbol: "captions.bubble", selected: subtitleIndex != nil)
+            }.buttonStyle(ArcSpringPressStyle())
+        }
     }
 
     private func optionLabel(_ title: String, symbol: String, selected: Bool) -> some View {
@@ -586,7 +588,7 @@ struct MediaDetailsView: View {
             .font(.subheadline.weight(.semibold)).lineLimit(1)
             .foregroundStyle(selected ? ArcTheme.accent : ArcTheme.textPrimary)
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity).frame(height: 36)
+            .frame(height: 36)
             .background(selected ? ArcTheme.surfacePillSelected : ArcTheme.surfacePill, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(selected ? ArcTheme.accent.opacity(0.55) : ArcTheme.strokeHairline,
@@ -594,11 +596,6 @@ struct MediaDetailsView: View {
                     .allowsHitTesting(false)
             }
             .frame(minHeight: 44).contentShape(Rectangle())
-    }
-
-    private var runtime: String? {
-        guard let ticks = item.runtimeTicks, ticks >= 600_000_000 else { return nil }
-        return "\(ticks / 600_000_000) 分钟"
     }
 
     private func reload(force: Bool = false) async {
@@ -736,6 +733,10 @@ struct MediaDetailsView: View {
         }
     }
 
+    private func startFromBeginning() {
+        beginPlayback(initialAttempt(at: 0))
+    }
+
     private func startFromResume() {
         guard let part = resumePart, part.id != item.id else {
             beginPlayback(initialAttempt(at: resumeSeconds))
@@ -762,7 +763,7 @@ struct MediaDetailsView: View {
             compatibilityAttempt = attempt
             compatibilityItem = media
             compatibilityPart = part
-            if attempt.mode == .remux { notice = "服务器未为此片源提供无损转封装。" }
+            if attempt.mode == .remux { notice = "服务器无法保持原画播放此片源。" }
             else { shouldConfirmConversion = true }
         } catch is CancellationError { return }
         catch {
@@ -772,6 +773,23 @@ struct MediaDetailsView: View {
         }
     }
 
+}
+
+struct CatalogActionCircle: View {
+    let title: String
+    let symbol: String
+    var favorite = false
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .labelStyle(.iconOnly)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
+            .frame(width: 44, height: 44)
+            .background(favorite ? ArcTheme.favorite.opacity(0.14) : ArcTheme.surfaceCard, in: Circle())
+            .overlay { Circle().strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false) }
+            .contentShape(Circle())
+    }
 }
 
 struct PlaybackAttempt {

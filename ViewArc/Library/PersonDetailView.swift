@@ -19,7 +19,6 @@ struct PersonDetailView: View {
     @State private var sort = MediaSort.releaseDateDescending
     @State private var loadedContext: Context?
     @State private var offsets: [Int?] = []
-    @State private var total: Int?
     @State private var loading = false
     @State private var generation = UUID()
     @State private var expanded = false
@@ -45,7 +44,7 @@ struct PersonDetailView: View {
                     MediaSynopsis(text: overview, expanded: $expanded)
                 }
                 HStack {
-                    ArcSectionHeader(title: total.map { "参演作品 · \($0)" } ?? "参演作品")
+                    ArcSectionHeader(title: "参演作品")
                     Spacer()
                     CatalogSortMenu(sort: $sort)
                 }
@@ -132,7 +131,8 @@ struct PersonDetailView: View {
         if let worksIssue {
             LoadProblem(message: worksIssue) { Task { await loadWorksPage() } }
         } else if loading || loadedContext != context {
-            ProgressView().frame(maxWidth: .infinity)
+            if visibleWorks.isEmpty { ArcSkeletonGrid(regularWidth: regularWidth) }
+            else { ProgressView().frame(maxWidth: .infinity) }
         } else if offsets.contains(where: { $0 != nil }) {
             Button("载入更多作品") { Task { await loadWorksPage() } }
                 .frame(maxWidth: .infinity, minHeight: 44)
@@ -171,10 +171,7 @@ struct PersonDetailView: View {
     private func reloadWorks() async {
         generation = UUID()
         replaceWorksOnSuccess = loadedContext == context && !works.isEmpty
-        if !replaceWorksOnSuccess {
-            works = []
-            total = nil
-        }
+        if !replaceWorksOnSuccess { works = [] }
         loadedContext = context
         worksIssue = nil
         let base = MediaFilter(includeItemTypes: CatalogSearchMatching.browseKinds, personIDs: [personID], recursive: true)
@@ -201,7 +198,6 @@ struct PersonDetailView: View {
             return false
         }) {
             works = []
-            total = nil
             replaceWorksOnSuccess = false
         }
         var seen = Set(works.map(\.id))
@@ -211,17 +207,13 @@ struct PersonDetailView: View {
                 model.userData.reconcile(page.items, account: account, since: revision)
                 works += page.items.filter { seen.insert($0.id).inserted }
                 offsets[response.index] = page.nextOffset
-                if requests.count == 1 { total = page.totalCount }
             case .failure(let error):
                 if error is CancellationError { continue }
                 model.handle(error, account: account)
                 worksIssue = arcMessage(error)
             }
         }
-        if requests.count > 1 {
-            works = sortedMedia(works, by: context.sort)
-            if !offsets.contains(where: { $0 != nil }) { total = works.count }
-        }
+        if requests.count > 1 { works = sortedMedia(works, by: context.sort) }
     }
 
     private struct Context: Equatable {
@@ -243,6 +235,7 @@ struct FavoritesView: View {
     @State private var issue: String?
     @State private var generation = UUID()
 
+    private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
     private var visible: [MediaItem] {
         entries.filter { scope.accepts($0) && model.userData.value(.favorite, item: $0, account: account) }
     }
@@ -257,11 +250,15 @@ struct FavoritesView: View {
                         }
                     }
                 }.scrollIndicators(.hidden)
+                let visible = visible
                 if visible.isEmpty, !loading, offset == nil, issue == nil {
                     ContentUnavailableView("没有收藏", systemImage: "heart")
                 }
-                grid
-                if loading {
+                CatalogPeopleShelf(model: model, account: account, people: visible.filter { $0.kind == "Person" })
+                grid(visible.filter { $0.kind != "Person" })
+                if visible.isEmpty, issue == nil, loading || offset == 0 {
+                    ArcSkeletonGrid(regularWidth: regularWidth)
+                } else if loading {
                     ProgressView().frame(maxWidth: .infinity)
                 } else if let offset, issue == nil {
                     Button("载入更多收藏") { Task { await load() } }
@@ -276,6 +273,13 @@ struct FavoritesView: View {
             .padding(16).frame(maxWidth: 1060).frame(maxWidth: .infinity)
         }
         .background(ArcPalette.background).navigationTitle("收藏").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !regularWidth {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
+                }
+            }
+        }
         .task(id: scope) { await reload(clear: true) }
         .onChange(of: model.favoritesRevision) { _, _ in
             guard let change = model.latestFavoriteChange, scope.accepts(change.item) else { return }
@@ -290,25 +294,11 @@ struct FavoritesView: View {
         .refreshable { await reload(clear: false) }
     }
 
-    private var grid: some View {
-        let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 16) {
-            ForEach(visible) { item in
+    private func grid(_ entries: [MediaItem]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 16) {
+            ForEach(entries) { item in
                 NavigationLink(value: item) {
-                    if item.kind == "Person" {
-                        VStack(spacing: 6) {
-                            PersonPortrait(model: model, account: account, personID: item.id, name: item.name, tag: item.primaryImageTag)
-                                .overlay(alignment: .bottomTrailing) {
-                                    Image(systemName: "heart.fill").font(.caption).foregroundStyle(ArcTheme.favorite)
-                                        .padding(5).background(.regularMaterial, in: Circle())
-                                }
-                            Text(item.name).font(.subheadline).lineLimit(2).multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .contextMenu { CatalogItemActions(model: model, account: account, item: item) }
-                    } else {
-                        MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
-                    }
+                    MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
                 }.buttonStyle(ArcCardPressStyle())
             }
         }
@@ -359,5 +349,48 @@ struct FavoritesView: View {
             }
         }
         func accepts(_ item: MediaItem) -> Bool { self == .all || kinds.contains(item.kind) }
+    }
+}
+
+@MainActor
+struct CatalogPeopleShelf: View {
+    let model: AppModel
+    let account: JellyfinAccount
+    let people: [MediaItem]
+    var onSelect: (() -> Void)? = nil
+
+    var body: some View {
+        if !people.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ArcSectionHeader(title: "演员")
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(people) { person in
+                            Button {
+                                onSelect?()
+                                model.open(person)
+                            } label: {
+                                VStack(spacing: 6) {
+                                    PersonPortrait(model: model, account: account, personID: person.id,
+                                                   name: person.name, tag: person.primaryImageTag)
+                                        .overlay(alignment: .bottomTrailing) {
+                                            if model.userData.value(.favorite, item: person, account: account) {
+                                                Image(systemName: "heart.fill").font(.caption).foregroundStyle(ArcTheme.favorite)
+                                                    .padding(5).background(.regularMaterial, in: Circle())
+                                                    .accessibilityLabel("已收藏")
+                                            }
+                                        }
+                                    Text(person.name).font(.subheadline).foregroundStyle(ArcTheme.textPrimary)
+                                        .lineLimit(2).multilineTextAlignment(.center)
+                                }.frame(width: 94)
+                            }
+                            .buttonStyle(ArcCardPressStyle())
+                            .contextMenu { CatalogItemActions(model: model, account: account, item: person) }
+                        }
+                    }.scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+            }
+        }
     }
 }

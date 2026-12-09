@@ -59,6 +59,7 @@ struct DirectoryView: View {
     private var hasFilters: Bool { filter != MediaFilter() || vrOnly }
     private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
     private var pageInset: CGFloat { ArcLayout.pageInset(regularWidth: regularWidth) }
+    private var usesList: Bool { layout == .list || dynamicTypeSize.isAccessibilitySize }
     private var hasMore: Bool { offsets.contains(where: { $0 != nil }) }
     private var displayedItems: [MediaItem] {
         guard loadedContext == context else { return [] }
@@ -71,7 +72,7 @@ struct DirectoryView: View {
     var body: some View {
         listing
             .background(ArcPalette.background)
-            .navigationTitle(folder?.name ?? "搜索媒体")
+            .navigationTitle(folder?.name ?? "全部媒体")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "搜索媒体")
             .safeAreaInset(edge: .top, spacing: 0) { if folder != nil { filters } }
@@ -93,7 +94,13 @@ struct DirectoryView: View {
         if folder == nil && context.query.isEmpty {
             ContentUnavailableView("输入片名搜索", systemImage: "magnifyingglass")
         } else if displayedItems.isEmpty && (loadedContext != context || loading) {
-            ProgressView("正在载入…")
+            ScrollView {
+                if usesList {
+                    ArcSkeletonRows(artworkWidth: 64, artworkRatio: 2 / 3)
+                } else {
+                    ArcSkeletonGrid(regularWidth: regularWidth, ratio: layout == .wide ? 16 / 9 : 2 / 3)
+                }
+            }.contentMargins(.horizontal, pageInset).safeAreaPadding(.bottom, 16)
         } else if displayedItems.isEmpty, let issue {
             LoadProblem(message: issue) { Task { await loadPage() } }
         } else if displayedItems.isEmpty && !hasMore {
@@ -124,11 +131,6 @@ struct DirectoryView: View {
                 }
             } label: { Label("排序与显示方式", systemImage: "line.3.horizontal.decrease.circle") }
         }
-        if !regularWidth {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
-            }
-        }
     }
 
     private var filters: some View {
@@ -145,7 +147,7 @@ struct DirectoryView: View {
                 ArcFilterPill(title: "有字幕", selected: filter.hasSubtitles == true) {
                     filter.hasSubtitles = filter.hasSubtitles == true ? nil : true
                 }
-                ArcFilterPill(title: "平铺", selected: filter.recursive == true) {
+                ArcFilterPill(title: "含子文件夹", selected: filter.recursive == true) {
                     filter.recursive = filter.recursive == true ? nil : true
                 }
                 advancedMenu
@@ -195,10 +197,6 @@ struct DirectoryView: View {
 
     private var collection: some View {
         ScrollView {
-            if let totalCount {
-                Text("\(totalCount) 项").font(.caption).foregroundStyle(ArcTheme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
-            }
             let folders = displayedItems.filter(\.isFolder)
             let media = displayedItems.filter { !$0.isFolder }
             if !folders.isEmpty { itemGrid(folders, isFolder: true) }
@@ -210,17 +208,16 @@ struct DirectoryView: View {
     }
 
     private func itemGrid(_ entries: [MediaItem], isFolder: Bool) -> some View {
-        let list = layout == .list || dynamicTypeSize.isAccessibilitySize
         let minimum: CGFloat = isFolder || layout == .wide
             ? (regularWidth ? 240 : 168)
             : layout == .poster
                 ? (regularWidth ? 120 : 100)
                 : (regularWidth ? 152 : 124)
-        let columns = [GridItem(list ? .flexible() : .adaptive(minimum: minimum), spacing: 12, alignment: .top)]
-        return LazyVGrid(columns: columns, spacing: list ? 8 : 16) {
+        let columns = [GridItem(usesList ? .flexible() : .adaptive(minimum: minimum), spacing: 12, alignment: .top)]
+        return LazyVGrid(columns: columns, spacing: usesList ? 8 : 16) {
             ForEach(entries) { item in
                 NavigationLink(value: item) {
-                    if list {
+                    if usesList {
                         MediaRow(model: model, account: account, item: item)
                     } else {
                         MediaCard(model: model, account: account, item: item,

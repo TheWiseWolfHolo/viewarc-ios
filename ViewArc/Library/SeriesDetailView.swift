@@ -15,7 +15,10 @@ struct SeriesDetailView: View {
     @State private var issue: String?
     @State private var loadingSeasons = true
     @State private var loadingEpisodes = false
+    @State private var loadingNextUp = true
     @State private var detail: MediaItem?
+    @State private var nextUp: MediaItem?
+    @State private var nextUpRequest = UUID()
     @State private var episodeRequest = UUID()
     @State private var seasonRequest = UUID()
     @State private var overviewExpanded = false
@@ -23,6 +26,12 @@ struct SeriesDetailView: View {
 
     private var displayedItem: MediaItem { detail ?? item }
     private var loading: Bool { loadingSeasons || loadingEpisodes }
+    private var favorite: Bool { model.userData.value(.favorite, item: displayedItem, account: account) }
+    private var playbackTarget: MediaItem? {
+        if let nextUp, !model.userData.value(.watched, item: nextUp, account: account) { return nextUp }
+        guard !loadingNextUp else { return nil }
+        return episodes.first { !model.userData.value(.watched, item: $0, account: account) }
+    }
 
     var body: some View {
         let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
@@ -40,11 +49,7 @@ struct SeriesDetailView: View {
                         Label(score, systemImage: "star.fill").foregroundStyle(ArcTheme.ratingGold)
                     }
                 }.font(.subheadline.monospacedDigit())
-                if let next = episodes.first(where: { !model.userData.value(.watched, item: $0, account: account) }) ?? episodes.first {
-                    NavigationLink(value: CatalogRoute.play(item: next, siblings: episodes)) {
-                        Label("观看下一集", systemImage: "play.fill")
-                    }.buttonStyle(ArcPrimaryButtonStyle(width: regularWidth ? 260 : nil))
-                }
+                primaryActions(regularWidth: regularWidth)
                 if let overview = displayedItem.overview, !overview.isEmpty {
                     MediaSynopsis(text: overview, expanded: $overviewExpanded)
                 }
@@ -52,58 +57,24 @@ struct SeriesDetailView: View {
                 HStack(alignment: .center) {
                     ArcSectionHeader(title: "剧集")
                     Spacer()
-                    if !seasons.isEmpty {
-                        let currentSeasonName = seasons.first(where: { $0.id == seasonID })?.name ?? "选择季"
-                        Menu {
-                            Picker("季", selection: $seasonID) {
-                                ForEach(seasons, id: \.id) { Text($0.name).tag(Optional($0.id)) }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(currentSeasonName).lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(ArcTheme.accent)
-                            .padding(.horizontal, 12).frame(minHeight: 34)
-                            .background(ArcTheme.surfacePillSelected, in: Capsule())
-                            .overlay { Capsule().strokeBorder(ArcTheme.accent.opacity(0.45), lineWidth: 0.5) }
-                            .frame(minHeight: 44).contentShape(Rectangle())
-                        }
-                    }
+                    if seasons.count > 6 { seasonMenu }
                 }
-                if loading { ProgressView().accessibilityLabel("正在载入剧集") }
+                if !seasons.isEmpty, seasons.count <= 6 {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(seasons, id: \.id) { season in
+                                ArcFilterPill(title: season.name, selected: season.id == seasonID) {
+                                    seasonID = season.id
+                                }
+                            }
+                        }
+                    }.scrollIndicators(.hidden)
+                }
+                if loading, episodes.isEmpty { ArcSkeletonRows(count: 5, artworkWidth: 124, artworkRatio: 16 / 9) }
                 if let issue { LoadProblem(message: issue) { Task { await loadSeasons() } } }
                 if !loading, episodes.isEmpty, issue == nil { ContentUnavailableView("没有可见剧集", systemImage: "tv") }
                 ForEach(episodes, id: \.id) { episode in
-                    let rowShape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
-                    NavigationLink(value: CatalogRoute.episode(item: episode, siblings: episodes)) {
-                        HStack(spacing: 12) {
-                            MediaArtwork(model: model, account: account, item: episode, width: 300, ratio: 16 / 9,
-                                         preferred: [.thumb, .backdrop, .primary], cornerRadius: ArcRadius.sm)
-                                .frame(width: 124)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(episode.name).font(.subheadline.weight(.semibold)).foregroundStyle(ArcTheme.textPrimary).lineLimit(2)
-                                if let index = episode.indexNumber {
-                                    Text("第 \(index) 集").font(.caption).monospacedDigit().foregroundStyle(ArcTheme.textSecondary)
-                                }
-                                if model.userData.value(.watched, item: episode, account: account) {
-                                    Label("已观看", systemImage: "checkmark.circle.fill").font(.caption2).foregroundStyle(ArcTheme.watched)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(10)
-                        .background(ArcTheme.surfaceCard, in: rowShape)
-                        .overlay {
-                            if colorScheme == .dark {
-                                rowShape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
-                            }
-                        }
-                        .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
-                        .contentShape(rowShape)
-                    }.buttonStyle(ArcCardPressStyle())
-                    .contextMenu { CatalogItemActions(model: model, account: account, item: episode) }
+                    episodeRow(episode)
                 }
             }.padding(.horizontal, inset).padding(.bottom, 20)
                 .frame(maxWidth: 960).frame(maxWidth: .infinity)
@@ -121,6 +92,7 @@ struct SeriesDetailView: View {
         .toolbarBackground(scrolledPastHero ? .visible : .hidden, for: .navigationBar)
         .task(id: item.id) { await loadSeasons() }
         .task(id: item.id) { await loadDetail() }
+        .task(id: item.id) { await loadNextUp() }
         .task(id: seasonID) {
             guard !seasons.isEmpty else { return }
             episodes = []
@@ -128,13 +100,136 @@ struct SeriesDetailView: View {
         }
         .task(id: model.playbackUpdates?.id) {
             guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
-                  update.contains(item.id) || episodes.contains(where: { update.contains($0.id) }) else { return }
-            await loadEpisodes(seasonID)
+                  update.contains(item.id) || nextUp.map({ update.contains($0.id) }) == true
+                    || episodes.contains(where: { update.contains($0.id) }) else { return }
+            async let episodes: Void = loadEpisodes(seasonID)
+            async let next: Void = loadNextUp()
+            _ = await (episodes, next)
         }
         .refreshable {
             async let detail: Void = loadDetail(force: true)
             async let seasons: Void = loadSeasons()
-            _ = await (detail, seasons)
+            async let next: Void = loadNextUp()
+            _ = await (detail, seasons, next)
+        }
+    }
+
+    private func primaryActions(regularWidth: Bool) -> some View {
+        HStack(spacing: 8) {
+            if let next = playbackTarget {
+                let siblings = episodes.contains { $0.id == next.id } ? episodes : []
+                NavigationLink(value: CatalogRoute.play(item: next, siblings: siblings)) {
+                    Label(playbackTitle(for: next), systemImage: "play.fill")
+                        .lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 12).padding(.vertical, 6)
+                }.buttonStyle(ArcPrimaryButtonStyle(width: regularWidth ? 260 : nil))
+            }
+            Button {
+                let target = displayedItem
+                let value = !favorite
+                Task {
+                    do { try await model.updateUserData(.favorite, value: value, item: target, account: account) }
+                    catch is CancellationError { return }
+                    catch { model.accountIssue = arcMessage(error) }
+                }
+            } label: {
+                CatalogActionCircle(title: favorite ? "取消收藏" : "收藏",
+                                    symbol: favorite ? "heart.fill" : "heart", favorite: favorite)
+                    .symbolEffect(.bounce, value: favorite)
+            }
+            .buttonStyle(ArcSpringPressStyle())
+            .disabled(model.userData.isPending(.favorite, item: displayedItem, account: account))
+        }
+    }
+
+    private func playbackTitle(for episode: MediaItem) -> String {
+        let action = (model.userData.positionTicks(for: episode, account: account) ?? 0) > 0 ? "继续" : "播放"
+        let season = episode.parentIndexNumber.map { "第 \($0) 季" }
+        let number = episode.indexNumber.map { "第 \($0) 集" } ?? episode.name
+        return [action, season, number].compactMap { $0 }.joined(separator: " ")
+    }
+
+    private var seasonMenu: some View {
+        let currentSeasonName = seasons.first(where: { $0.id == seasonID })?.name ?? "选择季"
+        return Menu {
+            Picker("季", selection: $seasonID) {
+                ForEach(seasons, id: \.id) { Text($0.name).tag(Optional($0.id)) }
+            }
+        } label: {
+            Label(currentSeasonName, systemImage: "chevron.up.chevron.down")
+                .font(.subheadline.weight(.semibold)).lineLimit(1)
+                .foregroundStyle(ArcTheme.accent)
+                .padding(.horizontal, 12).frame(minHeight: 34)
+                .background(ArcTheme.surfacePillSelected, in: Capsule())
+                .overlay { Capsule().strokeBorder(ArcTheme.accent.opacity(0.45), lineWidth: 0.5) }
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+    }
+
+    private func episodeRow(_ episode: MediaItem) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
+        let watched = model.userData.value(.watched, item: episode, account: account)
+        let index = episode.indexNumber.map { "第 \($0) 集" }
+        let metadata = [index, episode.catalogDuration].compactMap { $0 }.joined(separator: " · ")
+        return NavigationLink(value: CatalogRoute.episode(item: episode, siblings: episodes)) {
+            HStack(spacing: 12) {
+                MediaArtwork(model: model, account: account, item: episode, width: 300, ratio: 16 / 9,
+                             preferred: [.thumb, .backdrop, .primary], cornerRadius: ArcRadius.sm)
+                    .frame(width: 124)
+                    .overlay(alignment: .topTrailing) {
+                        if watched {
+                            Label("已观看", systemImage: "checkmark").labelStyle(.iconOnly)
+                                .font(.caption2.bold()).foregroundStyle(.white)
+                                .padding(5).background(.black.opacity(0.72), in: Circle()).padding(4)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if !watched, let position = model.userData.positionTicks(for: episode, account: account),
+                           let duration = episode.runtimeTicks, position > 0, duration > 0 {
+                            ArcHairlineProgress(value: Double(position) / Double(duration), onDarkMedia: true)
+                                .padding(6)
+                        }
+                    }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(episode.name).font(.subheadline.weight(.semibold)).foregroundStyle(ArcTheme.textPrimary).lineLimit(2)
+                    if !metadata.isEmpty {
+                        Text(metadata).font(.caption.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+                    }
+                    if let overview = episode.overview, !overview.isEmpty {
+                        Text(overview).font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(ArcTheme.surfaceCard, in: shape)
+            .overlay {
+                if colorScheme == .dark {
+                    shape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
+                }
+            }
+            .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
+            .contentShape(shape)
+        }
+        .buttonStyle(ArcCardPressStyle())
+        .contextMenu { CatalogItemActions(model: model, account: account, item: episode) }
+    }
+
+    private func loadNextUp() async {
+        let request = UUID()
+        nextUpRequest = request
+        loadingNextUp = true
+        let revision = model.userData.revision
+        defer { if nextUpRequest == request { loadingNextUp = false } }
+        do {
+            let entries = try await model.client.nextUp(for: account, seriesID: item.id, limit: 1)
+            guard nextUpRequest == request, !Task.isCancelled, model.isCurrent(account) else { return }
+            model.userData.reconcile(entries, account: account, since: revision)
+            nextUp = entries.first
+        } catch is CancellationError { return }
+        catch {
+            guard nextUpRequest == request, !Task.isCancelled, model.isCurrent(account) else { return }
+            model.handle(error, account: account)
+            nextUp = nil
         }
     }
 

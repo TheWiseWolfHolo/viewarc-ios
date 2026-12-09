@@ -25,11 +25,8 @@ struct HomeView: View {
         ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact, viewportHeight: viewportHeight)
     }
     private var heroItems: [MediaItem] {
-        let resume = home.resume.items?.first {
-            $0.isPlayable && !model.userData.value(.watched, item: $0, account: account)
-        }
         var seen: Set<String> = []
-        return ([resume].compactMap { $0 } + Array((home.recent.items ?? []).prefix(4))).filter {
+        return Array((home.recent.items ?? []).prefix(4)).filter {
             seen.insert($0.id).inserted
         }
     }
@@ -64,7 +61,9 @@ struct HomeView: View {
                     shelf("媒体库", content: home.libraries, ratio: 16 / 9)
                 }
                 shelf("接下来观看", content: home.nextUp, ratio: 16 / 9)
-                shelf("最近添加", content: home.recent, ratio: 2 / 3)
+                if !(home.libraries.items ?? []).contains(where: { perLibrary[$0.id]?.isEmpty == false }) {
+                    shelf("最近添加", content: home.recent, ratio: 2 / 3)
+                }
                 ForEach(home.libraries.items ?? [], id: \.id) { library in
                     if let entries = perLibrary[library.id], !entries.isEmpty {
                         shelf("\(library.name) · 最近添加", content: Shelf(items: entries), ratio: 2 / 3, destination: library)
@@ -130,11 +129,9 @@ struct HomeView: View {
                 Text(account.profile.serverName).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Image(systemName: "chevron.down").font(.caption.weight(.semibold))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(regularWidth || heroItems.isEmpty ? ArcTheme.textPrimary : .white)
             .padding(.horizontal, 12).frame(height: 34)
-            .background(.ultraThinMaterial, in: Capsule())
-            .environment(\.colorScheme, .dark)
-            .overlay { Capsule().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+            .arcGlass(in: Capsule(), interactive: true, darkFallback: !regularWidth && !heroItems.isEmpty)
             .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
             .frame(minHeight: 44).accessibilityLabel("切换服务器账号")
             .accessibilityValue("\(account.profile.serverName)，\(account.profile.username)")
@@ -145,7 +142,8 @@ struct HomeView: View {
         HStack {
             serverMenu
             Spacer()
-            ArcGlassCircleButton(title: "账号设置", symbol: "person.crop.circle", size: 36) {
+            ArcGlassCircleButton(title: "设置", symbol: "gearshape", size: 36,
+                                 foreground: heroItems.isEmpty ? ArcTheme.textPrimary : .white) {
                 model.requestedTab = "settings"
             }
         }
@@ -185,16 +183,24 @@ struct HomeView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 12) {
                                 ForEach(entries, id: \.id) { item in
-                                    NavigationLink(value: item) {
-                                        Group {
-                                            if item.isFolder {
-                                                LibraryArtworkCard(model: model, account: account, library: item)
-                                            } else {
-                                                MediaCard(model: model, account: account, item: item, ratio: ratio,
-                                                          showProgress: showProgress, expectedWidth: Int(width))
-                                            }
-                                        }.frame(width: width)
-                                    }.buttonStyle(ArcCardPressStyle())
+                                    if showProgress {
+                                        NavigationLink(value: CatalogRoute.play(item: item)) {
+                                            MediaCard(model: model, account: account, item: item, ratio: ratio,
+                                                      showProgress: true, expectedWidth: Int(width))
+                                                .frame(width: width)
+                                        }.buttonStyle(ArcCardPressStyle())
+                                    } else {
+                                        NavigationLink(value: item) {
+                                            Group {
+                                                if item.isFolder {
+                                                    LibraryArtworkCard(model: model, account: account, library: item)
+                                                } else {
+                                                    MediaCard(model: model, account: account, item: item, ratio: ratio,
+                                                              expectedWidth: Int(width))
+                                                }
+                                            }.frame(width: width)
+                                        }.buttonStyle(ArcCardPressStyle())
+                                    }
                                 }
                             }.scrollTargetLayout()
                         }
@@ -381,9 +387,8 @@ private struct HomeHeroCarousel: View {
                     ForEach(items, id: \.id) { item in
                         let current = item.id == selection
                         Capsule()
-                            .fill(current ? AnyShapeStyle(Color.white) : AnyShapeStyle(Color.white.opacity(0.42)))
+                            .fill(current ? ArcTheme.textPrimary : ArcTheme.textSecondary.opacity(0.42))
                             .frame(width: current ? 22 : 6, height: 5)
-                            .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 1)
                     }
                 }
                 .animation(.spring(response: 0.32, dampingFraction: 0.80), value: selection)
@@ -435,7 +440,7 @@ private struct HomeHeroCarousel: View {
                             }
                         }
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ArcTheme.textPrimary)
                     .padding(.horizontal, 16).padding(.bottom, items.count > 1 ? 26 : 16)
                 }
         }
@@ -445,8 +450,7 @@ private struct HomeHeroCarousel: View {
     private func metadata(for item: MediaItem) -> some View {
         Text([item.productionYear.map { String($0) }, item.catalogDuration,
               item.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
-            .font(.footnote.monospacedDigit()).foregroundStyle(.white.opacity(0.84)).lineLimit(1)
-            .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 1)
+            .font(.footnote.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
     }
 
     private func actions(for item: MediaItem, resume: Bool, favorite: Bool) -> some View {
@@ -463,10 +467,10 @@ private struct HomeHeroCarousel: View {
                     }
                 }
             }
-            .buttonStyle(ArcPrimaryButtonStyle(width: compactHeight ? 132 : 168, height: size, onDarkMedia: true))
+            .buttonStyle(ArcPrimaryButtonStyle(width: compactHeight ? 132 : 168, height: size))
             ArcGlassCircleButton(title: favorite ? "取消收藏" : "收藏",
                                  symbol: favorite ? "heart.fill" : "heart",
-                                 size: size, foreground: favorite ? ArcTheme.favorite : .white) {
+                                 size: size, foreground: favorite ? ArcTheme.favorite : ArcTheme.textPrimary) {
                 Task {
                     do { try await model.updateUserData(.favorite, value: !favorite, item: item, account: account) }
                     catch is CancellationError { return }
@@ -479,11 +483,9 @@ private struct HomeHeroCarousel: View {
                 NavigationLink(value: item) {
                     Label("详情", systemImage: "info").labelStyle(.iconOnly)
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(ArcTheme.textPrimary)
                         .frame(width: size, height: size)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .environment(\.colorScheme, .dark)
-                        .overlay { Circle().strokeBorder(ArcTheme.glassSpecularBorder, lineWidth: 0.5).allowsHitTesting(false) }
+                        .arcGlass(in: Circle(), interactive: true, darkFallback: false)
                         .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
                 }.buttonStyle(ArcSpringPressStyle())
             }
@@ -496,20 +498,22 @@ private struct HomeHeroTitle: View {
     let model: AppModel
     let account: JellyfinAccount
     let item: MediaItem
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hasLogo = false
 
     var body: some View {
         ZStack {
-            if !hasLogo {
+            if colorScheme == .light || !hasLogo {
                 Text(item.name)
                     .font(.title.bold())
                     .lineLimit(2)
-                    .shadow(color: .black.opacity(0.45), radius: 8, x: 0, y: 2)
             }
-            MediaArtwork(model: model, account: account, item: item, width: 480, ratio: 4,
-                         preferred: [.logo], fit: true, rounded: false,
-                         onImageAvailability: { hasLogo = $0 })
-                .frame(maxHeight: hasLogo ? 56 : 0)
+            if colorScheme == .dark {
+                MediaArtwork(model: model, account: account, item: item, width: 480, ratio: 4,
+                             preferred: [.logo], fit: true, rounded: false,
+                             onImageAvailability: { hasLogo = $0 })
+                    .frame(maxHeight: hasLogo ? 56 : 0)
+            }
         }
         .frame(maxWidth: 280)
         .multilineTextAlignment(.center)
@@ -686,8 +690,10 @@ struct MediaCard: View {
     var expectedWidth: Int? = nil
     @State private var cardWidth: Int?
 
+    private var positionTicks: Int64? { model.userData.positionTicks(for: item, account: account) }
+
     private var progress: Double? {
-        guard let position = model.userData.positionTicks(for: item, account: account),
+        guard let position = positionTicks,
               let duration = item.runtimeTicks, position > 0, duration > 0,
               !model.userData.value(.watched, item: item, account: account) else { return nil }
         return Double(min(position, duration)) / Double(duration)
@@ -701,18 +707,13 @@ struct MediaCard: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private var remainingTime: String? {
-        guard let duration = item.runtimeTicks, duration > 0,
-              let position = model.userData.positionTicks(for: item, account: account), position > 0 else { return nil }
-        let remaining = duration - min(duration, position)
-        return remaining < 600_000_000 ? "剩余不足 1 分钟" : "剩余 \(remaining / 600_000_000) 分钟"
-    }
-
     var body: some View {
+        let progress = progress
         Group {
             if showProgress {
                 ArcContinueCard(title: item.name, subtitle: episodeContext,
-                                remaining: remainingTime, progress: progress) { artwork }
+                                remaining: progress == nil ? nil : catalogRemainingTime(runtimeTicks: item.runtimeTicks, positionTicks: positionTicks),
+                                progress: progress) { artwork }
             } else {
                 ArcPosterCard(title: item.name, subtitle: item.productionYear.map { String($0) },
                               watched: model.userData.value(.watched, item: item, account: account)) {
@@ -765,6 +766,19 @@ struct CatalogItemActions: View {
 
     var body: some View {
         let favorited = model.userData.value(.favorite, item: item, account: account)
+        if item.isPlayable {
+            let hasProgress = !model.userData.value(.watched, item: item, account: account)
+                && (model.userData.positionTicks(for: item, account: account) ?? 0) > 0
+            Button(hasProgress ? "继续播放" : "播放", systemImage: "play.fill") {
+                model.open(CatalogRoute.play(item: item))
+            }
+            if hasProgress {
+                Button("从头播放", systemImage: "gobackward") {
+                    model.open(CatalogRoute.play(item: item, fromBeginning: true))
+                }
+            }
+        }
+        Button("查看详情", systemImage: "info.circle") { model.open(item) }
         Button(favorited ? "取消收藏" : "收藏", systemImage: favorited ? "heart.slash" : "heart") {
             mutate(.favorite, to: !favorited)
         }.disabled(model.userData.isPending(.favorite, item: item, account: account))
@@ -783,6 +797,12 @@ struct CatalogItemActions: View {
             catch { model.accountIssue = arcMessage(error) }
         }
     }
+}
+
+func catalogRemainingTime(runtimeTicks: Int64?, positionTicks: Int64?) -> String? {
+    guard let runtimeTicks, runtimeTicks > 0, let positionTicks, positionTicks > 0 else { return nil }
+    let minutes = (runtimeTicks - min(runtimeTicks, positionTicks)) / 600_000_000
+    return minutes == 0 ? "剩余不足 1 分钟" : "剩余 \(minutes) 分钟"
 }
 
 struct MediaRow: View {

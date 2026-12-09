@@ -22,7 +22,6 @@ struct PeopleDirectoryView: View {
     @State private var loadedContext: Context?
     @State private var generation = UUID()
     @State private var offset: Int? = 0
-    @State private var total: Int?
     @State private var loading = false
     @State private var error: String?
     @State private var pagingSupport: Bool?
@@ -54,6 +53,11 @@ struct PeopleDirectoryView: View {
         context.term.isEmpty && mode != .favorites && verticalSizeClass != .compact
     }
 
+    private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
+    private var gridColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: regularWidth ? 116 : 96), spacing: 14)]
+    }
+
     private func refreshDisplayedEntries() {
         guard loadedContext == context else {
             displayedEntries = []
@@ -79,9 +83,6 @@ struct PeopleDirectoryView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 controls
-                if let total, loadedContext == context {
-                    Text("\(total) 人").font(.caption).foregroundStyle(ArcTheme.textSecondary)
-                }
                 grid
                 if !loading, loadedContext == context, offset == nil, displayedEntries.isEmpty, error == nil {
                     ContentUnavailableView("没有匹配演员", systemImage: "person.2")
@@ -89,7 +90,8 @@ struct PeopleDirectoryView: View {
                 if let error {
                     LoadProblem(message: error) { Task { await loadPage() } }
                 } else if loading || loadedContext != context {
-                    ProgressView().frame(maxWidth: .infinity)
+                    if displayedEntries.isEmpty { loadingGrid }
+                    else { ProgressView().frame(maxWidth: .infinity) }
                 } else if let offset {
                     Button(consecutiveEmptyPages >= 3 ? "继续扫描" : "载入更多演员") {
                         Task {
@@ -104,7 +106,7 @@ struct PeopleDirectoryView: View {
                         }
                 }
             }
-            .padding(ArcLayout.pageInset(regularWidth: ArcLayout.isRegularWidth(horizontalSizeClass)))
+            .padding(ArcLayout.pageInset(regularWidth: regularWidth))
             .padding(.trailing, showsAlphabet ? 24 : 0)
             .frame(maxWidth: 1080).frame(maxWidth: .infinity)
         }
@@ -117,14 +119,21 @@ struct PeopleDirectoryView: View {
         .onChange(of: mode) { _, value in if value == .favorites { fromLetter = nil } }
         .onChange(of: model.favoritesRevision) { _, _ in refreshDisplayedEntries() }
         .toolbar {
-            Menu {
-                Picker("排列", selection: $sort) {
-                    ForEach([MediaSort.nameAscending, .nameDescending, .random], id: \.self) { value in
-                        Text(value.searchTitle).tag(value)
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("排列", selection: $sort) {
+                        ForEach([MediaSort.nameAscending, .nameDescending, .random], id: \.self) { value in
+                            Text(value.searchTitle).tag(value)
+                        }
                     }
+                } label: {
+                    Label("排列演员", systemImage: "arrow.up.arrow.down")
                 }
-            } label: {
-                Label("排列演员", systemImage: "arrow.up.arrow.down")
+            }
+            if !regularWidth, initialLibrary == nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("设置", systemImage: "gearshape") { model.requestedTab = "settings" }
+                }
             }
         }
         .task(id: context) { await reload(debounce: true) }
@@ -172,8 +181,7 @@ struct PeopleDirectoryView: View {
     }
 
     private var grid: some View {
-        let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 116 : 96), spacing: 14)], spacing: 18) {
+        LazyVGrid(columns: gridColumns, spacing: 18) {
             ForEach(displayedEntries) { entry in
                 NavigationLink(value: CatalogRoute.person(id: entry.id, name: entry.name, initial: entry.item, tag: entry.tag)) {
                     VStack(spacing: 6) {
@@ -199,6 +207,17 @@ struct PeopleDirectoryView: View {
                 }
             }
         }
+    }
+
+    private var loadingGrid: some View {
+        LazyVGrid(columns: gridColumns, spacing: 18) {
+            ForEach(0..<12, id: \.self) { _ in
+                VStack(spacing: 6) {
+                    Circle().fill(ArcTheme.surfaceCard).frame(width: 84, height: 84)
+                    RoundedRectangle(cornerRadius: 4).fill(ArcTheme.surfaceCard).frame(width: 58, height: 13)
+                }.modifier(ArcShimmerModifier())
+            }
+        }.accessibilityHidden(true)
     }
 
     private var alphabet: some View {
@@ -285,7 +304,6 @@ struct PeopleDirectoryView: View {
         entries = []
         displayedEntries = []
         offset = 0
-        total = nil
         consecutiveEmptyPages = 0
         defer { if request == generation { loading = false } }
         if debounce, !requested.term.isEmpty {
@@ -314,7 +332,7 @@ struct PeopleDirectoryView: View {
                 pagingSupport = supportsPaging
             }
 
-            let response: (entries: [PersonEntry], next: Int?, total: Int?)
+            let response: (entries: [PersonEntry], next: Int?)
             if !supportsPaging, let parentID = requested.libraryID {
                 if requested.mode == .favorites { try await loadFavorites() }
                 guard request == generation, !Task.isCancelled else { return }
@@ -325,7 +343,7 @@ struct PeopleDirectoryView: View {
                     actorsOnly: requested.mode == .actors, favoritesOnly: requested.mode == .favorites,
                     fromLetter: requested.fromLetter, sort: requested.sort, offset: offset, supportsScopedPaging: supportsPaging
                 )
-                response = (page.items.map(PersonEntry.init(item:)), page.nextOffset, page.totalCount)
+                response = (page.items.map(PersonEntry.init(item:)), page.nextOffset)
             }
             guard request == generation, !Task.isCancelled, model.isCurrent(account) else { return }
             model.userData.reconcile(response.entries.compactMap(\.item), account: account, since: revision)
@@ -344,7 +362,6 @@ struct PeopleDirectoryView: View {
                 entries += known.filter { CatalogSearchMatching.matches($0.name, query: requested.term) && seen.insert($0.id).inserted }
             }
             self.offset = response.next
-            total = response.total
             refreshDisplayedEntries()
         } catch is CancellationError {
             return
@@ -356,7 +373,7 @@ struct PeopleDirectoryView: View {
     }
 
     private func scopedCredits(_ parentID: String, context: Context, offset: Int) async throws
-        -> (entries: [PersonEntry], next: Int?, total: Int?) {
+        -> (entries: [PersonEntry], next: Int?) {
         let filter = MediaFilter(includeItemTypes: CatalogSearchMatching.browseKinds, recursive: true)
         let page = try await model.client.items(for: account, parentID: parentID, sort: context.sort,
                                                 filter: filter, offset: offset, limit: 40, includePeople: true)
@@ -369,7 +386,7 @@ struct PeopleDirectoryView: View {
             return seen.insert(person.id).inserted
         }
         let next = context.sort == .random ? nil : page.nextOffset
-        return (people.map(PersonEntry.init(person:)), next, nil)
+        return (people.map(PersonEntry.init(person:)), next)
     }
 
     private func loadLibraries() async {

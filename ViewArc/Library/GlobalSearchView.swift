@@ -6,18 +6,15 @@ struct GlobalSearchView: View {
     let model: AppModel
     let account: JellyfinAccount
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
     @State private var text = ""
     @State private var facet: SearchIntent?
     @State private var scope = Scope.all
     @State private var filters = CatalogVideoFilter()
     @State private var sort = MediaSort.serverDefault
     @State private var recentSearches: [String] = []
-    @State private var discovered: [MediaItem] = []
+    @State private var vocabulary: LibraryFilters?
     @State private var media: [MediaItem] = []
     @State private var people: [MediaItem] = []
-    @State private var hints: [SearchHint] = []
-    @State private var destination: MediaItem?
     @State private var storedRequest: Context?
     @State private var generation = UUID()
     @State private var requests: [CatalogPageRequest] = []
@@ -26,8 +23,6 @@ struct GlobalSearchView: View {
     @State private var busy = false
     @State private var mediaIssues: [Int: String] = [:]
     @State private var peopleIssue: String?
-    @State private var hintIssue: String?
-    @State private var hintRequest: UUID?
 
     private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
     private var query: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -38,11 +33,7 @@ struct GlobalSearchView: View {
     private var historyKey: String { "catalog.searchHistory." + AppModel.preferenceID(account.profile.id) }
     private var videos: [MediaItem] { media.filter { CatalogSearchMatching.videoKinds.contains($0.kind) } }
     private var collections: [MediaItem] { media.filter { CatalogSearchMatching.collectionKinds.contains($0.kind) } }
-    private var hasContent: Bool { !videos.isEmpty || !collections.isEmpty || !people.isEmpty || !currentHints.isEmpty }
-    private var currentHints: [SearchHint] {
-        let displayed = Set((media + people).map(\.id))
-        return Array(hints.lazy.filter { !displayed.contains($0.id) && scope.accepts($0.kind) }.prefix(10))
-    }
+    private var hasContent: Bool { !media.isEmpty || !people.isEmpty }
     private var hasMore: Bool {
         (peopleOffset != nil && peopleIssue == nil) || offsets.enumerated().contains { index, offset in
             offset != nil && mediaIssues[index] == nil
@@ -61,22 +52,14 @@ struct GlobalSearchView: View {
             }
             .padding(16).frame(maxWidth: 1060).frame(maxWidth: .infinity)
         }
-        .overlay(alignment: .top) {
-            if busy && !query.isEmpty { ProgressView().progressViewStyle(.linear).frame(height: 2) }
-        }
         .background(ArcPalette.background)
-        .safeAreaInset(edge: .top, spacing: 0) { searchControls }
+        .safeAreaInset(edge: .top, spacing: 0) { if !query.isEmpty { searchControls } }
         .navigationTitle("搜索").navigationBarTitleDisplayMode(.inline)
         .searchable(text: $text, prompt: "搜索影片、演员、标签")
         .onSubmit(of: .search) { remember(query) }
-        .navigationDestination(item: $destination) { CatalogDestination(model: model, account: account, item: $0) }
         .onChange(of: model.searchRequest, initial: true) { _, request in
             guard let request else { return }
-            destination = nil
-            facet = request.intent
-            text = request.intent.term
-            scope = .all
-            filters = CatalogVideoFilter()
+            selectFacet(request.intent)
             model.consumeSearchRequest(request.id)
         }
         .onChange(of: query) { _, term in
@@ -92,7 +75,7 @@ struct GlobalSearchView: View {
                 ForEach(Scope.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
             }
             .pickerStyle(.segmented)
-            if scope != .people && !query.isEmpty {
+            if scope != .people {
                 HStack(spacing: 4) {
                     CatalogVideoFilterPills(filters: $filters, showsFavorite: true)
                     CatalogSortMenu(sort: $sort, allowsRelevance: true, iconOnly: true)
@@ -101,7 +84,7 @@ struct GlobalSearchView: View {
         }
         .padding(.horizontal, ArcLayout.pageInset(regularWidth: regularWidth))
         .padding(.top, 6)
-        .padding(.bottom, scope != .people && !query.isEmpty ? 4 : 8)
+        .padding(.bottom, scope != .people ? 4 : 8)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
     }
@@ -130,34 +113,39 @@ struct GlobalSearchView: View {
                 }
             }.scrollIndicators(.hidden)
         }
-        if scope != .people, !discovered.isEmpty {
-            ArcSectionHeader(title: "最近添加")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 14) {
-                ForEach(discovered.filter { scope.accepts($0.kind) }) { item in
-                    NavigationLink(value: item) {
-                        MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
-                    }.buttonStyle(ArcCardPressStyle())
-                }
+        if let vocabulary {
+            discoveryShelf("流派", entries: Array(Set(vocabulary.genres.map(\.name))).sorted(), intent: SearchIntent.genre)
+            discoveryShelf("标签", entries: Array(Set(visibleMediaTags(vocabulary.tags))).sorted(), intent: SearchIntent.tag)
+        }
+    }
+
+    @ViewBuilder private func discoveryShelf(_ title: String, entries: [String], intent: @escaping (String) -> SearchIntent) -> some View {
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ArcSectionHeader(title: title)
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(entries, id: \.self) { entry in
+                            ArcFilterPill(title: entry) {
+                                selectFacet(intent(entry))
+                                remember(entry)
+                            }
+                        }
+                    }
+                }.scrollIndicators(.hidden)
             }
         }
     }
 
     @ViewBuilder private var results: some View {
-        if storedRequest == context {
-            group("影片与视频", entries: videos)
-            group("剧集与合集", entries: collections)
-            group("演员", entries: people)
-            if !currentHints.isEmpty {
-                ArcSectionHeader(title: "搜索建议")
-                ForEach(currentHints) { hint in
-                    Button {
-                        Task { await open(hint) }
-                    } label: {
-                        Label(hint.name, systemImage: "magnifyingglass").frame(minHeight: 44)
-                    }.buttonStyle(.plain)
-                }
+        if storedRequest != context || (busy && !hasContent) {
+            ArcSkeletonGrid(regularWidth: regularWidth)
+        } else {
+            posterGrid("影片与视频", entries: videos)
+            posterGrid("剧集与合集", entries: collections)
+            CatalogPeopleShelf(model: model, account: account, people: people) {
+                remember(query)
             }
-            if let hintIssue { Text(hintIssue).font(.caption).foregroundStyle(.secondary) }
             if let issue {
                 if hasContent {
                     VStack(alignment: .leading, spacing: 6) {
@@ -170,7 +158,9 @@ struct GlobalSearchView: View {
             } else if !busy && !hasContent && !hasMore {
                 ContentUnavailableView("没有匹配结果", systemImage: "magnifyingglass")
             }
-            if hasMore && !busy {
+            if busy {
+                ProgressView().progressViewStyle(.linear)
+            } else if hasMore {
                 Button("载入更多结果") { Task { await loadMore() } }
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .id(PageMarker(media: offsets, people: peopleOffset))
@@ -181,49 +171,36 @@ struct GlobalSearchView: View {
         }
     }
 
-    @ViewBuilder private func group(_ title: String, entries: [MediaItem]) -> some View {
+    @ViewBuilder private func posterGrid(_ title: String, entries: [MediaItem]) -> some View {
         if !entries.isEmpty {
             ArcSectionHeader(title: title)
-            ForEach(entries) { item in
-                NavigationLink(value: item) {
-                    if item.kind == "Person" {
-                        let cardShape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
-                        HStack(spacing: 12) {
-                            PersonPortrait(model: model, account: account, personID: item.id, name: item.name,
-                                           tag: item.primaryImageTag, diameter: 52)
-                            Text(item.name).font(.body.weight(.medium)).foregroundStyle(ArcTheme.textPrimary).lineLimit(2)
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.forward").font(.caption.weight(.semibold))
-                                .foregroundStyle(ArcTheme.textTertiary).accessibilityHidden(true)
-                        }
-                        .padding(10)
-                        .background(ArcTheme.surfaceCard, in: cardShape)
-                        .overlay {
-                            if colorScheme == .dark {
-                                cardShape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
-                            }
-                        }
-                        .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
-                        .contentShape(cardShape)
-                    } else {
-                        MediaRow(model: model, account: account, item: item)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: regularWidth ? 152 : 124), spacing: 12)], spacing: 14) {
+                ForEach(entries) { item in
+                    NavigationLink(value: item) {
+                        MediaCard(model: model, account: account, item: item, ratio: 2 / 3)
                     }
+                    .buttonStyle(ArcCardPressStyle())
+                    .simultaneousGesture(TapGesture().onEnded { remember(query) })
                 }
-                .buttonStyle(ArcCardPressStyle())
-                .simultaneousGesture(TapGesture().onEnded { remember(query) })
             }
         }
     }
 
+    private func selectFacet(_ intent: SearchIntent) {
+        facet = intent
+        text = intent.term
+        scope = .all
+        filters = CatalogVideoFilter()
+    }
+
     private func loadDiscovery() async {
         recentSearches = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
-        if let cache = await model.catalogCache.restoreShelf(.recent, for: account.profile)?.value {
-            discovered = cache.filter(\.isPlayable)
-        }
         do {
-            let loaded = try await model.client.recent(for: account, limit: 18)
+            let loaded = try await model.catalogVocabulary(for: account)
             guard !Task.isCancelled, model.isCurrent(account) else { return }
-            discovered = loaded.filter(\.isPlayable)
+            vocabulary = loaded
+        } catch is CancellationError {
+            return
         } catch { model.handle(error, account: account) }
     }
 
@@ -233,11 +210,8 @@ struct GlobalSearchView: View {
         storedRequest = context
         media = []
         people = []
-        hints = []
         mediaIssues = [:]
         peopleIssue = nil
-        hintIssue = nil
-        hintRequest = nil
         requests = []
         offsets = []
         peopleOffset = nil
@@ -257,9 +231,8 @@ struct GlobalSearchView: View {
         }
         async let media: Void = loadMedia(id: id, context: context)
         async let people: Void = loadPeople(id: id, context: context)
-        async let suggestions: Void = loadHints(id: id, context: context)
         async let aliases = vocabularyRequests(context)
-        _ = await (media, people, suggestions)
+        _ = await (media, people)
         let aliasRequests = await aliases
         guard isCurrent(id, context) else { return }
         var knownRequests = Set(requests)
@@ -336,15 +309,6 @@ struct GlobalSearchView: View {
         }
     }
 
-    private func loadHints(id: UUID, context: Context) async {
-        guard case .keyword(let term) = context.intent, context.filters == CatalogVideoFilter() else { return }
-        do {
-            let suggestions = try await model.client.searchHints(for: account, query: term, limit: 24)
-            guard isCurrent(id, context) else { return }
-            hints = suggestions
-        } catch { model.handle(error, account: account) }
-    }
-
     private func vocabularyRequests(_ context: Context) async -> [CatalogPageRequest] {
         guard case .keyword(let term) = context.intent, context.scope != .people else { return [] }
         do {
@@ -355,24 +319,6 @@ struct GlobalSearchView: View {
         } catch {
             model.handle(error, account: account)
             return []
-        }
-    }
-
-    private func open(_ hint: SearchHint) async {
-        let request = generation
-        let context = context
-        let selection = UUID()
-        hintRequest = selection
-        hintIssue = nil
-        do {
-            let item = try await model.client.item(for: account, id: hint.id)
-            guard isCurrent(request, context), hintRequest == selection else { return }
-            remember(context.intent.term)
-            destination = item
-        } catch {
-            guard isCurrent(request, context), hintRequest == selection else { return }
-            model.handle(error, account: account)
-            hintIssue = arcMessage(error)
         }
     }
 
