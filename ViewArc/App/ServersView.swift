@@ -33,15 +33,19 @@ struct ServerLoginView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Image(systemName: "viewfinder.circle")
-                        .font(.largeTitle.weight(.medium))
-                        .foregroundStyle(ArcTheme.accent)
+                    Image("BrandMark")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 76, height: 76)
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
                         .accessibilityHidden(true)
                     Text("ViewArc")
                         .font(.largeTitle.bold())
-                    Text("连接 Jellyfin")
-                        .font(.title3)
-                        .foregroundStyle(ArcTheme.textSecondary)
+                }
+
+                if showAccounts, !model.profiles.isEmpty {
+                    savedAccounts
                 }
 
                 VStack(alignment: .leading, spacing: 14) {
@@ -52,6 +56,7 @@ struct ServerLoginView: View {
                             .focused($focused, equals: .address)
                             .submitLabel(.next).onSubmit { focused = .username }
                     }
+                    lanDiscovery
                     loginField("用户名") {
                         TextField("用户名", text: $username)
                             .textContentType(.username)
@@ -103,50 +108,6 @@ struct ServerLoginView: View {
                             .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        ArcSectionHeader(title: "局域网服务器")
-                        Spacer()
-                        Button("查找", systemImage: "wifi") { searchLAN() }
-                            .disabled(discoveryTask != nil || operation != nil).frame(minHeight: 44)
-                    }
-                    if discoveryTask != nil { ProgressView("正在查找") }
-                    if let discoveryIssue { Text(discoveryIssue).font(.caption).foregroundStyle(ArcTheme.textSecondary) }
-                    ForEach(discovery) { server in
-                        Button {
-                            address = server.address.url.absoluteString
-                            focused = .username
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(server.name.isEmpty ? "Jellyfin" : server.name).font(.subheadline.weight(.semibold))
-                                Text(server.address.url.absoluteString).font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
-                            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(operation != nil)
-                    }
-                }
-
-                if showAccounts, !model.profiles.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("已保存的账号").font(.headline)
-                        if let preset, model.requiresHTTPConsent(for: preset.server) {
-                            Button { restore(preset) } label: {
-                                Label("使用已保存的账号继续", systemImage: "person.crop.circle")
-                            }
-                        }
-                        ForEach(model.profiles, id: \.id) { profile in
-                            if profile.id != preset?.id {
-                                Button { restore(profile) } label: {
-                                    Label(profile.username + " · " + profile.serverName, systemImage: "person.crop.circle")
-                                }
-                            }
-                        }
-                        if let preset {
-                            Button("移除此账号", role: .destructive) { model.forget(preset) }
-                        }
-                    }
-                    .disabled(operation != nil)
-                }
             }
             .frame(maxWidth: 450)
             .padding(.horizontal, 28)
@@ -178,6 +139,60 @@ struct ServerLoginView: View {
             }
         }
         .onDisappear { cancel(); discoveryTask?.cancel(); discoveryTask = nil }
+    }
+
+    private var savedAccounts: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("已保存账号").font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(model.profiles) { profile in
+                Button { restore(profile) } label: {
+                    AccountCardLabel(profile: profile, showsChevron: true)
+                        .padding(12)
+                        .background(ArcTheme.surfaceCard, in: RoundedRectangle(cornerRadius: ArcRadius.lg))
+                        .contentShape(RoundedRectangle(cornerRadius: ArcRadius.lg))
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("移除账号", systemImage: "trash", role: .destructive) { model.forget(profile) }
+                }
+            }
+        }
+        .disabled(operation != nil)
+    }
+
+    private var lanDiscovery: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button("发现局域网服务器", systemImage: "wifi", action: searchLAN)
+                .disabled(discoveryTask != nil)
+                .frame(minHeight: 44)
+            if discoveryTask != nil { ProgressView("正在查找") }
+            if let discoveryIssue {
+                Text(discoveryIssue).font(.caption).foregroundStyle(ArcTheme.textSecondary)
+            }
+            ForEach(discovery) { server in
+                Button {
+                    address = server.address.url.absoluteString
+                    focused = .username
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(ArcTheme.accent)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(server.name.isEmpty ? "Jellyfin" : server.name).font(.subheadline.weight(.semibold))
+                            Text(server.address.url.absoluteString)
+                                .font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(ArcTheme.surfaceCard, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     private var canSignIn: Bool {
@@ -290,6 +305,34 @@ struct ServerLoginView: View {
     }
 }
 
+private struct AccountCardLabel: View {
+    let profile: AccountProfile
+    var showsChevron = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(profile.username.prefix(1).uppercased())
+                .font(.headline)
+                .foregroundStyle(ArcTheme.accent)
+                .frame(width: 38, height: 38)
+                .background(ArcTheme.accent.opacity(0.16), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(profile.username).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Text(profile.server.url.absoluteString).font(.footnote).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 @MainActor
 struct SettingsView: View {
     let model: AppModel
@@ -297,7 +340,6 @@ struct SettingsView: View {
     let addAccount: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var toRemove: AccountProfile?
-    @State private var pendingHTTP: AccountProfile?
     @State private var clearingCache = false
     @State private var cacheClearResult: Bool?
     @State private var cacheBytes: Int = 0
@@ -306,7 +348,7 @@ struct SettingsView: View {
     @State private var issue: String?
     @State private var vrDefaults = GlobalVRPreferences.load()
     @State private var subtitleDefaults = SubtitlePreferences.load()
-    @State private var translationMode = AITranslationPreferences.load().mode
+    @State private var translation = AITranslationPreferences.load()
     @AppStorage("appearance.viewarc") private var appearance = ArcAppearance.theater
     @AppStorage("artwork.diskMiB") private var diskMiB = 256
     @AppStorage("playback.autoAdvance") private var autoAdvance = true
@@ -337,183 +379,22 @@ struct SettingsView: View {
     private func refreshPreferences() {
         vrDefaults = GlobalVRPreferences.load()
         subtitleDefaults = SubtitlePreferences.load()
-        translationMode = AITranslationPreferences.load().mode
+        translation = AITranslationPreferences.load()
+    }
+
+    private var translationSummary: String {
+        guard let slot = translation.slots.last else { return translation.mode.title }
+        return "\(translation.mode.title) · \(translation[slot].model)"
     }
 
     var body: some View {
         List {
-            Section("服务器与账号") {
-                ForEach(model.profiles, id: \.id) { profile in
-                    Button {
-                        if model.requiresHTTPConsent(for: profile.server) {
-                            pendingHTTP = profile
-                        } else if model.active?.profile.id != profile.id {
-                            model.select(profile)
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            ArcSettingRowIcon(symbol: "server.rack", tint: ArcTheme.accent)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(profile.serverName).foregroundStyle(.primary)
-                                Text(profile.username).font(.footnote).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if model.active?.profile.id == profile.id {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(ArcTheme.accent)
-                                    .accessibilityLabel("当前账号")
-                            }
-                        }
-                    }
-                    .swipeActions {
-                        Button("移除", systemImage: "trash", role: .destructive) { toRemove = profile }
-                    }
-                }
-                Button("添加服务器或账号", systemImage: "plus", action: addAccount)
-                if model.active?.profile != nil {
-                    Button("退出当前 Jellyfin 会话", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmLogout = true }
-                        .disabled(signingOut)
-                }
-            }.listRowBackground(ArcTheme.surfaceCard)
-            Section("播放") {
-                Toggle("自动播放下一段或下一集", isOn: $autoAdvance)
-                if autoAdvance {
-                    Picker("分片连播间隔", selection: $partDelay) {
-                        Text("立即播放").tag(0)
-                        Text("1 秒").tag(1)
-                    }
-                }
-                Toggle("自动跳过片头和片尾", isOn: $autoSkipSegments)
-                Toggle("进入播放时自动横屏", isOn: $autoLandscape)
-                Toggle("双击手势", isOn: $doubleTapEnabled)
-                if doubleTapEnabled {
-                    Toggle("VR 双击中心归中", isOn: $doubleTapReset)
-                    Picker("双击跳转间隔", selection: $doubleTapSeconds) {
-                        Text("10 秒").tag(10)
-                        Text("15 秒").tag(15)
-                    }
-                }
-                Toggle("后台播放音频", isOn: $backgroundAudio)
-                if let server = model.active?.profile.server {
-                    Toggle("允许外部媒体直放", isOn: Binding(
-                        get: { model.allowsExternalMediaRedirects(for: server) },
-                        set: { model.setAllowsExternalMediaRedirects($0, for: server) }
-                    ))
-                }
-            }.listRowBackground(ArcTheme.surfaceCard)
-            Section("VR 与字幕默认") {
-                NavigationLink {
-                    AITranslationSettingsView()
-                } label: {
-                    settingLabel("AI 实时翻译", symbol: "waveform.badge.mic", tint: ArcTheme.accent,
-                                 summary: translationMode.title)
-                }
-                NavigationLink {
-                    List {
-                        Section("观看方式") {
-                            Picker("显示方式", selection: vrPreferences.display) {
-                                ForEach(VRDisplayMode.allCases) { Text($0.title).tag($0) }
-                            }
-                            Toggle("陀螺仪", isOn: vrPreferences.motionEnabled)
-                            Toggle("地平线锁定", isOn: vrPreferences.horizonLock)
-                            ArcLabeledSlider("默认视野", value: vrPreferences.fieldOfView, in: 35...115, step: 1) { "\(Int($0))°" }
-                            ArcLabeledSlider("拖动灵敏度", value: vrPreferences.sensitivity, in: 0.25...3)
-                            ArcLabeledSlider("躺看仰角", value: vrPreferences.tiltOffset, in: -45...45, step: 1) { "\(Int($0))°" }
-                            Picker("默认眼位", selection: vrPreferences.eye) {
-                                ForEach(VREye.allCases) { Text($0.title).tag($0) }
-                            }
-                            if vrDefaults.display == .headset {
-                                ArcLabeledSlider("瞳距偏移", value: vrPreferences.ipdShift, in: -0.15...0.15)
-                                ArcLabeledSlider("镜片畸变", value: vrPreferences.distortionK1, in: 0...0.5)
-                                ArcLabeledSlider("边缘校正", value: vrPreferences.distortionK2, in: 0...0.5)
-                            }
-                        }.listRowBackground(ArcTheme.surfaceCard)
-                        if let profile = model.active?.profile,
-                           let libraries = model.catalogCache.shelf(.libraries, for: profile)?.value, !libraries.isEmpty {
-                            Section("每个媒体库的默认投影") {
-                                ForEach(libraries, id: \.id) { library in
-                                    let key = AppModel.preferenceID(library.id)
-                                    Picker(library.name, selection: Binding(get: { vrDefaults.libraryProjection[key] },
-                                                                          set: { vrPreferences.wrappedValue.libraryProjection[key] = $0 })) {
-                                        Text("自动识别").tag(nil as VRProjection?)
-                                        ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
-                                    }
-                                }
-                            }.listRowBackground(ArcTheme.surfaceCard)
-                        }
-                    }
-                    .scrollContentBackground(.hidden).background(ArcPalette.background)
-                    .navigationTitle("VR 默认设置")
-                } label: {
-                    settingLabel("VR 默认设置", symbol: "viewfinder", tint: ArcTheme.vrTint, summary: vrDefaults.display.title)
-                }
-                NavigationLink {
-                    List {
-                        Section("优先语言") {
-                            PreferredLanguagePicker(title: "音轨", language: subtitlePreferences.preferredAudioLanguage)
-                            PreferredLanguagePicker(title: "字幕", language: subtitlePreferences.preferredSubtitleLanguage)
-                        }.listRowBackground(ArcTheme.surfaceCard)
-                        Section("字幕样式") { SubtitleOptionsView(preferences: subtitlePreferences) }
-                            .listRowBackground(ArcTheme.surfaceCard)
-                    }
-                    .scrollContentBackground(.hidden).background(ArcPalette.background)
-                    .navigationTitle("字幕默认设置")
-                } label: {
-                    let language = subtitleDefaults.preferredSubtitleLanguage
-                    settingLabel("字幕默认设置", symbol: "captions.bubble", tint: ArcTheme.accent,
-                                 summary: language.isEmpty ? "自动" : (Locale.current.localizedString(forLanguageCode: language) ?? language))
-                }
-            }.listRowBackground(ArcTheme.surfaceCard)
-            Section("外观与存储") {
-                Picker("外观", selection: $appearance) {
-                    ForEach(ArcAppearance.allCases) { Text($0.title).tag($0) }
-                }
-                LabeledContent("图片缓存", value: ByteCountFormatter.string(fromByteCount: Int64(cacheBytes), countStyle: .file)).monospacedDigit()
-                Picker("磁盘缓存上限", selection: $diskMiB) {
-                    ForEach([128, 256, 512, 1024], id: \.self) { size in
-                        Text(size == 1024 ? "1 GB" : "\(size) MB").monospacedDigit().tag(size)
-                    }
-                }
-                Button("清除图片缓存", systemImage: "photo") {
-                    clearingCache = true
-                    let operation = model.thumbnails.clear()
-                    Task {
-                        cacheClearResult = await operation.value
-                        cacheBytes = await model.thumbnails.totalBytes()
-                        clearingCache = false
-                    }
-                }
-                .disabled(clearingCache)
-            }.listRowBackground(ArcTheme.surfaceCard)
-            Section("诊断与关于") {
-                NavigationLink {
-                    DiagnosticsDetailView(diagnostic: model.latestPlaybackDiagnostic ?? "", notice: model.playbackReportIssue, canSave: true)
-                } label: {
-                    settingLabel("播放诊断", symbol: "waveform.path.ecg", tint: ArcTheme.watched)
-                }
-                NavigationLink {
-                    SavedDiagnosticsView()
-                } label: { settingLabel("已保存的诊断", symbol: "folder", tint: ArcTheme.accent) }
-                NavigationLink {
-                    List {
-                        Group {
-                            Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
-                            Label("Jellyfin 凭据仅发送给已配置的服务器", systemImage: "server.rack")
-                            Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
-                        }.listRowBackground(ArcTheme.surfaceCard)
-                    }
-                    .scrollContentBackground(.hidden).background(ArcPalette.background)
-                    .navigationTitle("隐私")
-                } label: {
-                    settingLabel("隐私", symbol: "lock", tint: ArcTheme.warning)
-                }
-                let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-                LabeledContent("版本", value: "\(version) (\(build))").monospacedDigit()
-                if let commit = Bundle.main.object(forInfoDictionaryKey: "ViewArcGitCommit") as? String {
-                    LabeledContent("Git 提交", value: commit).monospacedDigit().textSelection(.enabled)
-                }
-            }.listRowBackground(ArcTheme.surfaceCard)
+            accountSection.listRowBackground(ArcTheme.surfaceCard)
+            playbackSection.listRowBackground(ArcTheme.surfaceCard)
+            videoSection.listRowBackground(ArcTheme.surfaceCard)
+            subtitlesSection.listRowBackground(ArcTheme.surfaceCard)
+            storageSection.listRowBackground(ArcTheme.surfaceCard)
+            aboutSection.listRowBackground(ArcTheme.surfaceCard)
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden).background(ArcPalette.background)
@@ -532,11 +413,7 @@ struct SettingsView: View {
         .onAppear(perform: refreshPreferences)
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
             .receive(on: DispatchQueue.main)) { _ in refreshPreferences() }
-        .confirmUnencryptedHTTP($pendingHTTP) { profile in
-            model.allowHTTP(to: profile.server)
-            model.select(profile)
-        }
-        .alert(cacheClearResult == false ? "未能清除图片缓存" : "图片缓存已清除", isPresented: Binding(
+        .alert(cacheClearResult == false ? "未能清除缩略图缓存" : "缩略图缓存已清除", isPresented: Binding(
             get: { cacheClearResult != nil }, set: { if !$0 { cacheClearResult = nil } }
         )) { Button("好", role: .cancel) {} }
         .confirmationDialog("移除此账号？", isPresented: .init(
@@ -555,13 +432,206 @@ struct SettingsView: View {
         } message: { Text(issue ?? "") }
     }
 
+    private var accountSection: some View {
+        Section("账号") {
+            if let profile = model.active?.profile {
+                AccountCardLabel(profile: profile)
+                    .padding(.vertical, 4)
+                    .accessibilityLabel("当前账号，\(profile.username)，\(profile.server.url.absoluteString)")
+                    .swipeActions {
+                        Button("移除", systemImage: "trash", role: .destructive) { toRemove = profile }
+                    }
+            }
+            if model.profiles.contains(where: { $0.id != model.active?.profile.id }) {
+                NavigationLink {
+                    AccountSelectionView(model: model)
+                } label: {
+                    settingLabel("切换账号", symbol: "person.2", tint: ArcTheme.accent)
+                }
+            }
+            Button(action: addAccount) {
+                settingLabel("添加服务器或账号", symbol: "plus", tint: ArcTheme.accent)
+            }
+            if let server = model.active?.profile.server {
+                Toggle("允许直连外部媒体地址", isOn: Binding(
+                    get: { model.allowsExternalMediaRedirects(for: server) },
+                    set: { model.setAllowsExternalMediaRedirects($0, for: server) }
+                ))
+                Button("退出当前 Jellyfin 会话", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmLogout = true }
+                    .disabled(signingOut)
+            }
+        }
+    }
+
+    private var playbackSection: some View {
+        Section("播放") {
+            Toggle("自动播放下一段或下一集", isOn: $autoAdvance)
+            if autoAdvance {
+                Picker("分片连播间隔", selection: $partDelay) {
+                    Text("立即播放").tag(0)
+                    Text("1 秒").tag(1)
+                }
+            }
+            Toggle("自动跳过片头和片尾", isOn: $autoSkipSegments)
+            Toggle("进入播放时自动横屏", isOn: $autoLandscape)
+            Toggle("双击手势", isOn: $doubleTapEnabled)
+            if doubleTapEnabled {
+                Picker("双击快进或快退", selection: $doubleTapSeconds) {
+                    Text("10 秒").tag(10)
+                    Text("15 秒").tag(15)
+                }
+            }
+            Toggle("后台播放音频", isOn: $backgroundAudio)
+        }
+    }
+
+    private var videoSection: some View {
+        Section("画面与 VR") {
+            if doubleTapEnabled {
+                Toggle("VR 双击中心归中", isOn: $doubleTapReset)
+            }
+            NavigationLink {
+                List {
+                    Section("观看方式") {
+                        Picker("显示方式", selection: vrPreferences.display) {
+                            ForEach(VRDisplayMode.allCases) { Text($0.title).tag($0) }
+                        }
+                        Toggle("陀螺仪", isOn: vrPreferences.motionEnabled)
+                        Toggle("地平线锁定", isOn: vrPreferences.horizonLock)
+                        ArcLabeledSlider("默认视野", value: vrPreferences.fieldOfView, in: 35...115, step: 1) { "\(Int($0))°" }
+                        ArcLabeledSlider("拖动灵敏度", value: vrPreferences.sensitivity, in: 0.25...3)
+                        ArcLabeledSlider("躺看仰角", value: vrPreferences.tiltOffset, in: -45...45, step: 1) { "\(Int($0))°" }
+                        Picker("默认眼位", selection: vrPreferences.eye) {
+                            ForEach(VREye.allCases) { Text($0.title).tag($0) }
+                        }
+                        if vrDefaults.display == .headset {
+                            ArcLabeledSlider("瞳距偏移", value: vrPreferences.ipdShift, in: -0.15...0.15)
+                            ArcLabeledSlider("镜片畸变", value: vrPreferences.distortionK1, in: 0...0.5)
+                            ArcLabeledSlider("边缘校正", value: vrPreferences.distortionK2, in: 0...0.5)
+                        }
+                    }.listRowBackground(ArcTheme.surfaceCard)
+                    if let profile = model.active?.profile,
+                       let libraries = model.catalogCache.shelf(.libraries, for: profile)?.value, !libraries.isEmpty {
+                        Section("每个媒体库的默认投影") {
+                            ForEach(libraries, id: \.id) { library in
+                                let key = AppModel.preferenceID(library.id)
+                                Picker(library.name, selection: Binding(get: { vrDefaults.libraryProjection[key] },
+                                                                      set: { vrPreferences.wrappedValue.libraryProjection[key] = $0 })) {
+                                    Text("自动识别").tag(nil as VRProjection?)
+                                    ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
+                                }
+                            }
+                        }.listRowBackground(ArcTheme.surfaceCard)
+                    }
+                }
+                .scrollContentBackground(.hidden).background(ArcPalette.background)
+                .navigationTitle("VR 默认设置")
+            } label: {
+                settingLabel("VR 默认设置", symbol: "viewfinder", tint: ArcTheme.vrTint, summary: vrDefaults.display.title)
+            }
+        }
+    }
+
+    private var subtitlesSection: some View {
+        Section("字幕与翻译") {
+            NavigationLink {
+                AITranslationSettingsView()
+            } label: {
+                settingLabel("AI 实时翻译", symbol: "waveform.badge.mic", tint: ArcTheme.accent,
+                             summary: translationSummary)
+            }
+            ArcLanguagePicker(title: "首选音轨语言", language: subtitlePreferences.preferredAudioLanguage,
+                              customPlaceholder: "音轨语言代码")
+            ArcLanguagePicker(title: "首选字幕语言", language: subtitlePreferences.preferredSubtitleLanguage,
+                              customPlaceholder: "字幕语言代码")
+            NavigationLink {
+                List {
+                    Section { SubtitleOptionsView(preferences: subtitlePreferences) }
+                        .listRowBackground(ArcTheme.surfaceCard)
+                }
+                .scrollContentBackground(.hidden).background(ArcPalette.background)
+                .navigationTitle("字幕样式")
+            } label: {
+                settingLabel("字幕样式", symbol: "captions.bubble", tint: ArcTheme.accent)
+            }
+        }
+    }
+
+    private var storageSection: some View {
+        Section("外观与存储") {
+            Picker("外观", selection: $appearance) {
+                ForEach(ArcAppearance.allCases) { Text($0.title).tag($0) }
+            }
+            LabeledContent("缩略图缓存", value: ByteCountFormatter.string(fromByteCount: Int64(cacheBytes), countStyle: .file)).monospacedDigit()
+            Picker("磁盘缓存上限", selection: $diskMiB) {
+                ForEach([128, 256, 512, 1024], id: \.self) { size in
+                    Text(size == 1024 ? "1 GB" : "\(size) MB").monospacedDigit().tag(size)
+                }
+            }
+            Button("清除缩略图缓存", systemImage: "photo") {
+                clearingCache = true
+                let operation = model.thumbnails.clear()
+                Task {
+                    cacheClearResult = await operation.value
+                    cacheBytes = await model.thumbnails.totalBytes()
+                    clearingCache = false
+                }
+            }
+            .disabled(clearingCache)
+        }
+    }
+
+    private var aboutSection: some View {
+        Section("关于") {
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+            HStack(spacing: 12) {
+                Image("BrandMark")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: ArcRadius.sm))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("ViewArc").font(.headline)
+                    Text("版本 \(version) · 构建 \(build)").font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .accessibilityElement(children: .combine)
+            NavigationLink {
+                DiagnosticsDetailView(diagnostic: model.latestPlaybackDiagnostic ?? "", notice: model.playbackReportIssue, canSave: true)
+            } label: {
+                settingLabel("本地播放诊断", symbol: "waveform.path.ecg", tint: ArcTheme.watched)
+            }
+            NavigationLink {
+                SavedDiagnosticsView()
+            } label: { settingLabel("已保存的诊断", symbol: "folder", tint: ArcTheme.accent) }
+            NavigationLink {
+                List {
+                    Group {
+                        Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
+                        Label("Jellyfin 凭据仅发送给已配置的服务器", systemImage: "server.rack")
+                        Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
+                    }.listRowBackground(ArcTheme.surfaceCard)
+                }
+                .scrollContentBackground(.hidden).background(ArcPalette.background)
+                .navigationTitle("隐私")
+            } label: {
+                settingLabel("隐私", symbol: "lock", tint: ArcTheme.warning)
+            }
+            if let commit = Bundle.main.object(forInfoDictionaryKey: "ViewArcGitCommit") as? String {
+                LabeledContent("Git 提交", value: commit).monospacedDigit().textSelection(.enabled)
+            }
+        }
+    }
+
     private func settingLabel(_ title: String, symbol: String, tint: Color, summary: String? = nil) -> some View {
         HStack(spacing: 10) {
             ArcSettingRowIcon(symbol: symbol, tint: tint)
-            Text(title)
+            Text(title).layoutPriority(1)
             if let summary {
                 Spacer(minLength: 6)
-                Text(summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.trailing)
             }
         }
     }
@@ -575,27 +645,45 @@ struct SettingsView: View {
     }
 }
 
-private struct PreferredLanguagePicker: View {
-    let title: String
-    @Binding var language: String
-    @State private var editingCode = false
-    private let codes = ["", "zh", "en", "ja", "ko", "fr", "de", "es", "ru"]
+@MainActor
+private struct AccountSelectionView: View {
+    let model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var pendingHTTP: AccountProfile?
+    @State private var toRemove: AccountProfile?
 
     var body: some View {
-        let selected: String? = editingCode || !codes.contains(language) ? nil : language
-        Picker(title, selection: Binding(get: { selected }, set: { value in
-            editingCode = value == nil
-            if let value { language = value }
-        })) {
-            ForEach(codes, id: \.self) { code in
-                Text(code.isEmpty ? "自动" : (Locale.current.localizedString(forLanguageCode: code) ?? code)).tag(Optional(code))
+        List {
+            ForEach(model.profiles.filter { $0.id != model.active?.profile.id }) { profile in
+                Button {
+                    if model.requiresHTTPConsent(for: profile.server) { pendingHTTP = profile }
+                    else { select(profile) }
+                } label: {
+                    AccountCardLabel(profile: profile, showsChevron: true)
+                }
+                .swipeActions {
+                    Button("移除", systemImage: "trash", role: .destructive) { toRemove = profile }
+                }
+                .listRowBackground(ArcTheme.surfaceCard)
             }
-            Text("自定义语言代码").tag(nil as String?)
         }
-        if selected == nil {
-            TextField("\(title)语言代码", text: $language)
-                .autocorrectionDisabled().textInputAutocapitalization(.never)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
+        .navigationTitle("切换账号")
+        .confirmUnencryptedHTTP($pendingHTTP) { profile in
+            model.allowHTTP(to: profile.server)
+            select(profile)
         }
+        .confirmationDialog("移除此账号？", isPresented: .init(
+            get: { toRemove != nil }, set: { if !$0 { toRemove = nil } }
+        ), titleVisibility: .visible, presenting: toRemove) { profile in
+            Button("移除", role: .destructive) { model.forget(profile) }
+        }
+    }
+
+    private func select(_ profile: AccountProfile) {
+        model.select(profile)
+        dismiss()
     }
 }
 

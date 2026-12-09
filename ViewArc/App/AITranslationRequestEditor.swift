@@ -42,7 +42,7 @@ struct AITranslationRequestEditor: View {
 
     var body: some View {
         Form {
-            Section {
+            Section("JSON") {
                 TextEditor(text: $draft)
                     .keyboardType(.asciiCapable)
                     .font(.system(.body, design: .monospaced))
@@ -51,21 +51,32 @@ struct AITranslationRequestEditor: View {
                     .frame(minHeight: 200)
                     .scrollContentBackground(.hidden)
                     .accessibilityLabel("请求参数 JSON")
-                if let issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
-            } footer: {
-                Text(fieldGuide)
+                if let issue {
+                    Label(issue, systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(ArcTheme.warning)
+                }
             }
             .listRowBackground(ArcTheme.surfaceCard)
             Section {
-                Button("导入请求 JSON", systemImage: "square.and.arrow.down") { showingImporter = true }
+                Button { showingImporter = true } label: {
+                    Label {
+                        Text("导入请求 JSON")
+                    } icon: {
+                        ArcSettingRowIcon(symbol: "square.and.arrow.down", tint: ArcTheme.accent)
+                    }
+                }
                 Button("填入示例") { replaceDraft(with: example) }
                 Button("恢复默认参数") { replaceDraft(with: "{}") }
+            } footer: {
+                Text(fieldGuide)
             }
             .listRowBackground(ArcTheme.surfaceCard)
         }
         .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("请求参数")
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) { Button("应用", action: save) }
         }

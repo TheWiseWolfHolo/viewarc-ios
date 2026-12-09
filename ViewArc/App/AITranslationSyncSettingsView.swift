@@ -1,14 +1,19 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct AITranslationSyncSettingsView<ProfileActions: View>: View {
-    @ViewBuilder let profileActions: () -> ProfileActions
+struct AITranslationSyncSettingsView: View {
+    let profileDidImport: () -> Void
+
     @State private var sync = AITranslationProfileSync.shared
     @State private var choosingFolder = false
     @State private var setup: Setup?
     @State private var confirming = false
     @State private var choice: Choice?
     @State private var folderIssue: String?
+    @State private var importingProfile = false
+    @State private var exportingProfile = false
+    @State private var exportedProfile: AITranslationProfileDocument?
+    @State private var profileStatus: String?
 
     private enum Setup: CaseIterable, Identifiable {
         case webDAV, s3
@@ -38,42 +43,14 @@ struct AITranslationSyncSettingsView<ProfileActions: View>: View {
     private var requiresChoice: Bool { !sync.hasSharedVersion || sync.needsResolution }
 
     var body: some View {
-        Section("配置与同步") {
-            profileActions()
-            if let destination = sync.destination {
-                LabeledContent("同步位置", value: displayName(destination))
-                if requiresChoice {
-                    Button(Choice.upload.title) { confirm(.upload) }.disabled(sync.hasPendingPreferences)
-                    Button(Choice.download.title) { confirm(.download) }.disabled(sync.hasPendingPreferences)
-                    Button(Choice.unlink.title, role: .destructive) { confirm(.unlink) }
-                } else {
-                    Toggle("前台自动同步", isOn: Binding(get: { sync.isAutomatic }, set: sync.setAutomatic))
-                    Button("立即同步") { Task { await sync.synchronize(.reconcile) } }.disabled(sync.hasPendingPreferences)
-                    Menu("管理同步") {
-                        Button(Choice.upload.title) { confirm(.upload) }.disabled(sync.hasPendingPreferences)
-                        Button(Choice.download.title) { confirm(.download) }.disabled(sync.hasPendingPreferences)
-                        Button(Choice.unlink.title, role: .destructive) { confirm(.unlink) }
-                    }
-                }
-                statusText
-            } else {
-                Button("关联 iCloud Drive 文件夹", systemImage: "icloud") {
-                    folderIssue = nil
-                    choosingFolder = true
-                }
-                Button("关联 WebDAV", systemImage: "server.rack") {
-                    folderIssue = nil
-                    setup = .webDAV
-                }
-                Button("关联 S3 兼容存储", systemImage: "externaldrive.connected.to.line.below") {
-                    folderIssue = nil
-                    setup = .s3
-                }
-                if case .error = sync.status { statusText }
-                if let folderIssue { Text(folderIssue).font(.footnote).foregroundStyle(ArcTheme.warning) }
-            }
-            if sync.busy { ProgressView().accessibilityLabel("正在同步配置") }
+        Form {
+            syncSection.listRowBackground(ArcTheme.surfaceCard)
+            Section("配置文件") { profileActions }
+                .listRowBackground(ArcTheme.surfaceCard)
         }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
+        .navigationTitle("同步与备份")
+        .navigationBarTitleDisplayMode(.inline)
         .disabled(sync.busy)
         .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
             switch result {
@@ -106,6 +83,113 @@ struct AITranslationSyncSettingsView<ProfileActions: View>: View {
             }
         } message: { action in
             Text(action.explanation)
+        }
+    }
+
+    private var syncSection: some View {
+        Section("同步") {
+            if let destination = sync.destination {
+                LabeledContent("同步位置", value: displayName(destination))
+                if requiresChoice {
+                    Button(Choice.upload.title) { confirm(.upload) }.disabled(sync.hasPendingPreferences)
+                    Button(Choice.download.title) { confirm(.download) }.disabled(sync.hasPendingPreferences)
+                    Button(Choice.unlink.title, role: .destructive) { confirm(.unlink) }
+                } else {
+                    Toggle("前台自动同步", isOn: Binding(get: { sync.isAutomatic }, set: sync.setAutomatic))
+                    Button("立即同步") { Task { await sync.synchronize(.reconcile) } }.disabled(sync.hasPendingPreferences)
+                    Menu("管理同步") {
+                        Button(Choice.upload.title) { confirm(.upload) }.disabled(sync.hasPendingPreferences)
+                        Button(Choice.download.title) { confirm(.download) }.disabled(sync.hasPendingPreferences)
+                        Button(Choice.unlink.title, role: .destructive) { confirm(.unlink) }
+                    }
+                }
+                statusText
+            } else {
+                Button {
+                    folderIssue = nil
+                    choosingFolder = true
+                } label: {
+                    actionLabel("关联 iCloud Drive 文件夹", symbol: "icloud")
+                }
+                Button {
+                    folderIssue = nil
+                    setup = .webDAV
+                } label: {
+                    actionLabel("关联 WebDAV", symbol: "server.rack")
+                }
+                Button {
+                    folderIssue = nil
+                    setup = .s3
+                } label: {
+                    actionLabel("关联 S3 兼容存储", symbol: "externaldrive.connected.to.line.below")
+                }
+                if case .error = sync.status { statusText }
+                if let folderIssue { Text(folderIssue).font(.footnote).foregroundStyle(ArcTheme.warning) }
+            }
+            if sync.busy { ProgressView().accessibilityLabel("正在同步配置") }
+        }
+    }
+
+    @ViewBuilder private var profileActions: some View {
+        Button { importingProfile = true } label: {
+            actionLabel("导入翻译配置", symbol: "square.and.arrow.down")
+        }
+        .disabled(sync.hasPendingPreferences)
+        .fileImporter(isPresented: $importingProfile, allowedContentTypes: [.json], onCompletion: importProfile)
+        Button(action: prepareExport) {
+            actionLabel("导出翻译配置", symbol: "square.and.arrow.up")
+        }
+        .fileExporter(isPresented: $exportingProfile, document: exportedProfile,
+                      contentType: .json, defaultFilename: "ViewArc-AI", onCompletion: finishExport)
+        if let profileStatus { Text(profileStatus).font(.footnote).foregroundStyle(.secondary) }
+    }
+
+    private func importProfile(_ result: Result<URL, any Error>) {
+        let starting = AITranslationPreferences.load()
+        Task {
+            do {
+                let url = try result.get()
+                let imported = try await Task.detached(priority: .userInitiated) {
+                    try AITranslationProfile.decode(AITranslationProfile.read(at: url))
+                }.value
+                guard !sync.hasPendingPreferences, AITranslationPreferences.load() == starting else {
+                    profileStatus = "本机配置已变化，请重新导入。"
+                    return
+                }
+                if try imported.save() { sync.preferencesDidChange() }
+                profileDidImport()
+                profileStatus = "已导入翻译配置。"
+            } catch {
+                if !AITranslationProfileDocument.wasCancelled(error) {
+                    profileStatus = translationErrorMessage(error)
+                }
+            }
+        }
+    }
+
+    private func prepareExport() {
+        do {
+            exportedProfile = AITranslationProfileDocument(data: try AITranslationProfile.encode(AITranslationPreferences.load()))
+            exportingProfile = true
+        } catch {
+            profileStatus = translationErrorMessage(error)
+        }
+    }
+
+    private func finishExport(_ result: Result<URL, any Error>) {
+        exportedProfile = nil
+        switch result {
+        case .success: profileStatus = "已导出翻译配置。"
+        case .failure(let error):
+            if !AITranslationProfileDocument.wasCancelled(error) { profileStatus = "无法导出翻译配置。" }
+        }
+    }
+
+    private func actionLabel(_ title: String, symbol: String) -> some View {
+        Label {
+            Text(title)
+        } icon: {
+            ArcSettingRowIcon(symbol: symbol, tint: ArcTheme.accent)
         }
     }
 
@@ -169,6 +253,8 @@ private struct AITranslationS3Setup: View {
         }
         .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("关联 S3 兼容存储")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .interactiveDismissDisabled(sync.busy)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -276,6 +362,8 @@ private struct AITranslationWebDAVSetup: View {
         }
         .scrollContentBackground(.hidden).background(ArcPalette.background)
         .navigationTitle("关联 WebDAV")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .interactiveDismissDisabled(sync.busy)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
