@@ -80,7 +80,7 @@ struct MediaDetailsView: View {
     private var heroHeight: CGFloat {
         ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact)
     }
-    private var externalLinks: [ExternalURL] {
+    private var externalLinks: [MediaExternalLink] {
         item.externalURLs.filter { $0.url?.hasPrefix("https://") == true }
     }
     private var partsItemID: String? {
