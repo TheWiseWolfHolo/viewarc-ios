@@ -20,6 +20,7 @@ struct ServerLoginView: View {
     @State private var discoveryIssue: String?
     @State private var discoveryTask: Task<Void, Never>?
     @State private var pendingHTTP: HTTPAction?
+    @State private var removingProfile: AccountProfile?
     @State private var operation: Task<Void, Never>?
     @FocusState private var focused: Field?
 
@@ -125,6 +126,19 @@ struct ServerLoginView: View {
                 model.select(profile)
             }
         }
+        .confirmationDialog(
+            "移除此账号？",
+            isPresented: Binding(get: { removingProfile != nil }, set: { if !$0 { removingProfile = nil } }),
+            titleVisibility: .visible,
+            presenting: removingProfile
+        ) { profile in
+            Button("移除账号", role: .destructive) {
+                model.forget(profile)
+                removingProfile = nil
+            }
+        } message: { profile in
+            Text("将从本机移除 \(profile.username)（\(profile.server.url.absoluteString)）及其登录凭据。")
+        }
         .toolbar {
             if !showAccounts {
                 ToolbarItem(placement: .cancellationAction) {
@@ -153,7 +167,7 @@ struct ServerLoginView: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
-                    Button("移除账号", systemImage: "trash", role: .destructive) { model.forget(profile) }
+                    Button("移除账号", systemImage: "trash", role: .destructive) { removingProfile = profile }
                 }
             }
         }

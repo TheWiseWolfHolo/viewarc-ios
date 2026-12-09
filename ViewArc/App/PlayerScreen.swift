@@ -273,6 +273,11 @@ struct PlayerScreen: View {
             .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
             .onChange(of: controller.duration) { _, _ in publishNowPlaying() }
             .onChange(of: queueItems) { _, items in upgradeQueue(with: items) }
+            .onChange(of: seekStep) { _, _ in configureRemoteControls() }
+            .onChange(of: options) { _, open in
+                if open { queue?.cancelAutoAdvance() }
+                else { scheduleAutoAdvance() }
+            }
             .onChange(of: controller.status) { _, _ in scheduleAutoAdvance() }
             .onChange(of: controller.canSeek) { _, canSeek in
                 if !canSeek { clearScrubbing() }
@@ -1052,7 +1057,7 @@ struct PlayerScreen: View {
     }
 
     private func scheduleAutoAdvance() {
-        guard controller.status == .ended, autoAdvance, !autoAdvanceCancelled, !switchingPresentation, scenePhase != .background,
+        guard controller.status == .ended, autoAdvance, !autoAdvanceCancelled, !options, !switchingPresentation, scenePhase != .background,
               let queue, queue.secondsRemaining == nil, !queue.isSwitching else { return }
         queue.scheduleAutoAdvance(partDelay: partDelay) { await transition(to: .item($0, automatic: true)) }
     }
@@ -1190,7 +1195,8 @@ struct PlayerScreen: View {
             if target != controller.isPlaying { togglePlayback() }
         }, toggle: togglePlayback, seek: seek, skip: skip,
         previous: queue?.items.isEmpty == false ? { if let previous = queue?.previous { openQueueItem(previous) } } : nil,
-        next: queue?.items.isEmpty == false ? { if let next = queue?.next { openQueueItem(next) } } : nil))
+        next: queue?.items.isEmpty == false ? { if let next = queue?.next { openQueueItem(next) } } : nil),
+        skipInterval: Double(seekStep))
         publishNowPlaying()
     }
 

@@ -115,7 +115,7 @@ struct MediaDetailsView: View {
 
                     if item.isPlayable || source != nil {
                         playbackActions
-                        if preparingPlayback { ProgressView("正在准备播放").font(.subheadline) }
+                        if preparingPlayback || waitingForAutoplay { ProgressView("正在准备播放").font(.subheadline) }
                         if let compatibilityAttempt {
                             ViewThatFits(in: .horizontal) {
                                 HStack(spacing: 8) { compatibilityButtons(compatibilityAttempt) }

@@ -30,7 +30,7 @@ struct SeriesDetailView: View {
     private var playbackTarget: MediaItem? {
         if let nextUp, !model.userData.value(.watched, item: nextUp, account: account) { return nextUp }
         guard !loadingNextUp else { return nil }
-        return episodes.first { !model.userData.value(.watched, item: $0, account: account) }
+        return episodes.first { !model.userData.value(.watched, item: $0, account: account) } ?? episodes.first
     }
 
     var body: some View {
@@ -102,9 +102,9 @@ struct SeriesDetailView: View {
             guard let update = model.playbackUpdates, update.isConfirmed, update.accountID == account.profile.id,
                   update.contains(item.id) || nextUp.map({ update.contains($0.id) }) == true
                     || episodes.contains(where: { update.contains($0.id) }) else { return }
-            async let episodes: Void = loadEpisodes(seasonID)
+            async let reloadedEpisodes: Void = loadEpisodes(seasonID)
             async let next: Void = loadNextUp()
-            _ = await (episodes, next)
+            _ = await (reloadedEpisodes, next)
         }
         .refreshable {
             async let detail: Void = loadDetail(force: true)
