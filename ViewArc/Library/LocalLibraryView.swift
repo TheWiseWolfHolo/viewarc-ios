@@ -275,7 +275,7 @@ private struct LocalPlayerHost: View {
             var input = playback.input
             if let position = request.position { input.resumeSeconds = position }
             presentation = PlayerPresentation(
-                title: video.name, mediaKey: video.id, formatKey: video.id, input: input,
+                title: video.name, mediaKey: video.id, formatKey: playback.formatKey, input: input,
                 attempt: PlaybackAttempt(sourceID: playback.source.id, audioIndex: nil, subtitleIndex: nil,
                                          position: input.resumeSeconds, mode: .directPlay),
                 item: playback.item, queueItems: [], partContext: nil, mediaSources: [playback.source]

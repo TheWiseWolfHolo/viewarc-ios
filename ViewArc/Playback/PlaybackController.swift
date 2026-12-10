@@ -403,8 +403,10 @@ final class PlaybackController {
             let active: PlaybackEngineSelection.Engine = if isExternalPlayback { .mpv }
                 else if directMetalPlayback != nil { .directMetal } else { .avPlayer }
             let tracks = currentTrackSelection()
-            let preferred = PlaybackEngineSelection.engine(for: input.route, settings: vrSettings,
+            var preferred = PlaybackEngineSelection.engine(for: input.route, settings: vrSettings,
                                                            subtitles: subtitles.preferences, tracks: tracks)
+            // 原生播放器在这个文件上失败过，改投影时不再切回去。
+            if preferred == .avPlayer, switchedFromNative { preferred = .mpv }
             guard preferred != active else { return }
             let playhead = sliderPosition
             preserveTrackSelection()
@@ -413,7 +415,6 @@ final class PlaybackController {
             stopDirectMetal()
             stopMPV()
             isExternalPlayback = false
-            switchedFromNative = false
             switch preferred {
             case .directMetal: startDirectMetal(at: playhead)
             case .mpv: startMPV(at: playhead)
