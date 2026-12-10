@@ -25,7 +25,7 @@ enum CatalogSearchMatching {
     static func pinyinTagValue(_ label: String) -> String? {
         let fields = pinyinTagFields(label)
         guard isPinyinPrefix(fields.first), fields.count == 2, !compact(String(fields[1])).isEmpty else { return nil }
-        return String(fields[1])
+        return String(fields[1].drop(while: isTagSeparator))
     }
 
     static func isPinyinTag(_ label: String) -> Bool {
@@ -38,7 +38,11 @@ enum CatalogSearchMatching {
     }
 
     private static func pinyinTagFields(_ label: String) -> [Substring] {
-        label.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || ":：_-=＝|｜.·[]【】".contains($0) })
+        label.split(maxSplits: 1, whereSeparator: isTagSeparator)
+    }
+
+    private static func isTagSeparator(_ character: Character) -> Bool {
+        character.isWhitespace || ":：_-=＝|｜.·[]【】".contains(character)
     }
 
     private static func isPinyinPrefix(_ prefix: Substring?) -> Bool {

@@ -102,7 +102,7 @@ struct CastShelf: View {
                     }
                     .scrollTargetLayout()
                 }
-                .scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden).scrollClipDisabled()
             }
         }
     }

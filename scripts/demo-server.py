@@ -20,35 +20,34 @@ SAMPLE: Path | None = None
 
 
 def png(width: int, height: int, seed: int) -> bytes:
-    """渐变天空、一轮圆月和两道山脊，让不同条目一眼能分开。"""
+    """渐变天空、一轮圆月和两道山脊，让不同条目一眼能分开。按列整段写入，几毫秒一张。"""
     hue = (seed * 0.137) % 1.0
     top = colorsys.hls_to_rgb(hue, 0.20, 0.55)
     bottom = colorsys.hls_to_rgb((hue + 0.12) % 1.0, 0.58, 0.60)
-    ridge = colorsys.hls_to_rgb((hue + 0.55) % 1.0, 0.14, 0.35)
-    front = colorsys.hls_to_rgb((hue + 0.55) % 1.0, 0.08, 0.30)
-    cx, cy, radius = width * (0.25 + (seed % 5) * 0.12), height * 0.30, min(width, height) * 0.11
-    rows = bytearray()
+    ridges = ((0.68, 0.09, seed, colorsys.hls_to_rgb((hue + 0.55) % 1.0, 0.14, 0.35)),
+              (0.80, 0.07, seed * 2.3, colorsys.hls_to_rgb((hue + 0.55) % 1.0, 0.08, 0.30)))
+    stride = width * 3 + 1
+    pixels = bytearray()
     for y in range(height):
         t = y / max(1, height - 1)
-        sky = bytes(int(255 * (a + (b - a) * t)) for a, b in zip(top, bottom))
-        row = bytearray(sky * width)
-        if abs(y - cy) <= radius:
-            half = math.sqrt(radius * radius - (y - cy) ** 2)
-            for x in range(max(0, int(cx - half)), min(width, int(cx + half))):
-                row[x * 3:x * 3 + 3] = b"\xfa\xf2\xdc"
-        for base, swing, phase, color in ((0.68, 0.09, seed, ridge), (0.80, 0.07, seed * 2.3, front)):
-            pixel = bytes(int(255 * c) for c in color)
-            for x in range(width):
-                line = height * (base + swing * math.sin(x / width * 7 + phase) * math.cos(x / width * 3 + phase))
-                if y >= line:
-                    row[x * 3:x * 3 + 3] = pixel
-        rows += b"\x00" + row
+        pixels += b"\x00" + bytes(int(255 * (a + (b - a) * t)) for a, b in zip(top, bottom)) * width
+    cx, cy, radius = width * (0.25 + (seed % 5) * 0.12), height * 0.30, min(width, height) * 0.11
+    for y in range(max(0, int(cy - radius)), min(height, int(cy + radius) + 1)):
+        half = math.sqrt(max(0.0, radius * radius - (y - cy) ** 2))
+        left, right = max(0, int(cx - half)), min(width, int(cx + half))
+        pixels[y * stride + 1 + left * 3:y * stride + 1 + right * 3] = b"\xfa\xf2\xdc" * max(0, right - left)
+    for base, swing, phase, color in ridges:
+        for x in range(width):
+            line = int(height * (base + swing * math.sin(x / width * 7 + phase) * math.cos(x / width * 3 + phase)))
+            line = min(height, max(0, line))
+            for channel, value in enumerate(color):
+                pixels[line * stride + 1 + x * 3 + channel::stride] = bytes([int(255 * value)]) * (height - line)
 
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(pixels), 1)) + chunk(b"IEND", b"")
 
 
 @lru_cache(maxsize=256)

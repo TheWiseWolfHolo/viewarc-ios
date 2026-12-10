@@ -109,8 +109,14 @@ final class PlayerPictureInPicture: NSObject, AVPictureInPictureControllerDelega
                 self.onPossibleChanged?(self.isPossible)
             }
         }
-        onPossibleChanged?(isPossible)
-        if wasActive { onActiveChanged?(false) }
+        // 这里会在 SwiftUI 更新或拆除视图的过程中被调用，同步改状态会触发独占访问崩溃。
+        let possibleChanged = onPossibleChanged
+        let activeChanged = onActiveChanged
+        let possible = isPossible
+        Task { @MainActor in
+            possibleChanged?(possible)
+            if wasActive { activeChanged?(false) }
+        }
     }
 
     func toggle() {

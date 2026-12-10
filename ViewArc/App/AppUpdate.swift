@@ -334,9 +334,8 @@ struct UpdateSettingsRows: View {
                 .font(.subheadline.weight(.semibold)).foregroundStyle(ArcTheme.accent).monospacedDigit()
         } else if case .failed(let message) = updater.check {
             Text(message).font(.footnote).foregroundStyle(ArcTheme.warning).multilineTextAlignment(.trailing)
-        } else {
-            Text(updater.check == .current ? "已是最新" : updater.installedText)
-                .font(.subheadline).foregroundStyle(ArcTheme.textSecondary).monospacedDigit()
+        } else if updater.check == .current {
+            Text("已是最新").font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
         }
     }
 }

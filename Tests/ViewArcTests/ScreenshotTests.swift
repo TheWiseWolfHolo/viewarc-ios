@@ -11,6 +11,7 @@ final class ScreenshotTests: XCTestCase {
     private static let server = "http://127.0.0.1:8096"
     private var output = URL(fileURLWithPath: "/")
     private var window: UIWindow?
+    private var extra: UIWindow?
     private var prefix = ""
 
     func testCaptureScreens() async throws {
@@ -23,26 +24,27 @@ final class ScreenshotTests: XCTestCase {
         UserDefaults.standard.set(false, forKey: AppUpdater.automaticKey)
 
         let server = try ServerAddress(Self.server)
-        let model = AppModel()
+        let videos = try await writeSampleVideos()
+        // 直接驱动测试宿主里正在运行的应用，页签和场景状态都按真实生命周期走。
+        for _ in 0..<100 where ViewArcApp.debugModel == nil { try await pause(0.1) }
+        let model = try XCTUnwrap(ViewArcApp.debugModel)
         for profile in model.profiles { model.forget(profile) }
         model.allowHTTP(to: server)
-        let videos = try await writeSampleVideos()
-
-        try show(AppRoot(model: model))
+        let windows = try scene().windows
+        window = try XCTUnwrap(windows.first(where: \.isKeyWindow))
         try await capture("01-login")
 
         let account = try await model.client.authenticate(server: server, username: "demo", password: "demo")
         try model.finishLogin(account)
-        try await capture("02-home", settle: 5)
+        try await capture("02-home", settle: 6)
 
         model.requestedTab = "libraries"
-        try await capture("03-libraries")
+        try await capture("03-libraries", settle: 4)
         model.open(try await item("lib-movies"))
         try await capture("04-library-grid", settle: 4)
 
         for (name, id) in [("05-movie", "m1"), ("06-series", "show1"), ("07-vr-movie", "v1")] {
-            model.requestedTab = "home"
-            try await pause(0.3)
+            // 重选当前页签会回到根页面。
             model.requestedTab = "home"
             try await pause(0.8)
             model.open(try await item(id))
@@ -65,39 +67,46 @@ final class ScreenshotTests: XCTestCase {
         model.openSearch(.keyword("山"))
         try await capture("11-search", settle: 4)
 
-        model.requestedTab = "settings"
-        try await capture("12-settings")
-        scrollToBottom()
-        try await capture("12-settings-lower")
-
-        try show(NavigationStack { ServerLoginView(model: model) })
-        try await capture("13-add-server")
-
-        try show(NavigationStack { LocalLibraryView(model: model) })
-        try await capture("14-local", settle: 4)
-
-        try show(AppRoot(model: model))
+        model.requestedTab = "home"
         try await pause(1)
+        model.updates.announcement = try XCTUnwrap(AppRelease(githubJSON: Self.release, repository: "demo/viewarc"))
+        try await capture("12-update")
+        model.updates.announcement = nil
+        try await pause(1.5)
+
         if let url = videos.first, let video = await model.local.video(opening: url) {
             model.openedVideo = LocalPlayRequest(video: video)
-            try await capture("15-player", settle: 3)
+            try await capture("13-player", settle: 3)
             model.openedVideo = nil
             try await pause(2)
         }
 
-        try show(AppRoot(model: model))
-        try await pause(1)
-        model.updates.announcement = try XCTUnwrap(AppRelease(githubJSON: Self.release, repository: "demo/viewarc"))
-        try await capture("16-update")
+        // iPhone 上设置是一张弹出页，放在最后，避免挡住后面的画面。
+        model.requestedTab = "settings"
+        try await capture("14-settings")
+        scrollToBottom()
+        try await capture("14-settings-lower")
+
+        let appWindow = try XCTUnwrap(window)
+        try show(NavigationStack { ServerLoginView(model: model) })
+        try await capture("15-add-server")
+        try show(NavigationStack { LocalLibraryView(model: model) })
+        try await capture("16-local", settle: 4)
         window?.isHidden = true
+        appWindow.makeKeyAndVisible()
     }
 
+    private func scene() throws -> UIWindowScene {
+        try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    }
+
+    /// 单独渲染一个页面，盖在应用窗口之上。
     private func show(_ view: some View) throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        window?.isHidden = true
-        let next = UIWindow(windowScene: scene)
-        next.rootViewController = UIHostingController(rootView: AnyView(view.tint(ArcPalette.accent)))
+        if let extra { extra.isHidden = true }
+        let next = UIWindow(windowScene: try scene())
+        next.rootViewController = UIHostingController(rootView: AnyView(view.tint(ArcPalette.accent).preferredColorScheme(.dark)))
         next.makeKeyAndVisible()
+        extra = next
         window = next
     }
 
@@ -167,7 +176,13 @@ final class ScreenshotTests: XCTestCase {
             let frame = try XCTUnwrap(buffer)
             CVPixelBufferLockBaseAddress(frame, [])
             if let base = CVPixelBufferGetBaseAddress(frame) {
-                memset(base, Int32(40 + second), CVPixelBufferGetBytesPerRow(frame) * height)
+                let stride = CVPixelBufferGetBytesPerRow(frame)
+                for row in 0..<height {
+                    // BGRA：自上而下由深蓝过渡到暖橙，缩略图和播放页能看出画面方向。
+                    var pixel: [UInt8] = [UInt8(150 - 110 * row / height), UInt8(50 + 90 * row / height),
+                                          UInt8(30 + 200 * row / height), 255]
+                    memset_pattern4(base + row * stride, &pixel, width * 4)
+                }
             }
             CVPixelBufferUnlockBaseAddress(frame, [])
             XCTAssertTrue(adaptor.append(frame, withPresentationTime: CMTime(value: Int64(second), timescale: 1)))

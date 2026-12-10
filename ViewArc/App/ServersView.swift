@@ -51,7 +51,9 @@ struct ServerLoginView: View {
 
                 VStack(alignment: .leading, spacing: 14) {
                     loginField("服务器地址") {
-                        TextField("https://media.example.com/jellyfin", text: $address)
+                        // 直接写网址会被当成链接渲染成蓝色，看起来像已经填好了。
+                        TextField("服务器地址", text: $address,
+                                  prompt: Text(verbatim: "https://media.example.com/jellyfin"))
                             .keyboardType(.URL).textContentType(.URL)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .focused($focused, equals: .address)

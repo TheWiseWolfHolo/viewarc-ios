@@ -165,7 +165,10 @@ final class PlaybackGeometryTests: XCTestCase {
             XCTAssertFalse(detection.unsupportedProjection, name)
             XCTAssertEqual(detection.settings.projection, projection, name)
         }
-        XCTAssertTrue(VRSettings.detected(name: "Undocumented dual fisheye").unsupportedProjection)
+        let dual = VRSettings.detected(name: "Undocumented dual fisheye")
+        XCTAssertEqual(dual.settings.projection, .fisheye180)
+        XCTAssertEqual(dual.settings.stereo, .sideBySide)
+        XCTAssertTrue(VRSettings.detected(name: "Fisheye video").unsupportedProjection)
     }
 
     func testInfersCompoundAngleTokensAndPreservesSwap() {

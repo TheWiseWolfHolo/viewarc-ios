@@ -68,7 +68,7 @@ struct SeriesDetailView: View {
                                 }
                             }
                         }
-                    }.scrollIndicators(.hidden)
+                    }.scrollIndicators(.hidden).scrollClipDisabled()
                 }
                 if loading, episodes.isEmpty { ArcSkeletonRows(count: 5, artworkWidth: 124, artworkRatio: 16 / 9) }
                 if let issue { LoadProblem(message: issue) { Task { await loadSeasons() } } }

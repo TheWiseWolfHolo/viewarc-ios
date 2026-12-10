@@ -249,7 +249,7 @@ struct FavoritesView: View {
                             ArcFilterPill(title: item.rawValue, selected: scope == item) { scope = item }
                         }
                     }
-                }.scrollIndicators(.hidden)
+                }.scrollIndicators(.hidden).scrollClipDisabled()
                 let visible = visible
                 if visible.isEmpty, !loading, offset == nil, issue == nil {
                     ContentUnavailableView("没有收藏", systemImage: "heart")
@@ -389,7 +389,7 @@ struct CatalogPeopleShelf: View {
                         }
                     }.scrollTargetLayout()
                 }
-                .scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden).scrollClipDisabled()
             }
         }
     }

@@ -9,12 +9,19 @@ import ViewArcCore
 struct ViewArcApp: App {
     @State private var model = AppModel()
     @UIApplicationDelegateAdaptor(ViewArcOrientationDelegate.self) private var orientationDelegate
+    #if DEBUG
+    /// 截图测试通过它驱动正在运行的这一份应用。
+    static private(set) weak var debugModel: AppModel?
+    #endif
 
     var body: some Scene {
         WindowGroup {
             AppRoot(model: model)
                 .tint(ArcPalette.accent)
                 .modifier(AITranslationSyncLifecycle())
+                #if DEBUG
+                .onAppear { Self.debugModel = model }
+                #endif
         }
         .commands {
             CommandGroup(after: .newItem) {
@@ -24,6 +31,9 @@ struct ViewArcApp: App {
                 Button("媒体库") { model.requestedTab = "libraries" }.keyboardShortcut("2")
                 Button("演员") { model.requestedTab = "people" }.keyboardShortcut("3")
                 Button("收藏") { model.requestedTab = "favorites" }.keyboardShortcut("4")
+            }
+            // ⌘, 归系统的「设置」菜单项，另加一项会让两个快捷键冲突。
+            CommandGroup(replacing: .appSettings) {
                 Button("设置") { model.requestedTab = "settings" }.keyboardShortcut(",")
             }
         }
@@ -81,10 +91,8 @@ struct PlaybackCatalogUpdate: Equatable {
 
 
 @MainActor
-struct AppRoot: View {
+private struct AppRoot: View {
     let model: AppModel
-    // 私有状态会让逐一成员构造器也变成私有，截图测试要从模块内构造它。
-    init(model: AppModel) { self.model = model }
     @AppStorage("appearance.viewarc") private var appearance = ArcAppearance.theater
     @SceneStorage("scene.viewarc.selectedTab") private var selectedTab = "home"
     @Environment(\.horizontalSizeClass) private var widthClass

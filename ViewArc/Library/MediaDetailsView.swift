@@ -281,7 +281,7 @@ struct MediaDetailsView: View {
             }
             .font(.subheadline.monospacedDigit()).lineLimit(1)
         }
-        .scrollIndicators(.hidden)
+        .scrollIndicators(.hidden).scrollClipDisabled()
     }
 
     @ViewBuilder private var technicalBadges: some View {
@@ -323,7 +323,7 @@ struct MediaDetailsView: View {
                             ArcFilterPill(title: studio) { model.openSearch(.studio(studio)) }
                         }
                     }
-                }.scrollIndicators(.hidden)
+                }.scrollIndicators(.hidden).scrollClipDisabled()
             }
         }
     }
@@ -416,7 +416,7 @@ struct MediaDetailsView: View {
                         .accessibilityLabel(entry.subtitle ?? entry.title)
                     }
                 }.scrollTargetLayout()
-            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden).scrollClipDisabled()
         }
     }
 
@@ -439,7 +439,7 @@ struct MediaDetailsView: View {
                         .buttonStyle(ArcCardPressStyle())
                     }
                 }.scrollTargetLayout()
-            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden).scrollClipDisabled()
         }
     }
 
@@ -485,7 +485,7 @@ struct MediaDetailsView: View {
                         }.buttonStyle(ArcCardPressStyle())
                     }
                 }.scrollTargetLayout()
-            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden)
+            }.scrollTargetBehavior(.viewAligned(limitBehavior: .never)).scrollIndicators(.hidden).scrollClipDisabled()
         }
     }
 
@@ -515,7 +515,7 @@ struct MediaDetailsView: View {
         if sources.count > 1 || source.audioStreams.count > 1 || !source.subtitleStreams.isEmpty {
             ScrollView(.horizontal) {
                 HStack(spacing: 8) { trackMenus(source, sources: sources) }
-            }.scrollIndicators(.hidden)
+            }.scrollIndicators(.hidden).scrollClipDisabled()
         }
     }
 
