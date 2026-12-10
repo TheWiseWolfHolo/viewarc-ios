@@ -126,6 +126,13 @@ private struct AppRoot: View {
             UpdateSheet(updater: model.updates, release: release)
         }
         .task { await model.updates.checkOnLaunch() }
+        .localPlayer(Binding(get: { model.openedVideo }, set: { model.openedVideo = $0 }), model: model)
+        .onOpenURL { url in
+            guard url.isFileURL, model.openedVideo == nil else { return }
+            Task {
+                if let video = await model.local.video(opening: url) { model.openedVideo = LocalPlayRequest(video: video) }
+            }
+        }
         .alert("账号", isPresented: .init(
             get: { model.accountIssue != nil },
             set: { if !$0 { model.accountIssue = nil } }
@@ -318,6 +325,8 @@ final class AppModel {
     let catalogCache = CatalogSnapshotCache()
     let userData = UserDataStore()
     let updates = AppUpdater()
+    let local = LocalLibrary()
+    var openedVideo: LocalPlayRequest?
     private let vault = AccountVault()
     private var blockedExternalMediaServerIDs: Set<String> = []
     private(set) var profiles: [AccountProfile] = []

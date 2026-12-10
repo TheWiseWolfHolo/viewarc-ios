@@ -151,7 +151,7 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
     private actor ReportLog {
         enum Event: Equatable { case started(Double, Int?), stopped(Double, Int?) }
         private(set) var events: [Event] = []
-        func record(_ event: PlaybackEvent) {
+        func record(_ event: ViewArc.PlaybackEvent) {
             switch event {
             case let .started(seconds, _, tracks): events.append(.started(seconds, tracks.subtitleStreamIndex))
             case let .stopped(seconds, tracks): events.append(.stopped(seconds, tracks.subtitleStreamIndex))

@@ -573,27 +573,27 @@ struct LibrariesView: View {
 
     var body: some View {
         let minWidth: CGFloat = regularWidth ? 240 : 168
-        Group {
-            if let libraries {
-                if libraries.isEmpty {
-                    ContentUnavailableView("没有媒体库", systemImage: "rectangle.stack")
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 12)], spacing: 12) {
+        let columns = [GridItem(.adaptive(minimum: minWidth), spacing: 12)]
+        ScrollView {
+            VStack(spacing: 16) {
+                localEntry
+                if let libraries {
+                    if libraries.isEmpty {
+                        ContentUnavailableView("没有媒体库", systemImage: "rectangle.stack")
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 12) {
                             ForEach(libraries, id: \.id) { library in
                                 NavigationLink(value: library) {
                                     LibraryArtworkCard(model: model, account: account, library: library)
                                 }.buttonStyle(ArcCardPressStyle())
                             }
-                        }.padding(.horizontal, pageInset).padding(.vertical, 16)
+                        }
                         if let issue { Text(issue).font(.footnote).foregroundStyle(ArcTheme.warning) }
-                    }.refreshable { await load(force: true) }
-                }
-            } else if let issue {
-                LoadProblem(message: issue) { Task { await load(force: true) } }
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 12)], spacing: 12) {
+                    }
+                } else if let issue {
+                    LoadProblem(message: issue) { Task { await load(force: true) } }
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
                         ForEach(0..<4, id: \.self) { _ in
                             RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
                                 .fill(ArcTheme.surfaceCard)
@@ -601,10 +601,13 @@ struct LibrariesView: View {
                                 .modifier(ArcShimmerModifier())
                                 .clipShape(RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous))
                         }
-                    }.padding(.horizontal, pageInset).padding(.vertical, 16)
-                }.accessibilityElement(children: .ignore).accessibilityLabel("正在载入媒体库")
+                    }
+                    .accessibilityElement(children: .ignore).accessibilityLabel("正在载入媒体库")
+                }
             }
+            .padding(.horizontal, pageInset).padding(.vertical, 16)
         }
+        .refreshable { await load(force: true) }
         .background(ArcPalette.background)
         .navigationTitle("媒体库")
         .navigationDestination(item: $actorLibrary) { library in PeopleDirectoryView(model: model, account: account, initialLibrary: library) }
@@ -626,6 +629,28 @@ struct LibrariesView: View {
         }
         .task { await load() }
         .onChange(of: model.libraryRevision) { _, _ in Task { await load(force: true) } }
+    }
+
+    private var localEntry: some View {
+        NavigationLink {
+            LocalLibraryView(model: model)
+        } label: {
+            HStack(spacing: 12) {
+                ArcSettingRowIcon(symbol: "internaldrive", tint: ArcTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本机视频").font(.headline).foregroundStyle(ArcTheme.textPrimary)
+                    Text("播放这台设备上的影片与 VR 片源")
+                        .font(.footnote).foregroundStyle(ArcTheme.textSecondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                    .foregroundStyle(ArcTheme.textSecondary).accessibilityHidden(true)
+            }
+            .padding(14)
+            .background(ArcTheme.surfaceCard, in: RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ArcCardPressStyle())
     }
 
     private func load(force: Bool = false) async {

@@ -7,7 +7,8 @@ import ViewArcCore
 @MainActor
 struct PlayerScreen: View {
     let model: AppModel
-    let account: JellyfinAccount
+    /// 本机文件没有服务器账号：不拉章节分段与缩略预览，也没有连播和兼容转码。
+    let account: JellyfinAccount?
     let initialPresentation: PlayerPresentation
     let queueItems: [PlaybackQueueItem]
     let onRetry: (PlayerPresentation, Double, PlaybackTrackSelection) -> Void
@@ -500,7 +501,7 @@ struct PlayerScreen: View {
                     Menu {
                         Button(showingStats ? "隐藏实时统计" : "显示实时统计", systemImage: "waveform.path.ecg") { showingStats.toggle() }
                         Button("播放诊断", systemImage: "doc.text.magnifyingglass") { showingDiagnostics = true }
-                        if presentation.input.route.mode != .transcode {
+                        if account != nil, presentation.input.route.mode != .transcode {
                             Button("兼容播放选项", systemImage: "slider.horizontal.3") {
                                 onCompatibility(presentation, controller.position, controller.currentTrackSelection())
                                 dismiss()
@@ -791,9 +792,11 @@ struct PlayerScreen: View {
     private func nextUpCard(_ next: PlaybackQueueItem, seconds: Int) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                MediaArtwork(model: model, account: account, item: next.item, width: 240, ratio: 16 / 9,
-                             preferred: [.thumb, .backdrop, .primary])
-                    .frame(width: 72)
+                if let account {
+                    MediaArtwork(model: model, account: account, item: next.item, width: 240, ratio: 16 / 9,
+                                 preferred: [.thumb, .backdrop, .primary])
+                        .frame(width: 72)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text("即将播放 · \(seconds) 秒")
                         .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
@@ -833,7 +836,7 @@ struct PlayerScreen: View {
             }
             Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
             ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
-            if presentation.input.route.mode != .transcode {
+            if account != nil, presentation.input.route.mode != .transcode {
                 Button("返回查看兼容选项") {
                     onCompatibility(presentation, controller.position, controller.currentTrackSelection())
                     dismiss()
@@ -1077,7 +1080,7 @@ struct PlayerScreen: View {
     }
 
     private func transition(to action: QueueAction) async -> Bool {
-        guard !switchingPresentation, model.isCurrent(account) else { return false }
+        guard !switchingPresentation, let account, model.isCurrent(account) else { return false }
         switchingPresentation = true
         let operation = Task { await prepareTransition(to: action) }
         transitionTask = operation
@@ -1090,6 +1093,7 @@ struct PlayerScreen: View {
     }
 
     private func prepareTransition(to action: QueueAction) async -> Bool {
+        guard let account else { return false }
         let old = presentation
         let item: MediaItem
         let attempt: PlaybackAttempt
@@ -1219,6 +1223,7 @@ struct PlayerScreen: View {
         let itemID = presentation.item.id
         segments = []
         activeSegment = nil
+        guard let account else { return }
         do {
             let available = try await model.client.mediaSegments(for: account, itemID: itemID)
             if !Task.isCancelled, presentation.item.id == itemID {
@@ -1261,7 +1266,7 @@ struct PlayerScreen: View {
     }
 
     private func loadPreviewSheet(_ key: PreviewTileRequest?) async {
-        guard !Task.isCancelled, let key, key == previewRequest?.key, previewSheet?.key != key else { return }
+        guard !Task.isCancelled, let account, let key, key == previewRequest?.key, previewSheet?.key != key else { return }
         do {
             let data = try await model.client.trickplayTile(for: account, itemID: key.item, width: key.width,
                                                            index: key.index, mediaSourceID: key.source)

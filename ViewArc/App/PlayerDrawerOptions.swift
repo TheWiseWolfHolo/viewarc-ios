@@ -363,7 +363,7 @@ struct PlayerPlaybackOptions: View {
     let controller: PlaybackController
     let presentation: PlayerPresentation
     let model: AppModel
-    let account: JellyfinAccount
+    let account: JellyfinAccount?
     let queue: PlaybackQueue?
     let switchingPresentation: Bool
     let allowsAirPlay: Bool
@@ -415,8 +415,10 @@ struct PlayerPlaybackOptions: View {
                         Capsule().fill(queue.current?.id == entry.id ? ArcTheme.accent : .clear)
                             .frame(width: 3, height: 36)
                             .accessibilityHidden(true)
-                        MediaArtwork(model: model, account: account, item: entry.item, width: 240, ratio: 16 / 9,
-                                     preferred: [.thumb, .backdrop, .primary]).frame(width: 72)
+                        if let account {
+                            MediaArtwork(model: model, account: account, item: entry.item, width: 240, ratio: 16 / 9,
+                                         preferred: [.thumb, .backdrop, .primary]).frame(width: 72)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             if case .part = entry.kind {
                                 Text(entry.subtitle ?? entry.title).lineLimit(1)
@@ -441,8 +443,10 @@ struct PlayerPlaybackOptions: View {
                 let time = Double(chapter.startPositionTicks) / 1e7
                 Button { seek(time) } label: {
                     HStack {
-                        ChapterArtwork(model: model, account: account, itemID: presentation.item.id, index: index,
-                                       tag: chapter.imageTag, pointWidth: 72)
+                        if let account {
+                            ChapterArtwork(model: model, account: account, itemID: presentation.item.id, index: index,
+                                           tag: chapter.imageTag, pointWidth: 72)
+                        }
                         Text(chapter.name ?? "第 \(index + 1) 章")
                         Spacer()
                         Text(arcTime(time)).font(ArcTheme.timecode)

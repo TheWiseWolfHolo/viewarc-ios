@@ -108,6 +108,10 @@ struct ServerLoginView: View {
                         Button("使用 Quick Connect") { start(quick: true) }
                             .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    if showAccounts {
+                        NavigationLink("不登录，播放本机视频") { LocalLibraryView(model: model) }
+                            .font(.subheadline).frame(minHeight: 44)
+                    }
                 }
             }
             .frame(maxWidth: 450)
