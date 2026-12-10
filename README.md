@@ -86,5 +86,5 @@ python3 scripts/static-audit.py
 
 ## 第三方依赖与许可说明
 
+- ViewArc 自有源码采用 [MIT License](LICENSE) 开源。
 - 本项目通过 SwiftPM 链接固定版本 [`MPVKit` 1.0.0](https://github.com/mpvkit/MPVKit/releases/tag/1.0.0)（根许可证 LGPL-3.0，所选产品为 `MPVKit`，不含 GPL 产品）。具体提交哈希、校验和与分发合规要求见 [第三方组件与许可证记录](docs/THIRD-PARTY.md)。
-- 源码许可证将在确认后以仓库根目录 `LICENSE` 文件为准。
