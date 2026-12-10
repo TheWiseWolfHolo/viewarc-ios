@@ -21,7 +21,8 @@ while IFS=$'\t' read -r family simulator_id; do
     TEST_RUNNER_VIEWARC_SCREENSHOT_DIR="$PWD/build/screenshots" \
         xcodebuild "${project[@]}" -disableAutomaticPackageResolution -configuration Debug \
         -destination "platform=iOS Simulator,id=$simulator_id" -derivedDataPath "$PWD/build/DerivedData" \
-        -only-testing:ViewArcTests/ScreenshotTests -parallel-testing-enabled NO CODE_SIGN_IDENTITY=- test \
+        -only-testing:ViewArcTests/ScreenshotTests -parallel-testing-enabled NO \
+        -IDEBuildingContinueBuildingAfterErrors=YES CODE_SIGN_IDENTITY=- test \
         </dev/null || status=$?
 done <<< "$destinations"
 

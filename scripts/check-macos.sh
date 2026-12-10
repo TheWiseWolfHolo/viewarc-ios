@@ -49,7 +49,7 @@ test_simulator() {
     xcodebuild "${project[@]}" -disableAutomaticPackageResolution -configuration Debug \
         -destination "$destination" -derivedDataPath "$derived_data" \
         -resultBundlePath "$PWD/build/ViewArc-$label-$run_id.xcresult" \
-        -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+        -parallel-testing-enabled NO -IDEBuildingContinueBuildingAfterErrors=YES CODE_SIGNING_ALLOWED=NO test
 }
 
 if [[ -n "${VIEWARC_TEST_DESTINATION:-}" ]]; then
