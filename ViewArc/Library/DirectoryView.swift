@@ -75,7 +75,7 @@ struct DirectoryView: View {
             .navigationTitle(folder?.name ?? "全部媒体")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "搜索媒体")
-            .safeAreaInset(edge: .top, spacing: 0) { if folder != nil { filters } }
+            .safeAreaInset(edge: .top, spacing: 8) { if folder != nil { filters } }
             .navigationDestination(isPresented: $showingPeople) {
                 PeopleDirectoryView(model: model, account: account, initialLibrary: folder)
             }
@@ -203,9 +203,7 @@ struct DirectoryView: View {
             if !media.isEmpty { itemGrid(media, isFolder: false) }
             nextPage
         }
-        .contentMargins(.horizontal, pageInset)
-        .contentMargins(.top, 10, for: .scrollContent)
-        .safeAreaPadding(.bottom, 16)
+        .contentMargins(.horizontal, pageInset).safeAreaPadding(.bottom, 16)
         .refreshable { await reload(force: true) }
     }
 
