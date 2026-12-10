@@ -81,8 +81,10 @@ struct PlaybackCatalogUpdate: Equatable {
 
 
 @MainActor
-private struct AppRoot: View {
+struct AppRoot: View {
     let model: AppModel
+    // 私有状态会让逐一成员构造器也变成私有，截图测试要从模块内构造它。
+    init(model: AppModel) { self.model = model }
     @AppStorage("appearance.viewarc") private var appearance = ArcAppearance.theater
     @SceneStorage("scene.viewarc.selectedTab") private var selectedTab = "home"
     @Environment(\.horizontalSizeClass) private var widthClass

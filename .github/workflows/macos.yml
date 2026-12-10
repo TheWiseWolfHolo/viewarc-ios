@@ -13,6 +13,10 @@ on:
         description: Publish a GitHub Release with the unsigned IPA
         type: boolean
         default: false
+      screenshots:
+        description: Render UI screenshots on iPhone and iPad simulators
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -63,6 +67,30 @@ jobs:
         with:
           name: ViewArc-simulator-results
           path: build/ViewArc-*.xcresult
+          if-no-files-found: ignore
+
+  screenshots:
+    if: inputs.screenshots
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Cache resolved Swift packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build/SourcePackages
+          key: viewarc-sourcepackages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ViewArc.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+      - name: Render screenshots against the demo server
+        run: bash scripts/screenshots-macos.sh
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ViewArc-screenshots
+          path: build/screenshots
           if-no-files-found: ignore
 
   release:
