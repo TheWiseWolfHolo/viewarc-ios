@@ -209,7 +209,8 @@ private final class LocalPlaybackResumeStore: @unchecked Sendable {
 
     func open(_ key: String) -> (Session, Double?) {
         lock.withLock {
-            let session = sessions.object(forKey: key as NSString) ?? Session()
+            // 每次打开都换新会话，上一次播放迟到的停止上报不能再写进度。
+            let session = Session()
             sessions.setObject(session, forKey: key as NSString)
             return (session, storedSeconds(for: key))
         }

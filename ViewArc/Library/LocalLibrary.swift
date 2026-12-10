@@ -103,7 +103,11 @@ final class LocalLibrary {
         if let cached = thumbnails.object(forKey: key) { return cached }
         let access = access(video)
         defer { access.release() }
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: access.url))
+        // 和播放时一样，不跟随文件里指向别处的引用轨道。
+        let asset = AVURLAsset(url: access.url, options: [
+            AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue),
+        ])
+        let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 384, height: 384)
         guard let frame = try? await generator.image(at: CMTime(seconds: 8, preferredTimescale: 600)) else { return nil }

@@ -373,6 +373,8 @@ final class RoutesTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(release("v0.2-b12", asset: own)).version, installed)
         XCTAssertEqual(release("v0.3.0-b14", asset: own)?.package?.sha256, "ab")
         XCTAssertNil(release("v0.3.0-b14", asset: "https://example.com/app.ipa")?.package)
+        XCTAssertNil(release("v0.3.0-b14",
+                             asset: "https://github.com/Owner/app/releases/../../other/releases/download/v/app.ipa")?.package)
         XCTAssertNil(release("v0.3/..-b14", asset: own))
         XCTAssertNil(release("nightly", asset: own))
     }

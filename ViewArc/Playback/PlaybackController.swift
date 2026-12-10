@@ -405,8 +405,8 @@ final class PlaybackController {
             let tracks = currentTrackSelection()
             var preferred = PlaybackEngineSelection.engine(for: input.route, settings: vrSettings,
                                                            subtitles: subtitles.preferences, tracks: tracks)
-            // 原生播放器在这个文件上失败过，改投影时不再切回去。
-            if preferred == .avPlayer, switchedFromNative { preferred = .mpv }
+            // 原生引擎在这个文件上失败过，或导入的字幕正由 mpv 渲染，改投影时不再切回去。
+            if switchedFromNative || importedNativeSubtitle != nil { preferred = .mpv }
             guard preferred != active else { return }
             let playhead = sliderPosition
             preserveTrackSelection()
@@ -1048,6 +1048,8 @@ final class PlaybackController {
             automaticVRFormat.eyeSwap = snapshot.reversedStereo
             if manualVRFormat == nil { applyVRFormat(automaticVRFormat) }
         }
+        // 认出立体格式后本机文件可能当场换到原生引擎，旧引擎这次回调到此为止。
+        guard mpvPlayback === playback else { return }
         if becameReady { activatePlayback() }
         if becameReady || tracksChanged { synchronizeTranslationSource() }
         guard status != .failed else { return }
@@ -1141,6 +1143,13 @@ final class PlaybackController {
     }
 
     func skip(_ seconds: Double) { seek(to: sliderPosition + seconds) }
+
+    /// 播完后在原会话里重播。远端条目要换新的播放会话，由播放页走切换流程。
+    func replay(from seconds: Double) {
+        guard status == .ended else { return }
+        seek(to: seconds)
+        resume()
+    }
 
     func seek(to seconds: Double) {
         guard canSeek, seconds.isFinite else { return }

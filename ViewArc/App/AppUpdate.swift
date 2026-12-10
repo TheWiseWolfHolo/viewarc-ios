@@ -21,6 +21,8 @@ final class AppUpdater {
     /// 启动检查发现新版本时置位，由根视图弹出。
     var announcement: AppRelease?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    /// 取消后马上重下时，丢掉上一次下载迟到的进度。
+    @ObservationIgnored private var downloadAttempt = 0
 
     var installedText: String {
         "\(Self.info("CFBundleShortVersionString"))（\(Self.info("CFBundleVersion"))）"
@@ -48,6 +50,9 @@ final class AppUpdater {
             } else {
                 available = nil
                 check = .current
+                // 已经装上新版本，或者没有可装的版本，旧安装包不再留着。
+                cancelDownload()
+                UpdatePackage.clear()
             }
         } catch is CancellationError {
             check = .idle
@@ -65,10 +70,12 @@ final class AppUpdater {
     func startDownload(_ release: AppRelease) {
         guard downloadTask == nil, let package = release.package else { return }
         download = .running(0)
+        downloadAttempt += 1
+        let attempt = downloadAttempt
         downloadTask = Task {
             do {
                 let file = try await UpdatePackage.fetch(package, tag: release.tag) { [weak self] fraction in
-                    guard let self, case .running = self.download else { return }
+                    guard let self, attempt == self.downloadAttempt, case .running = self.download else { return }
                     self.download = .running(fraction)
                 }
                 try Task.checkCancellation()
@@ -114,12 +121,21 @@ final class AppUpdater {
 }
 
 private enum UpdatePackage {
+    private static func directory() throws -> URL {
+        try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("Updates", isDirectory: true)
+    }
+
+    static func clear() {
+        guard let folder = try? directory() else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
     /// 下载到缓存目录，按发布信息核对大小和 SHA-256。
     static func fetch(_ package: AppRelease.Package, tag: String,
                       progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
         let files = FileManager.default
-        let folder = try files.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("Updates", isDirectory: true)
+        let folder = try directory()
         let destination = folder.appendingPathComponent("ViewArc-\(tag).ipa")
         if files.fileExists(atPath: destination.path), (try? verify(destination, matches: package)) != nil {
             return destination
@@ -136,6 +152,12 @@ private enum UpdatePackage {
                         continuation.resume(throwing: error ?? AppUpdater.Issue(message: "下载失败，请重试。"))
                         return
                     }
+                    // 已取消的下载不能再往目标路径写，否则会撞上紧接着的重新下载。
+                    guard !holder.isCancelled else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    try? files.removeItem(at: destination)
                     continuation.resume(with: Result { try files.moveItem(at: location, to: destination) })
                 }
                 holder.observation = task.progress.observe(\.fractionCompleted) { value, _ in
@@ -179,6 +201,12 @@ private enum UpdatePackage {
         private var task: URLSessionDownloadTask?
         private var cancelled = false
         var observation: NSKeyValueObservation?
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
 
         func start(_ task: URLSessionDownloadTask) {
             lock.lock()

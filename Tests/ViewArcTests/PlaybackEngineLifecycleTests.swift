@@ -1,4 +1,5 @@
 import AVFAudio
+import AVFoundation
 import Foundation
 import SwiftUI
 import ViewArcCore
@@ -123,6 +124,67 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
         XCTAssertEqual(timeline.takeReady(at: 1, scheduledThrough: 0)?.time, 1.01)
         XCTAssertEqual(timeline.takeReady(at: 1, scheduledThrough: 0)?.time, 1.05)
         XCTAssertNil(timeline.takeReady(at: 1, scheduledThrough: 0))
+    }
+
+    @MainActor
+    func testFinishedLocalPlaybackReplaysInPlace() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeClip(to: url)
+
+        let source = MediaSourceInfo(localID: "clip", name: "Clip", container: "mp4", bitrate: nil, size: 1,
+                                     path: url.path, runtimeTicks: 20_000_000,
+                                     streams: [MediaStreamInfo(localIndex: 0, kind: "Video", codec: "h264")],
+                                     defaultAudioStreamIndex: nil, defaultSubtitleStreamIndex: nil)
+        let route = PlaybackRoute(localFileURL: url, source: source, audioStreamIndex: nil, subtitleStreamIndex: -1)
+        let log = ReportLog()
+        let playback = PlaybackController()
+        defer { playback.close() }
+        await playback.open(.init(route: route, authorization: nil, report: { await log.record($0) }))
+        try await wait { playback.status == .ended }
+
+        playback.replay(from: 0)
+        XCTAssertTrue(playback.isPlaying)
+        try await wait { playback.status == .ended }
+        try await wait { await log.events.count == 4 }
+        let starts = await log.events.map { event -> Bool in
+            if case .started = event { true } else { false }
+        }
+        XCTAssertEqual(starts, [true, false, true, false])
+    }
+
+    @MainActor
+    private func wait(_ condition: () async -> Bool) async throws {
+        for _ in 0..<400 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("Condition not met within 20 seconds")
+        throw CancellationError()
+    }
+
+    private func writeClip(to url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64,
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 64,
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<24 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(20)) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+            let image = try XCTUnwrap(buffer)
+            XCTAssertTrue(adaptor.append(image, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 12)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
     }
 
     @MainActor

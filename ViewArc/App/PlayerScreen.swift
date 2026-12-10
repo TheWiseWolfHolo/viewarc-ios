@@ -250,7 +250,7 @@ struct PlayerScreen: View {
                 else { scheduleAutoAdvance() }
             }
             .onChange(of: flatNative, initial: true) { _, flat in
-                controller.player.allowsExternalPlayback = flat
+                controller.player.allowsExternalPlayback = flat && account != nil
                 if !flat { pictureInPicture.attach(nil) }
             }
             .onChange(of: windowScene) { previous, scene in
@@ -874,7 +874,7 @@ struct PlayerScreen: View {
                     } playback: {
                         PlayerPlaybackOptions(
                             controller: controller, presentation: presentation, model: model, account: account,
-                            queue: queue, switchingPresentation: switchingPresentation, allowsAirPlay: flatNative,
+                            queue: queue, switchingPresentation: switchingPresentation, allowsAirPlay: flatNative && account != nil,
                             showingStats: $showingStats, switchVersion: switchVersion,
                             openQueueItem: { openQueueItem($0) }, seek: seek,
                             showDiagnostics: { showingDiagnostics = true }
@@ -910,9 +910,19 @@ struct PlayerScreen: View {
         return diagnostic + "\n分段 · " + part
     }
 
+    private func replay(from position: Double) {
+        if account == nil {
+            controller.replay(from: position)
+            publishNowPlaying(at: position)
+            setControls(true)
+        } else {
+            requestTransition(.replay(position))
+        }
+    }
+
     private func togglePlayback() {
         if controller.status == .ended {
-            requestTransition(.replay(0))
+            replay(from: 0)
         } else {
             controller.togglePlayback()
             setControls(true)
@@ -926,7 +936,7 @@ struct PlayerScreen: View {
     private func seek(to position: Double) {
         if controller.status == .ended {
             guard position < controller.duration else { return }
-            requestTransition(.replay(position))
+            replay(from: position)
         } else {
             controller.seek(to: position)
             publishNowPlaying(at: position)

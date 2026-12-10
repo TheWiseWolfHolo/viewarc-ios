@@ -72,6 +72,8 @@ public struct AppRelease: Identifiable, Equatable, Sendable {
 
         func belongs(_ url: URL) -> Bool {
             url.scheme == "https" && url.host?.lowercased() == "github.com"
+                && url.user == nil && url.password == nil && url.port == nil
+                && !url.pathComponents.contains("..")
                 && url.path.lowercased().hasPrefix("/\(repository.lowercased())/releases/")
         }
 
