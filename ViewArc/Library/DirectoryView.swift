@@ -203,7 +203,9 @@ struct DirectoryView: View {
             if !media.isEmpty { itemGrid(media, isFolder: false) }
             nextPage
         }
-        .contentMargins(.horizontal, pageInset).safeAreaPadding(.bottom, 16)
+        .contentMargins(.horizontal, pageInset)
+        .contentMargins(.top, 10, for: .scrollContent)
+        .safeAreaPadding(.bottom, 16)
         .refreshable { await reload(force: true) }
     }
 

@@ -477,9 +477,10 @@ struct SettingsView: View {
                     get: { model.allowsExternalMediaRedirects(for: server) },
                     set: { model.setAllowsExternalMediaRedirects($0, for: server) }
                 ))
-                Button("退出当前 Jellyfin 会话", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmLogout = true }
-                    .tint(ArcTheme.error)
-                    .disabled(signingOut)
+                Button(role: .destructive) { confirmLogout = true } label: {
+                    settingLabel("退出当前 Jellyfin 会话", symbol: "rectangle.portrait.and.arrow.right", tint: ArcTheme.error)
+                }
+                .disabled(signingOut)
             }
         }
     }
@@ -589,7 +590,7 @@ struct SettingsView: View {
                     Text(size == 1024 ? "1 GB" : "\(size) MB").monospacedDigit().tag(size)
                 }
             }
-            Button("清除缩略图缓存", systemImage: "photo") {
+            Button {
                 clearingCache = true
                 let operation = model.thumbnails.clear()
                 Task {
@@ -597,6 +598,8 @@ struct SettingsView: View {
                     cacheBytes = await model.thumbnails.totalBytes()
                     clearingCache = false
                 }
+            } label: {
+                settingLabel("清除缩略图缓存", symbol: "trash", tint: ArcTheme.accent)
             }
             .disabled(clearingCache)
         }

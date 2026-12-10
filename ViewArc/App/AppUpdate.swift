@@ -299,7 +299,7 @@ struct UpdateSheet: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 12)
-        .background(.bar)
+        .background(ArcPalette.background)
     }
 }
 
