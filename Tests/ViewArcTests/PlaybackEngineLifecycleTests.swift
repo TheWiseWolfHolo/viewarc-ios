@@ -30,6 +30,34 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
         XCTAssertFalse(canSwitch(upstreamFailed: true))
     }
 
+    func testLocalFilesUseNativeForSupportedFlatVideoAndDirectMetalForPanoramas() {
+        func engine(container: String = "mp4", codec: String = "h264", tag: String? = nil,
+                    panoramic: Bool = false, sidecarCodec: String? = nil) -> PlaybackEngineSelection.Engine {
+            let file = URL(fileURLWithPath: "/local/video.\(container)")
+            var streams = [MediaStreamInfo(localIndex: 0, kind: "Video", codec: codec, codecTag: tag)]
+            if let sidecarCodec {
+                streams.append(MediaStreamInfo(localIndex: 1, kind: "Subtitle", codec: sidecarCodec,
+                    isTextSubtitleStream: sidecarCodec != "sup", externalPath: "/local/video.\(sidecarCodec)"))
+            }
+            let source = MediaSourceInfo(localID: "local-video", name: "Video", container: container, bitrate: nil,
+                size: 1, path: file.path, runtimeTicks: nil, streams: streams,
+                defaultAudioStreamIndex: nil, defaultSubtitleStreamIndex: nil)
+            let route = PlaybackRoute(localFileURL: file, source: source, audioStreamIndex: nil,
+                                      subtitleStreamIndex: sidecarCodec == nil ? -1 : 1)
+            var settings = VRSettings()
+            if panoramic { settings.projection = .vr360 }
+            return PlaybackEngineSelection.engine(for: route, settings: settings, subtitles: .init())
+        }
+        XCTAssertEqual(engine(), .avPlayer)
+        XCTAssertEqual(engine(container: "mov", codec: "hevc", tag: "hvc1"), .avPlayer)
+        XCTAssertEqual(engine(codec: "hevc", tag: "hev1"), .mpv)
+        XCTAssertEqual(engine(codec: "hevc"), .mpv)
+        XCTAssertEqual(engine(container: "matroska"), .mpv)
+        XCTAssertEqual(engine(container: "matroska", panoramic: true), .directMetal)
+        XCTAssertEqual(engine(sidecarCodec: "srt"), .avPlayer)
+        XCTAssertEqual(engine(panoramic: true, sidecarCodec: "sup"), .mpv)
+    }
+
     @MainActor
     func testBackgroundAudioDisablesOnlyVideoAndForegroundRetainsSelectedRate() {
         let engine = MockPlaybackEngine()
@@ -154,7 +182,7 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
         func record(_ event: PlaybackEvent) {
             switch event {
             case let .started(seconds, _, tracks): events.append(.started(seconds, tracks.subtitleStreamIndex))
-            case let .stopped(seconds, tracks): events.append(.stopped(seconds, tracks.subtitleStreamIndex))
+            case let .stopped(seconds, tracks, _, _): events.append(.stopped(seconds, tracks.subtitleStreamIndex))
             case .progress: break
             }
         }

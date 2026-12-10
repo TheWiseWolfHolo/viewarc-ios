@@ -24,7 +24,8 @@ struct NativePlaybackTracks {
         let (audioGroup, legibleGroup) = await (audible, legible)
         let subtitleGroup = route.subtitleDelivery == .burned ? nil : legibleGroup
         async let indexedAudio = makeOptions(for: audioGroup, serverTracks: route.source.audioStreams, subtitles: false)
-        async let indexedSubtitles = makeOptions(for: subtitleGroup, serverTracks: route.source.subtitleStreams, subtitles: true)
+        let subtitleStreams = route.source.subtitleStreams.filter { !route.url.isFileURL || !$0.isExternal }
+        async let indexedSubtitles = makeOptions(for: subtitleGroup, serverTracks: subtitleStreams, subtitles: true)
         let (audio, subtitles) = await (indexedAudio, indexedSubtitles)
         return Self(audioGroup: audioGroup, subtitleGroup: subtitleGroup, audio: audio, subtitles: subtitles)
     }
@@ -67,7 +68,7 @@ struct NativePlaybackTracks {
         }
         if route.subtitleDelivery == .burned {
             notices.append("该字幕已由服务器烧录进画面。")
-        } else if let index = route.subtitleStreamIndex {
+        } else if let index = route.subtitleStreamIndex, !route.url.isFileURL || route.subtitleDelivery != .external {
             if index < 0, let subtitleGroup, subtitleGroup.allowsEmptySelection {
                 item.select(nil, in: subtitleGroup)
             } else if index < 0, subtitleGroup != nil {

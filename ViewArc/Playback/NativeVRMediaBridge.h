@@ -19,6 +19,8 @@ enum {
 typedef struct {
     double duration;
     double framesPerSecond;
+    int64_t bitRate;
+    const char * _Nullable container;
     int32_t videoIndex;
     int32_t audioIndex;
     int32_t width;
@@ -33,6 +35,14 @@ typedef struct {
 typedef struct {
     int32_t kind;
     bool text;
+    bool isDefault;
+    bool isForced;
+    bool hdr;
+    int32_t width;
+    int32_t height;
+    int32_t channels;
+    int64_t bitRate;
+    uint32_t codecTag;
     const char * _Nullable language;
     const char * _Nullable title;
     const char * _Nullable codec;
@@ -62,6 +72,11 @@ void VANativeVRInterrupt(VANativeVRSession * _Nonnull session, uint64_t serial);
 void VANativeVRBeginRead(VANativeVRSession * _Nonnull session, uint64_t serial);
 int32_t VANativeVROpen(VANativeVRSession * _Nonnull session, const char * _Nonnull loopbackURL,
                       int32_t preferredAudioIndex, VANativeVRMediaInfo * _Nonnull info);
+int32_t VANativeVROpenLocal(VANativeVRSession * _Nonnull session, const char * _Nonnull path,
+                           int32_t preferredAudioIndex, VANativeVRMediaInfo * _Nonnull info);
+// Metadata pointers belong to the session and must be copied before closing it.
+int32_t VANativeVRProbeLocal(VANativeVRSession * _Nonnull session, const char * _Nonnull path,
+                            VANativeVRMediaInfo * _Nonnull info);
 void VANativeVRClose(VANativeVRSession * _Nonnull session);
 int32_t VANativeVRTrackCount(const VANativeVRSession * _Nonnull session);
 VANativeVRTrackInfo VANativeVRTrack(const VANativeVRSession * _Nonnull session, int32_t index);

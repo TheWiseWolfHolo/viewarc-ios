@@ -6,13 +6,13 @@ enum PlaybackStatus: Equatable { case idle, loading, ready, buffering, ended, fa
 
 enum PlaybackEvent: Sendable {
     case started(seconds: Double, isPaused: Bool, tracks: PlaybackTrackSelection)
-    case progress(seconds: Double, isPaused: Bool, tracks: PlaybackTrackSelection)
-    case stopped(seconds: Double, tracks: PlaybackTrackSelection)
+    case progress(seconds: Double, isPaused: Bool, tracks: PlaybackTrackSelection, duration: Double? = nil)
+    case stopped(seconds: Double, tracks: PlaybackTrackSelection, duration: Double? = nil, completed: Bool = false)
 }
 
 struct PlaybackInput: Sendable {
     let route: PlaybackRoute
-    let authorization: PlaybackAuthorization
+    let authorization: PlaybackAuthorization?
     var resumeSeconds: Double = 0
     var settings: VRSettings = .init()
     var waitForRequestedNativeTracks = false

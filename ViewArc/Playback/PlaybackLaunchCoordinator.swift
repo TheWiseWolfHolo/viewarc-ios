@@ -167,8 +167,8 @@ extension AppModel {
         let tracks: PlaybackTrackSelection
         switch event {
         case .started(let position, let isPaused, let actual): (kind, seconds, paused, tracks) = (.start, position, isPaused, actual)
-        case .progress(let position, let isPaused, let actual): (kind, seconds, paused, tracks) = (.progress, position, isPaused, actual)
-        case .stopped(let position, let actual): (kind, seconds, paused, tracks) = (.stop, position, true, actual)
+        case .progress(let position, let isPaused, let actual, _): (kind, seconds, paused, tracks) = (.progress, position, isPaused, actual)
+        case .stopped(let position, let actual, _, _): (kind, seconds, paused, tracks) = (.stop, position, true, actual)
         }
         let ticks = PlaybackAttempt.ticks(seconds)
         if kind == .stop, updateLocalProgress { refreshAfterPlayback(account: account, itemID: itemID, parentID: parentID, positionTicks: ticks) }

@@ -2,6 +2,21 @@ import CoreVideo
 import Foundation
 import QuartzCore
 
+extension VANativeVRMediaInfo {
+    var embeddedVRFormat: EmbeddedVRVideoFormat {
+        let projection: EmbeddedVRVideoFormat.Projection?
+        switch self.projection {
+        case 1: projection = .vr180
+        case 2: projection = .vr360
+        case 3: projection = .fisheye
+        case -1: projection = .unsupported
+        default: projection = nil
+        }
+        let stereo: VRStereoLayout? = self.stereo == 1 ? .sideBySide : self.stereo == 2 ? .topBottom : nil
+        return EmbeddedVRVideoFormat(projection: projection, stereo: stereo)
+    }
+}
+
 struct NativeVRTrack: Sendable {
     let index: Int32
     let kind: Int32
@@ -265,14 +280,19 @@ final class NativeVRWorker: @unchecked Sendable {
     private func demux(_ url: URL, clock: NativeVRAudioClock) {
         let first = condition.withLock { requested }
         var info = VANativeVRMediaInfo()
-        let code = url.absoluteString.withCString { VANativeVROpen(session, $0, first.audioIndex, &info) }
+        let code: Int32
+        if url.isFileURL {
+            code = url.path.withCString { VANativeVROpenLocal(session, $0, first.audioIndex, &info) }
+        } else {
+            code = url.absoluteString.withCString { VANativeVROpen(session, $0, first.audioIndex, &info) }
+        }
         if code < 0 {
             failOpening(code)
             return
         }
         let tracks = (0..<VANativeVRTrackCount(session)).compactMap { index -> NativeVRTrack? in
             let track = VANativeVRTrack(session, index)
-            guard track.kind >= 0 else { return nil }
+            guard track.kind == VA_NATIVE_VR_AUDIO || track.kind == VA_NATIVE_VR_SUBTITLE else { return nil }
             let codec = track.codec.flatMap { String(validatingCString: $0) }
             let title = [track.title.flatMap { String(validatingCString: $0) },
                          track.language.flatMap { String(validatingCString: $0) }, codec]
