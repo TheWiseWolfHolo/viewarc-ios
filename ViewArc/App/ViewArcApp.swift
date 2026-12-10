@@ -122,6 +122,10 @@ private struct AppRoot: View {
         .sheet(item: loginRequest) { profile in
             NavigationStack { ServerLoginView(model: model, preset: profile) }
         }
+        .sheet(item: Binding(get: { model.updates.announcement }, set: { model.updates.announcement = $0 })) { release in
+            UpdateSheet(updater: model.updates, release: release)
+        }
+        .task { await model.updates.checkOnLaunch() }
         .alert("账号", isPresented: .init(
             get: { model.accountIssue != nil },
             set: { if !$0 { model.accountIssue = nil } }
@@ -185,6 +189,7 @@ private struct AppRoot: View {
                 Tab("设置", systemImage: "gearshape", value: "settings") {
                     stack("settings", account: account) { SettingsView(model: model) { showingLogin = true } }
                 }
+                .badge(model.updates.available == nil ? 0 : 1)
                 if !libraryTabs.isEmpty {
                     TabSection("我的媒体库") {
                         ForEach(libraryTabs, id: \.id) { library in
@@ -312,6 +317,7 @@ final class AppModel {
     let thumbnails = ThumbnailStore()
     let catalogCache = CatalogSnapshotCache()
     let userData = UserDataStore()
+    let updates = AppUpdater()
     private let vault = AccountVault()
     private var blockedExternalMediaServerIDs: Set<String> = []
     private(set) var profiles: [AccountProfile] = []

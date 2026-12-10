@@ -612,6 +612,7 @@ struct SettingsView: View {
                 }
             }
             .accessibilityElement(children: .combine)
+            UpdateSettingsRows(updater: model.updates)
             NavigationLink {
                 DiagnosticsDetailView(diagnostic: model.latestPlaybackDiagnostic ?? "", notice: model.playbackReportIssue, canSave: true)
             } label: {
@@ -626,12 +627,18 @@ struct SettingsView: View {
                         Label("服务器账号保存在本机钥匙串中", systemImage: "lock")
                         Label("Jellyfin 凭据仅发送给已配置的服务器", systemImage: "server.rack")
                         Label("诊断仅在本机生成，可手动分享", systemImage: "doc.text")
+                        Label("检查更新只读取 GitHub 公开的发布信息", systemImage: "arrow.down.circle")
                     }.listRowBackground(ArcTheme.surfaceCard)
                 }
                 .scrollContentBackground(.hidden).background(ArcPalette.background)
                 .navigationTitle("隐私")
             } label: {
                 settingLabel("隐私", symbol: "lock", tint: ArcTheme.warning)
+            }
+            NavigationLink {
+                LicensesView()
+            } label: {
+                settingLabel("开源许可", symbol: "doc.plaintext", tint: ArcTheme.watched)
             }
             if let commit = Bundle.main.object(forInfoDictionaryKey: "ViewArcGitCommit") as? String {
                 LabeledContent("Git 提交", value: commit).monospacedDigit().textSelection(.enabled)
@@ -698,6 +705,31 @@ private struct AccountSelectionView: View {
     private func select(_ profile: AccountProfile) {
         model.select(profile)
         dismiss()
+    }
+}
+
+private struct LicensesView: View {
+    var body: some View {
+        List {
+            Section("ViewArc") {
+                Text("MIT License").foregroundStyle(ArcTheme.textSecondary)
+                link("源代码与构建脚本", "https://github.com/\(AppUpdater.repository)")
+            }
+            .listRowBackground(ArcTheme.surfaceCard)
+            Section("播放组件") {
+                Text("MPVKit（libmpv、FFmpeg 及其依赖），LGPL-3.0")
+                link("MPVKit 源代码", "https://github.com/mpvkit/MPVKit/tree/1.0.0")
+                link("组件清单与替换方式",
+                     "https://github.com/\(AppUpdater.repository)/blob/main/docs/THIRD-PARTY.md")
+            }
+            .listRowBackground(ArcTheme.surfaceCard)
+        }
+        .scrollContentBackground(.hidden).background(ArcPalette.background)
+        .navigationTitle("开源许可")
+    }
+
+    @ViewBuilder private func link(_ title: String, _ address: String) -> some View {
+        if let url = URL(string: address) { Link(title, destination: url) }
     }
 }
 

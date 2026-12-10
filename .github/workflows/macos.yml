@@ -1,10 +1,16 @@
 name: Xcode unsigned build and tests
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - LICENSE
   workflow_dispatch:
     inputs:
-      run_tests:
-        description: Run the portable tests and one iOS simulator
+      release:
+        description: Publish a GitHub Release with the unsigned IPA
         type: boolean
         default: false
 
@@ -17,13 +23,14 @@ concurrency:
 
 jobs:
   portable-tests:
-    if: inputs.run_tests
     runs-on: ubuntu-latest
     steps:
       - name: Check out sources
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Run the static audit
+        run: python3 scripts/static-audit.py
       - name: Run Swift package tests
         run: swift test --package-path Packages/ViewArcCore
 
@@ -49,12 +56,40 @@ jobs:
           path: build/ViewArc-*-unsigned.ipa
           if-no-files-found: error
       - name: Run Swift package tests and iOS simulator tests
-        if: inputs.run_tests
         run: bash scripts/check-macos.sh
       - name: Upload simulator results
-        if: always() && inputs.run_tests
+        if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ViewArc-simulator-results
           path: build/ViewArc-*.xcresult
           if-no-files-found: ignore
+
+  release:
+    if: inputs.release && github.ref == 'refs/heads/main'
+    needs: [portable-tests, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Publish the tested IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          setting() { sed -n "s/^$1 = //p" Config/App.xcconfig; }
+          version="$(setting MARKETING_VERSION)"
+          build="$(setting CURRENT_PROJECT_VERSION)"
+          awk -v head="## $version（$build）" '$0 == head {found=1; next} found && /^## / {exit} found' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md has no section for $version（$build）" >&2
+            exit 1
+          fi
+          gh run download "$GITHUB_RUN_ID" --name ViewArc-unsigned --dir package
+          gh release create "v$version-b$build" package/*.ipa --target "$GITHUB_SHA" \
+            --title "ViewArc $version（$build）" --notes-file notes.md

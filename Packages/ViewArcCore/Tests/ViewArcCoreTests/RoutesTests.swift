@@ -357,6 +357,26 @@ final class RoutesTests: XCTestCase {
         }
     }
 
+    func testReleaseOrderingAndAssetValidation() throws {
+        let repository = "Owner/app"
+        let installed = try XCTUnwrap(AppVersion(marketing: "0.2.0", build: "12"))
+        func release(_ tag: String, asset: String) -> AppRelease? {
+            AppRelease(githubJSON: Data("""
+                {"tag_name":"\(tag)","body":"notes","html_url":"https://github.com/Owner/app/releases/tag/\(tag)",
+                 "assets":[{"name":"app.ipa","browser_download_url":"\(asset)","size":10,"digest":"sha256:AB"}]}
+                """.utf8), repository: repository)
+        }
+        let own = "https://github.com/Owner/app/releases/download/v/app.ipa"
+
+        XCTAssertGreaterThan(try XCTUnwrap(release("v0.10-b1", asset: own)).version, installed)
+        XCTAssertGreaterThan(try XCTUnwrap(release("v0.2-b13", asset: own)).version, installed)
+        XCTAssertEqual(try XCTUnwrap(release("v0.2-b12", asset: own)).version, installed)
+        XCTAssertEqual(release("v0.3.0-b14", asset: own)?.package?.sha256, "ab")
+        XCTAssertNil(release("v0.3.0-b14", asset: "https://example.com/app.ipa")?.package)
+        XCTAssertNil(release("v0.3/..-b14", asset: own))
+        XCTAssertNil(release("nightly", asset: own))
+    }
+
     private func info(_ sources: String) throws -> PlaybackInfo {
         try JSONDecoder().decode(PlaybackInfo.self, from: Data("{\"PlaySessionId\":\"sample\",\"MediaSources\":[\(sources)]}".utf8))
     }

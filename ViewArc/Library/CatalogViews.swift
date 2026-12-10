@@ -142,9 +142,15 @@ struct HomeView: View {
         HStack {
             serverMenu
             Spacer()
-            ArcGlassCircleButton(title: "设置", symbol: "gearshape", size: 36,
-                                 foreground: heroItems.isEmpty ? ArcTheme.textPrimary : .white) {
+            ArcGlassCircleButton(title: model.updates.available == nil ? "设置" : "设置，有新版本", symbol: "gearshape",
+                                 size: 36, foreground: heroItems.isEmpty ? ArcTheme.textPrimary : .white) {
                 model.requestedTab = "settings"
+            }
+            .overlay(alignment: .topTrailing) {
+                if model.updates.available != nil {
+                    Circle().fill(ArcTheme.accent).frame(width: 9, height: 9)
+                        .padding(5).allowsHitTesting(false).accessibilityHidden(true)
+                }
             }
         }
         .padding(.horizontal, pageInset)
