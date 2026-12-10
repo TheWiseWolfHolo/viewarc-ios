@@ -43,4 +43,34 @@ swift test --package-path Packages/ViewArcCore
 
 ## GitHub Actions 的 macOS 工作流
 
-`.github/workflows/macos.yml` 中的 **Xcode unsigned build and tests** 可在 Actions 手动启动。默认运行 macOS 设备版无签名打包并上传 `ViewArc-unsigned` 产物。主动勾选 `run_tests` 时会追加 Linux SwiftPM 测试与 macOS 模拟器测试。工作流仅使用只读仓库权限（`contents: read`），不依赖外部签名密钥或证书。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
+`.github/workflows/macos.yml`（**Xcode unsigned build and tests**）在推送到 `main` 时自动运行，只改 Markdown、`docs/` 或 `LICENSE` 的提交除外。它跑 Linux 上的静态检查与 SwiftPM 测试，在 macOS 上打无签名 IPA（产物名 `ViewArc-unsigned`），再跑模拟器测试和设备版编译。手动运行时有两个开关：
+
+| 开关 | 作用 |
+| --- | --- |
+| `release` | 仅限 `main`。测试和打包都通过后，创建 GitHub Release 并附上 IPA |
+| `screenshots` | 在 iPhone 与 iPad 模拟器上渲染界面截图，产物名 `ViewArc-screenshots` |
+
+工作流默认只读仓库权限，只有发布任务申请 `contents: write`。它不使用任何签名证书或密钥。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
+
+## 发布新版本
+
+1. 改 `Config/App.xcconfig` 里的 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION`，构建号只增不减。
+2. 在 `CHANGELOG.md` 顶部加一节，标题必须是 `## 版本号（构建号）`，括号用全角。
+3. 提交并推送到 `main`，确认工作流通过。
+4. 手动运行工作流并勾选 `release`。
+
+```bash
+gh workflow run macos.yml --ref main -f release=true
+```
+
+Release 的标签是 `v<版本号>-b<构建号>`。应用内的检查更新读取最新一个 Release，按版本号和构建号比较，下载其中的 IPA 并核对 GitHub 给出的 SHA-256，所以标签格式和附件后缀不能改。
+
+## 界面截图
+
+`scripts/screenshots-macos.sh` 启动 `scripts/demo-server.py`（只监听回环地址的假 Jellyfin 服务器，片目和封面都是虚构的），再运行 `Tests/ViewArcTests/ScreenshotTests.swift`，把页面渲染到 `build/screenshots`。平时跑测试时这个用例会跳过。
+
+```bash
+bash scripts/screenshots-macos.sh
+```
+
+截图不含系统状态栏，视频画面本身可能是黑的，用来看布局和文字。
