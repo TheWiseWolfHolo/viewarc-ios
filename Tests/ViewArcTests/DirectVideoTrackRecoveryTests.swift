@@ -13,7 +13,14 @@ final class DirectVideoTrackRecoveryTests: XCTestCase {
     func testDisabledLocalVideoCanBeEnabledAndDecodedWithoutNetwork() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
         defer { try? FileManager.default.removeItem(at: url) }
-        try await writeFixture(to: url)
+        // 刚启动的模拟器偶尔让第一次写样本失败（AVAssetWriter 报无法移除输出文件）。只重写样本，下面的断言不变。
+        do {
+            try await writeFixture(to: url)
+        } catch {
+            print("Fixture writing failed once, writing again: \(error)")
+            try? FileManager.default.removeItem(at: url)
+            try await writeFixture(to: url)
+        }
 
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .video)
