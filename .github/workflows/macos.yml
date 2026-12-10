@@ -119,5 +119,15 @@ jobs:
             exit 1
           fi
           gh run download "$GITHUB_RUN_ID" --name ViewArc-unsigned --dir package
-          gh release create "v$version-b$build" package/*.ipa --target "$GITHUB_SHA" \
+          tag="v$version-b$build"
+          ipa="$(echo package/*.ipa)"
+          name="$(basename "$ipa")"
+          releases="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+          # The app reads this manifest instead of the rate-limited REST API.
+          jq -n --arg tag "$tag" --rawfile body notes.md --arg page "$releases/tag/$tag" \
+            --arg name "$name" --arg url "$releases/download/$tag/$name" \
+            --argjson size "$(stat -c %s "$ipa")" --arg digest "sha256:$(sha256sum "$ipa" | cut -d ' ' -f 1)" \
+            '{tag_name: $tag, body: $body, html_url: $page,
+              assets: [{name: $name, browser_download_url: $url, size: $size, digest: $digest}]}' > latest.json
+          gh release create "$tag" "$ipa" latest.json --target "$GITHUB_SHA" \
             --title "ViewArc $version（$build）" --notes-file notes.md

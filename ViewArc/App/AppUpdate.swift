@@ -93,10 +93,11 @@ final class AppUpdater {
         Bundle.main.object(forInfoDictionaryKey: key) as? String ?? ""
     }
 
+    /// 读发布时附带的 `latest.json`（字段与 GitHub 发布接口一致）。
+    /// 走下载链接，不占匿名 API 每个出口 IP 每小时 60 次的额度。
     private static func latestRelease() async throws -> AppRelease? {
-        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else { return nil }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let url = URL(string: "https://github.com/\(repository)/releases/latest/download/latest.json") else { return nil }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         let (data, response) = try await URLSession.shared.data(for: request)
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200:
@@ -106,8 +107,6 @@ final class AppUpdater {
             return release
         case 404:
             return nil
-        case 403, 429:
-            throw Issue(message: "GitHub 暂时限制了访问，请过一会儿再试。")
         default:
             throw Issue(message: "GitHub 返回了异常状态，请稍后重试。")
         }
@@ -258,9 +257,13 @@ struct UpdateSheet: View {
         }
     }
 
+    /// 只渲染行内语法，所以列表符号先换成圆点。
     private var notes: AttributedString {
+        let text = release.notes.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.hasPrefix("- ") ? "• " + $0.dropFirst(2) : String($0) }
+            .joined(separator: "\n")
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: release.notes, options: options)) ?? AttributedString(release.notes)
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 
     @ViewBuilder private var actions: some View {
@@ -316,7 +319,13 @@ struct UpdateSettingsRows: View {
         } label: {
             HStack(spacing: 10) {
                 ArcSettingRowIcon(symbol: "arrow.down.circle", tint: ArcTheme.accent)
-                Text("检查更新").foregroundStyle(ArcTheme.textPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("检查更新").foregroundStyle(ArcTheme.textPrimary)
+                    if updater.available == nil, case .failed(let message) = updater.check {
+                        Text(message).font(.footnote).foregroundStyle(ArcTheme.warning)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
                 Spacer(minLength: 6)
                 status
             }
@@ -332,8 +341,6 @@ struct UpdateSettingsRows: View {
         } else if let release = updater.available {
             Text("可更新到 \(release.versionText)")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(ArcTheme.accent).monospacedDigit()
-        } else if case .failed(let message) = updater.check {
-            Text(message).font(.footnote).foregroundStyle(ArcTheme.warning).multilineTextAlignment(.trailing)
         } else if updater.check == .current {
             Text("已是最新").font(.subheadline).foregroundStyle(ArcTheme.textSecondary)
         }

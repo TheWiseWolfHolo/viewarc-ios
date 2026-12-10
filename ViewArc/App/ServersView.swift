@@ -478,6 +478,7 @@ struct SettingsView: View {
                     set: { model.setAllowsExternalMediaRedirects($0, for: server) }
                 ))
                 Button("退出当前 Jellyfin 会话", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmLogout = true }
+                    .tint(ArcTheme.error)
                     .disabled(signingOut)
             }
         }

@@ -637,11 +637,7 @@ struct LibrariesView: View {
         } label: {
             HStack(spacing: 12) {
                 ArcSettingRowIcon(symbol: "internaldrive", tint: ArcTheme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("本机视频").font(.headline).foregroundStyle(ArcTheme.textPrimary)
-                    Text("播放这台设备上的影片与 VR 片源")
-                        .font(.footnote).foregroundStyle(ArcTheme.textSecondary)
-                }
+                Text("本机视频").font(.headline).foregroundStyle(ArcTheme.textPrimary)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
                     .foregroundStyle(ArcTheme.textSecondary).accessibilityHidden(true)

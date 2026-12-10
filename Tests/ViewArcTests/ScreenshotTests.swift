@@ -65,7 +65,7 @@ final class ScreenshotTests: XCTestCase {
             try await capture(name, settle: 4)
         }
         model.openSearch(.keyword("山"))
-        try await capture("11-search", settle: 4)
+        try await capture("11-search", settle: 8)
 
         model.requestedTab = "home"
         try await pause(1)
@@ -76,7 +76,7 @@ final class ScreenshotTests: XCTestCase {
 
         if let url = videos.first, let video = await model.local.video(opening: url) {
             model.openedVideo = LocalPlayRequest(video: video)
-            try await capture("13-player", settle: 3)
+            try await capture("13-player", settle: 6)
             model.openedVideo = nil
             try await pause(2)
         }

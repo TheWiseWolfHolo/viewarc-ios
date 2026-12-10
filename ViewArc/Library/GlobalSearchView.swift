@@ -85,7 +85,7 @@ struct GlobalSearchView: View {
         .padding(.horizontal, ArcLayout.pageInset(regularWidth: regularWidth))
         .padding(.top, 6)
         .padding(.bottom, scope != .people ? 4 : 8)
-        .background(.ultraThinMaterial)
+        .background(ArcPalette.background.opacity(0.92))
         .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
     }
 

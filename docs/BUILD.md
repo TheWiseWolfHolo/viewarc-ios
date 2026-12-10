@@ -47,7 +47,7 @@ swift test --package-path Packages/ViewArcCore
 
 | 开关 | 作用 |
 | --- | --- |
-| `release` | 仅限 `main`。测试和打包都通过后，创建 GitHub Release 并附上 IPA |
+| `release` | 仅限 `main`。测试和打包都通过后，创建 GitHub Release 并附上 IPA 与 `latest.json` |
 | `screenshots` | 在 iPhone 与 iPad 模拟器上渲染界面截图，产物名 `ViewArc-screenshots` |
 
 工作流默认只读仓库权限，只有发布任务申请 `contents: write`。它不使用任何签名证书或密钥。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
@@ -63,7 +63,7 @@ swift test --package-path Packages/ViewArcCore
 gh workflow run macos.yml --ref main -f release=true
 ```
 
-Release 的标签是 `v<版本号>-b<构建号>`。应用内的检查更新读取最新一个 Release，按版本号和构建号比较，下载其中的 IPA 并核对 GitHub 给出的 SHA-256，所以标签格式和附件后缀不能改。
+Release 的标签是 `v<版本号>-b<构建号>`。应用内的检查更新读取最新 Release 附带的 `latest.json`（标签、说明、IPA 地址、大小和 SHA-256，由发布任务生成），按版本号和构建号比较后下载并校验。手工建的 Release 没有这个文件，应用看不到它。
 
 ## 界面截图
 

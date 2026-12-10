@@ -155,7 +155,7 @@ struct DirectoryView: View {
         }
         .contentMargins(.horizontal, pageInset, for: .scrollContent)
         .scrollIndicators(.hidden)
-        .background(.ultraThinMaterial)
+        .background(ArcPalette.background.opacity(0.92))
         .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
     }
 
