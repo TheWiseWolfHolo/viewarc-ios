@@ -62,20 +62,24 @@ enum PlaybackEngineSuspension: Equatable {
 enum PlaybackEngineSelection {
     enum Engine: Equatable { case avPlayer, directMetal, mpv }
 
-    static func engine(for route: PlaybackRoute, settings: VRSettings, subtitles: SubtitlePreferences) -> Engine {
+    static func engine(for route: PlaybackRoute, settings: VRSettings, subtitles: SubtitlePreferences,
+                       tracks: PlaybackTrackSelection? = nil) -> Engine {
         guard route.mode == .directPlay else { return .avPlayer }
         let source = route.source
-        let audioIndex = route.audioStreamIndex ?? source.defaultAudioStreamIndex
+        let local = route.url.isFileURL
+        let audioIndex = tracks?.audioStreamIndex ?? route.audioStreamIndex ?? source.defaultAudioStreamIndex
         let audio = source.audioStreams.first(where: { $0.index == audioIndex }) ?? source.audioStreams.first
-        let subtitleIndex = route.subtitleStreamIndex ?? source.defaultSubtitleStreamIndex
+        let subtitleIndex = tracks?.subtitleStreamIndex ?? route.subtitleStreamIndex ?? source.defaultSubtitleStreamIndex
         let subtitle = source.subtitleStreams.first(where: { $0.index == subtitleIndex })
         if let subtitle, !subtitle.isTextSubtitleStream || subtitles.usesNativePresentation(codec: subtitle.codec, headset: settings.display == .headset) {
             return .mpv
         }
         if let video = source.videoStream,
+           !local || video.codec?.lowercased() != "hevc" || video.codecTag?.lowercased() == "hvc1",
            supportsNativeDirect(container: source.container, videoCodec: video.codec, videoTag: video.codecTag,
                                audioCodec: audio.map { $0.codec ?? "" }, requiresSubtitleRendering: false,
                                projectionEnabled: settings.usesMetal) { return .avPlayer }
+        if local { return settings.usesMetal ? .directMetal : .mpv }
         return source.videoStream == nil && !settings.usesMetal ? .mpv : .directMetal
     }
 

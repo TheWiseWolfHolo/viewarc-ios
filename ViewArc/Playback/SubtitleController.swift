@@ -170,13 +170,13 @@ final class SubtitleController {
         return ([language, codec] + (stream.isForced ? ["强制"] : []) + (stream.isExternal ? ["外挂"] : [])).joined(separator: " · ")
     }
 
-    static func preferredIndex(language: String, streams: [MediaStreamInfo]) -> Int? {
+    nonisolated static func preferredIndex(language: String, streams: [MediaStreamInfo]) -> Int? {
         guard let code = languageCode(language) else { return nil }
         let matches = streams.filter { $0.language.flatMap(languageCode) == code }
         return (matches.first(where: \.isDefault) ?? matches.first)?.index
     }
 
-    private static func languageCode(_ value: String) -> String? {
+    nonisolated private static func languageCode(_ value: String) -> String? {
         guard let code = value.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0 == "-" || $0 == "_" }).first?.lowercased() else { return nil }
         switch code {

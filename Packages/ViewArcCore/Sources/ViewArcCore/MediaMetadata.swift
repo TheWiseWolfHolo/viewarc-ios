@@ -150,6 +150,25 @@ public struct MediaImages: Decodable, Hashable, Sendable {
     }
 }
 
+extension MediaMetadata {
+    init(localSource: MediaSourceInfo) {
+        let video = localSource.videoStream
+        self.init(collectionType: nil, originalTitle: nil, taglines: nil, premiereDate: nil,
+                  birthDate: nil, birthPlace: nil, productionLocations: nil, width: video?.width, height: video?.height,
+                  hasSubtitles: !localSource.subtitleStreams.isEmpty, dateCreated: nil, officialRating: nil,
+                  communityRating: nil, criticRating: nil, partCount: nil, childCount: nil, recursiveItemCount: nil,
+                  localTrailerCount: nil, specialFeatureCount: nil, seriesID: nil, seasonID: nil, indexNumber: nil,
+                  parentIndexNumber: nil, genres: nil, genreItems: nil, studios: nil, people: nil, chapters: nil,
+                  trickplay: nil, externalURLs: nil)
+    }
+}
+
+extension MediaImages {
+    static let empty = Self(imageTags: nil, backdropImageTags: nil, parentBackdropItemID: nil,
+                            parentBackdropImageTags: nil, parentThumbItemID: nil, parentThumbImageTag: nil,
+                            parentLogoItemID: nil, parentLogoImageTag: nil, blurHashes: nil)
+}
+
 public extension MediaItem {
     var collectionType: String? { details.collectionType }
     var originalTitle: String? { details.originalTitle }

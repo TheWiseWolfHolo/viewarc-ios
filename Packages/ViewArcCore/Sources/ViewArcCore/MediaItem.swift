@@ -24,6 +24,36 @@ public struct MediaItem: Decodable, Identifiable, Hashable, Sendable {
     public let artwork: MediaImages
     public let userData: UserItemData?
 
+    public init(localSource source: MediaSourceInfo, name: String, positionTicks: Int64?) {
+        id = source.id
+        self.name = name
+        parentID = nil
+        overview = nil
+        productionYear = nil
+        runtimeTicks = source.runtimeTicks
+        video3DFormat = source.video3DFormat
+        tags = nil
+        let video = source.videoStream
+        if let width = video?.width, let height = video?.height, height > 0 {
+            primaryImageAspectRatio = Double(width) / Double(height)
+        } else {
+            primaryImageAspectRatio = nil
+        }
+        subtitle = nil
+        kind = "Video"
+        isFolder = false
+        isPlayable = true
+        isFavorite = false
+        isPlayed = false
+        self.positionTicks = positionTicks
+        hasPrimaryImage = false
+        primaryImageTag = nil
+        mediaSources = [source]
+        details = MediaMetadata(localSource: source)
+        artwork = .empty
+        userData = nil
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", parentID = "ParentId", overview = "Overview"
         case productionYear = "ProductionYear", runtimeTicks = "RunTimeTicks", video3DFormat = "Video3DFormat", tags = "Tags"

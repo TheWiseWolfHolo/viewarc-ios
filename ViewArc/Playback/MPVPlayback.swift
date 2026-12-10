@@ -268,6 +268,9 @@ final class MPVPlayback {
                 ("embeddedfonts", "yes"), ("sub-font", "PingFang SC"), ("volume-max", "250")
             ]
             for (name, value) in options { try Self.check(mpv_set_option_string(handle, name, value)) }
+            if localURL.isFileURL {
+                try Self.check(mpv_set_option_string(handle, "demuxer-lavf-o", "protocol_whitelist=file"))
+            }
             if projectionEnabled {
                 try Self.check(shaderOptionMap.withMap(projection, planeMode: false) {
                     mpv_set_option(handle, "glsl-shader-opts", MPV_FORMAT_NODE, $0)
@@ -285,7 +288,7 @@ final class MPVPlayback {
             client.destroy()
             throw error
         }
-        let result = command(["loadfile", localURL.absoluteString], reply: 1)
+        let result = command(["loadfile", localURL.isFileURL ? localURL.path : localURL.absoluteString], reply: 1)
         if result < 0 {
             close()
             throw Failure(code: result)

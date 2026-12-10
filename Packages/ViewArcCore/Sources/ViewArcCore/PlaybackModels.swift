@@ -49,6 +49,29 @@ public struct MediaSourceInfo: Decodable, Identifiable, Hashable, Sendable, Cust
         return mediaPath?.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init)
     }
 
+    public init(localID: String, name: String, container: String, bitrate: Int?, size: Int64, path: String,
+                runtimeTicks: Int64?, streams: [MediaStreamInfo], defaultAudioStreamIndex: Int?,
+                defaultSubtitleStreamIndex: Int?) {
+        id = localID
+        self.name = name
+        self.container = container
+        self.bitrate = bitrate
+        self.size = size
+        self.path = path
+        self.runtimeTicks = runtimeTicks
+        video3DFormat = nil
+        mediaStreams = streams
+        self.defaultAudioStreamIndex = defaultAudioStreamIndex
+        self.defaultSubtitleStreamIndex = defaultSubtitleStreamIndex
+        supportsDirectPlay = true
+        supportsDirectStream = false
+        supportsTranscoding = false
+        requiresOpening = false
+        isRemote = false
+        videoType = nil
+        transcodingURL = nil
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", container = "Container", bitrate = "Bitrate", runtimeTicks = "RunTimeTicks"
         case size = "Size", path = "Path"
@@ -121,6 +144,44 @@ public struct MediaStreamInfo: Decodable, Identifiable, Hashable, Sendable, Cust
     let delivery: PlaybackSubtitleDelivery?
 
     public var id: Int { index }
+
+    public init(localIndex: Int, kind: String, codec: String?, title: String? = nil, language: String? = nil,
+                width: Int? = nil, height: Int? = nil, bitRate: Int? = nil, channels: Int? = nil,
+                codecTag: String? = nil, averageFrameRate: Double? = nil, videoRangeType: String? = nil,
+                isDefault: Bool = false, isForced: Bool = false, isTextSubtitleStream: Bool = false,
+                externalPath: String? = nil) {
+        index = localIndex
+        self.kind = kind
+        self.codec = codec
+        self.title = title
+        displayTitle = title
+        self.language = language
+        self.width = width
+        self.height = height
+        self.bitRate = bitRate
+        bitDepth = nil
+        videoRange = nil
+        self.videoRangeType = videoRangeType
+        video3DFormat = nil
+        isExternal = externalPath != nil
+        self.isDefault = isDefault
+        self.isForced = isForced
+        self.isTextSubtitleStream = isTextSubtitleStream
+        delivery = kind == "Subtitle" ? (isExternal ? .external : .embedded) : nil
+        deliveryURL = nil
+        supportsExternalStream = isExternal
+        path = externalPath
+        displayLanguage = nil
+        self.averageFrameRate = averageFrameRate
+        realFrameRate = nil
+        self.channels = channels
+        channelLayout = nil
+        profile = nil
+        self.codecTag = codecTag
+        colorSpace = nil
+        colorTransfer = nil
+        colorPrimaries = nil
+    }
 
     private enum CodingKeys: String, CodingKey {
         case index = "Index", kind = "Type", codec = "Codec", title = "Title", displayTitle = "DisplayTitle", language = "Language"
@@ -229,4 +290,15 @@ public struct PlaybackRoute: Sendable, CustomStringConvertible, CustomReflectabl
 
     public var description: String { "PlaybackRoute(\(mode.rawValue))" }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+public extension PlaybackRoute {
+    init(localFileURL: URL, source: MediaSourceInfo, audioStreamIndex: Int?, subtitleStreamIndex: Int?) {
+        self.init(url: localFileURL, mode: .directPlay, source: source, playSessionID: nil,
+                  audioStreamIndex: audioStreamIndex, subtitleStreamIndex: subtitleStreamIndex,
+                  subtitleDelivery: subtitleStreamIndex.flatMap { index in
+                      source.subtitleStreams.first { $0.index == index }?.delivery
+                  }, boundAudioStreamIndex: source.audioStreams.count == 1 ? source.audioStreams.first?.index : nil,
+                  boundSubtitleStreamIndex: subtitleStreamIndex == -1 ? -1 : nil)
+    }
 }

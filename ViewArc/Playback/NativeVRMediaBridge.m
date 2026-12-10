@@ -129,14 +129,12 @@ static double VAStreamTime(int64_t timestamp, AVRational timeBase, double origin
     return timestamp == AV_NOPTS_VALUE ? missing : timestamp * av_q2d(timeBase) - origin;
 }
 
-int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t preferredAudioIndex, VANativeVRMediaInfo *info) {
-    // The URL comes from MediaRelay. Its token and any resolved upstream URL stay out of diagnostics.
-    if (strncmp(url, "http://127.0.0.1:", sizeof("http://127.0.0.1:") - 1) != 0) return AVERROR(EINVAL);
+static int VAOpenInput(VANativeVRSession *session, const char *url, bool local) {
     AVIOInterruptCB interrupt = { .callback = VAReadInterrupted, .opaque = session };
     AVDictionary *options = NULL;
-    int status = av_dict_set(&options, "protocol_whitelist", "http,tcp", 0);
-    if (status >= 0) status = av_dict_set(&options, "http_proxy", "", 0);
-    if (status >= 0) status = av_dict_set(&options, "rw_timeout", "15000000", 0);
+    int status = av_dict_set(&options, "protocol_whitelist", local ? "file" : "http,tcp", 0);
+    if (!local && status >= 0) status = av_dict_set(&options, "http_proxy", "", 0);
+    if (!local && status >= 0) status = av_dict_set(&options, "rw_timeout", "15000000", 0);
     if (status >= 0) status = avio_open2(&session->io, url, AVIO_FLAG_READ, &interrupt, &options);
     av_dict_free(&options);
     if (status < 0) return status;
@@ -146,24 +144,32 @@ int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t pref
     session->format->flags |= AVFMT_FLAG_CUSTOM_IO;
     session->format->interrupt_callback = interrupt;
     session->format->io_open = VARejectNestedIO;
-    status = av_dict_set(&options, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpeg,mpegts,avi,flv,asf,ogg", 0);
+    const char *formats = local
+        ? "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpeg,mpegts,avi,flv,asf,ogg,mxf,rm,nut,mpegvideo,h264,hevc"
+        : "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpeg,mpegts,avi,flv,asf,ogg";
+    status = av_dict_set(&options, "format_whitelist", formats, 0);
+    if (local && status >= 0) status = av_dict_set(&options, "protocol_whitelist", "file", 0);
     if (status < 0) {
         avformat_free_context(session->format);
         session->format = NULL;
     }
     if (status >= 0) status = avformat_open_input(&session->format, url, NULL, &options);
     av_dict_free(&options);
-    if (status < 0) return status;
+    return status;
+}
+
+static int VAReadMediaInfo(VANativeVRSession *session, int32_t preferredAudioIndex, bool probing, VANativeVRMediaInfo *info) {
     int video = av_find_best_stream(session->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (video < 0) return VA_NATIVE_VR_FALLBACK_REQUIRED;
     AVStream *stream = session->format->streams[video];
+    if (probing && (stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) return VA_NATIVE_VR_FALLBACK_REQUIRED;
     AVCodecParameters *parameters = stream->codecpar;
-    if (parameters->width <= 0 || parameters->height <= 0 || stream->time_base.num <= 0) {
-        status = avformat_find_stream_info(session->format, NULL);
+    if (!probing && (parameters->width <= 0 || parameters->height <= 0 || stream->time_base.num <= 0)) {
+        int status = avformat_find_stream_info(session->format, NULL);
         if (status < 0) return status;
     }
     const AVPacketSideData *dovi = av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
-    if (dovi && dovi->size >= sizeof(AVDOVIDecoderConfigurationRecord) && ((const AVDOVIDecoderConfigurationRecord *)dovi->data)->dv_profile == 5) {
+    if (!probing && dovi && dovi->size >= sizeof(AVDOVIDecoderConfigurationRecord) && ((const AVDOVIDecoderConfigurationRecord *)dovi->data)->dv_profile == 5) {
         return VA_NATIVE_VR_FALLBACK_REQUIRED;
     }
     int audio = preferredAudioIndex;
@@ -203,8 +209,17 @@ int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t pref
     session->origin = isfinite(origin) ? origin : 0;
     double duration = VAStreamTime(session->format->duration, AV_TIME_BASE_Q, 0, 0);
     if (duration <= 0) duration = VAStreamTime(stream->duration, stream->time_base, 0, 0);
+    const char *container = session->format->iformat->name;
+    if (strncmp(container, "mov,", sizeof("mov,") - 1) == 0) {
+        const AVDictionaryEntry *brand = av_dict_get(session->format->metadata, "major_brand", NULL, 0);
+        if (!brand || strcmp(brand->value, "qt  ") == 0) container = "mov";
+        else if (strncmp(brand->value, "3g2", 3) == 0) container = "3g2";
+        else if (strncmp(brand->value, "3g", 2) == 0) container = "3gp";
+        else container = "mp4";
+    }
     *info = (VANativeVRMediaInfo){
         .duration = duration,
+        .bitRate = session->format->bit_rate, .container = container,
         .framesPerSecond = fps, .videoIndex = video, .audioIndex = audio >= 0 ? audio : -1,
         .width = parameters->width, .height = parameters->height, .projection = projection, .stereo = packing,
         .eyeSwap = stereoLayout && (stereoLayout->flags & AV_STEREO3D_FLAG_INVERT),
@@ -212,6 +227,27 @@ int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t pref
         .hdr = parameters->color_trc == AVCOL_TRC_SMPTE2084 || parameters->color_trc == AVCOL_TRC_ARIB_STD_B67,
     };
     return 0;
+}
+
+int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t preferredAudioIndex, VANativeVRMediaInfo *info) {
+    // The URL comes from MediaRelay. Its token and any resolved upstream URL stay out of diagnostics.
+    if (strncmp(url, "http://127.0.0.1:", sizeof("http://127.0.0.1:") - 1) != 0) return AVERROR(EINVAL);
+    int status = VAOpenInput(session, url, false);
+    return status < 0 ? status : VAReadMediaInfo(session, preferredAudioIndex, false, info);
+}
+
+int32_t VANativeVROpenLocal(VANativeVRSession *session, const char *path, int32_t preferredAudioIndex, VANativeVRMediaInfo *info) {
+    if (path[0] != '/') return AVERROR(EINVAL);
+    int status = VAOpenInput(session, path, true);
+    return status < 0 ? status : VAReadMediaInfo(session, preferredAudioIndex, false, info);
+}
+
+int32_t VANativeVRProbeLocal(VANativeVRSession *session, const char *path, VANativeVRMediaInfo *info) {
+    if (path[0] != '/') return AVERROR(EINVAL);
+    int status = VAOpenInput(session, path, true);
+    if (status < 0) return status;
+    status = avformat_find_stream_info(session->format, NULL);
+    return status < 0 ? status : VAReadMediaInfo(session, -1, true, info);
 }
 
 void VANativeVRClose(VANativeVRSession *session) {
@@ -227,9 +263,18 @@ VANativeVRTrackInfo VANativeVRTrack(const VANativeVRSession *session, int32_t in
     const AVCodecDescriptor *codec = avcodec_descriptor_get(stream->codecpar->codec_id);
     const AVDictionaryEntry *language = av_dict_get(stream->metadata, "language", NULL, 0);
     const AVDictionaryEntry *title = av_dict_get(stream->metadata, "title", NULL, 0);
-    enum AVMediaType type = stream->codecpar->codec_type;
-    int kind = type == AVMEDIA_TYPE_AUDIO ? VA_NATIVE_VR_AUDIO : type == AVMEDIA_TYPE_SUBTITLE ? VA_NATIVE_VR_SUBTITLE : -1;
+    AVCodecParameters *parameters = stream->codecpar;
+    enum AVMediaType type = parameters->codec_type;
+    int kind = -1;
+    if (type == AVMEDIA_TYPE_AUDIO) kind = VA_NATIVE_VR_AUDIO;
+    else if (type == AVMEDIA_TYPE_SUBTITLE) kind = VA_NATIVE_VR_SUBTITLE;
+    else if (type == AVMEDIA_TYPE_VIDEO && !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) kind = VA_NATIVE_VR_VIDEO;
     return (VANativeVRTrackInfo){ .kind = kind, .text = codec && (codec->props & AV_CODEC_PROP_TEXT_SUB),
+        .isDefault = (stream->disposition & AV_DISPOSITION_DEFAULT) != 0,
+        .isForced = (stream->disposition & AV_DISPOSITION_FORCED) != 0,
+        .hdr = parameters->color_trc == AVCOL_TRC_SMPTE2084 || parameters->color_trc == AVCOL_TRC_ARIB_STD_B67,
+        .width = parameters->width, .height = parameters->height, .channels = parameters->ch_layout.nb_channels,
+        .bitRate = parameters->bit_rate, .codecTag = parameters->codec_tag,
         .language = language ? language->value : NULL, .title = title ? title->value : NULL, .codec = codec ? codec->name : NULL };
 }
 
