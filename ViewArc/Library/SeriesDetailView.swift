@@ -109,8 +109,8 @@ struct SeriesDetailView: View {
         }
         .refreshable {
             async let detail: Void = loadDetail(force: true)
-            async let seasons: Void = loadSeasons()
-            async let next: Void = loadNextUp()
+            async let seasons: Void = loadSeasons(force: true)
+            async let next: Void = loadNextUp(force: true)
             _ = await (detail, seasons, next)
         }
     }
@@ -214,14 +214,18 @@ struct SeriesDetailView: View {
         .contextMenu { CatalogItemActions(model: model, account: account, item: episode) }
     }
 
-    private func loadNextUp() async {
+    private func loadNextUp(force: Bool = false) async {
         let request = UUID()
         nextUpRequest = request
         loadingNextUp = true
         let revision = model.userData.revision
         defer { if nextUpRequest == request { loadingNextUp = false } }
+        if let cached = model.catalogCache.seriesList(.nextUp, for: account.profile, seriesID: item.id) {
+            nextUp = cached.value.first
+            if cached.isFresh, !force { return }
+        }
         do {
-            let entries = try await model.client.nextUp(for: account, seriesID: item.id, limit: 1)
+            let entries = try await model.catalogCache.refreshSeriesList(.nextUp, for: account, seriesID: item.id, client: model.client)
             guard nextUpRequest == request, !Task.isCancelled, model.isCurrent(account) else { return }
             model.userData.reconcile(entries, account: account, since: revision)
             nextUp = entries.first
@@ -249,27 +253,21 @@ struct SeriesDetailView: View {
         } catch { model.handle(error, account: account) }
     }
 
-    private func loadSeasons() async {
+    private func loadSeasons(force: Bool = false) async {
         let request = UUID()
         seasonRequest = request
         issue = nil
         loadingSeasons = true
         defer { if seasonRequest == request { loadingSeasons = false } }
+        if let cached = model.catalogCache.seriesList(.seasons, for: account.profile, seriesID: item.id) {
+            await showSeasons(cached.value, force: force)
+            if cached.isFresh, !force { return }
+            guard !Task.isCancelled, seasonRequest == request else { return }
+        }
         do {
-            let entries = try await model.client.seasons(for: account, seriesID: item.id)
+            let entries = try await model.catalogCache.refreshSeriesList(.seasons, for: account, seriesID: item.id, client: model.client)
             guard !Task.isCancelled, model.isCurrent(account), seasonRequest == request else { return }
-            seasons = ordered(entries)
-            if let season = seasonID, seasons.contains(where: { $0.id == season }) {
-                await loadEpisodes(season)
-            } else if let first = seasons.first(where: { ($0.indexNumber ?? 0) > 0 }) ?? seasons.first {
-                seasonID = first.id
-            } else {
-                if seasonID != nil {
-                    seasonID = nil
-                    episodes = []
-                }
-                await loadEpisodes(nil)
-            }
+            await showSeasons(entries, force: force)
         } catch is CancellationError { return }
         catch {
             guard !Task.isCancelled, model.isCurrent(account), seasonRequest == request else { return }
@@ -278,15 +276,35 @@ struct SeriesDetailView: View {
         }
     }
 
-    private func loadEpisodes(_ requested: String?) async {
+    private func showSeasons(_ entries: [MediaItem], force: Bool) async {
+        seasons = ordered(entries)
+        if let season = seasonID, seasons.contains(where: { $0.id == season }) {
+            await loadEpisodes(season, force: force)
+        } else if let first = seasons.first(where: { ($0.indexNumber ?? 0) > 0 }) ?? seasons.first {
+            seasonID = first.id
+        } else {
+            if seasonID != nil {
+                seasonID = nil
+                episodes = []
+            }
+            await loadEpisodes(nil, force: force)
+        }
+    }
+
+    private func loadEpisodes(_ requested: String?, force: Bool = false) async {
         let id = UUID()
         episodeRequest = id
         let revision = model.userData.revision
         loadingEpisodes = true
         issue = nil
         defer { if episodeRequest == id { loadingEpisodes = false } }
+        let list = CatalogSnapshotCache.SeriesList.episodes(seasonID: requested)
+        if requested == seasonID, let cached = model.catalogCache.seriesList(list, for: account.profile, seriesID: item.id) {
+            episodes = ordered(cached.value, bySeason: requested == nil)
+            if cached.isFresh, !force { return }
+        }
         do {
-            let entries = try await model.client.episodes(for: account, seriesID: item.id, seasonID: requested)
+            let entries = try await model.catalogCache.refreshSeriesList(list, for: account, seriesID: item.id, client: model.client)
             guard !Task.isCancelled, model.isCurrent(account), requested == seasonID, episodeRequest == id else { return }
             model.userData.reconcile(entries, account: account, since: revision)
             episodes = ordered(entries, bySeason: requested == nil)

@@ -376,6 +376,7 @@ private struct HomeHeroCarousel: View {
     let account: JellyfinAccount
     let items: [MediaItem]
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.displayScale) private var displayScale
     @State private var selection: String?
 
     private var compactHeight: Bool { verticalSizeClass == .compact }
@@ -404,6 +405,12 @@ private struct HomeHeroCarousel: View {
         }
         .onChange(of: items.map(\.id), initial: true) { _, ids in
             if !ids.contains(where: { $0 == selection }) { selection = ids.first }
+        }
+        .task(id: items.map(\.id)) {
+            // 提前取好另外几张大图，左右滑动时不再先露出占位。像素宽度要和 MediaArtwork 的取法一致。
+            let width = Int(960 * max(1, displayScale / 2))
+            await model.thumbnails.prefetch(client: model.client, account: account, items: items, width: width,
+                                            preferred: [.backdrop, .thumb, .primary])
         }
     }
 
