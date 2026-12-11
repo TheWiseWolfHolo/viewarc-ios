@@ -113,7 +113,7 @@ final class VRFormatDetectionTests: XCTestCase {
     func testEpisodeApproximationResolutionAndAudioMarkersStayFlat() {
         for name in ["动画上下集", "电影上下部", "教程上下冊", "3D 上下篇", "片长180分钟左右", "３６０ｐ １８０ＦＰＳ",
                      "电影 Dolby E-AC-3 5.1", "Movie EAC-3 1080p", "360 Hz 环绕声", "180 p 3D",
-                     "VR 640 × 360", "3D clip 180×180", "360x360", "VR 180 幀", "环视 360帧", "3D 左右为难"] {
+                     "VR 640 × 360", "3D clip 180×180", "3D 全高清", "立体声 半高清", "3D 全宽屏", "360x360", "VR 180 幀", "环视 360帧", "3D 左右为难"] {
             let result = VRFormatDetection.detected(name: name, width: 1920, height: 1080)
             XCTAssertEqual(result.projection, .flat, name)
             XCTAssertEqual(result.stereo, .mono, name)

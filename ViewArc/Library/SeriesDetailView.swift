@@ -233,7 +233,6 @@ struct SeriesDetailView: View {
         catch {
             guard nextUpRequest == request, !Task.isCancelled, model.isCurrent(account) else { return }
             model.handle(error, account: account)
-            nextUp = nil
         }
     }
 
@@ -260,7 +259,8 @@ struct SeriesDetailView: View {
         loadingSeasons = true
         defer { if seasonRequest == request { loadingSeasons = false } }
         if let cached = model.catalogCache.seriesList(.seasons, for: account.profile, seriesID: item.id) {
-            await showSeasons(cached.value, force: force)
+            // The forced episode reload belongs to the network result below.
+            await showSeasons(cached.value, force: false)
             if cached.isFresh, !force { return }
             guard !Task.isCancelled, seasonRequest == request else { return }
         }

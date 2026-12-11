@@ -212,7 +212,7 @@ struct EmbeddedVRVideoFormat: Sendable {
         case nil:
             if nameIndicatesUnsupportedProjection { return result }
         }
-        if let stereo {
+        if let stereo, !result.sourceDeclaresMono {
             if result.stereo != stereo {
                 result.packing = .automatic
                 result.eyeSwap = false

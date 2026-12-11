@@ -214,6 +214,8 @@ private struct VRNameHints {
                 if hint.range(of: pattern, options: .regularExpression) != nil { terms.insert(layout) }
             }
             for (marker, alias) in [("半[宽寬]", "hsbs"), ("全[宽寬]", "fsbs"), ("半高", "htb"), ("全高", "ftb")] {
+                // 全高清、半高清、全宽屏 describe the picture, not a stereo layout.
+                let marker = marker + "(?![清度屏])"
                 let isolated = #"(?:^|[\s_.\-\[\(【])"# + marker + #"(?:$|[\s_.\-\]\)】])"#
                 if hint.range(of: isolated, options: .regularExpression) != nil ||
                     (hint.range(of: marker, options: .regularExpression) != nil &&
