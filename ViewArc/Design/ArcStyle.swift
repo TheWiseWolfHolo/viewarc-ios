@@ -144,6 +144,8 @@ struct ArcDetailHero<Title: View>: View {
     let account: JellyfinAccount
     let item: MediaItem
     let height: CGFloat
+    /// Width of the text column below the artwork, so the title shares its leading edge on wide screens.
+    let columnWidth: CGFloat
     @ViewBuilder let title: () -> Title
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -169,10 +171,11 @@ struct ArcDetailHero<Title: View>: View {
                     Rectangle().frame(height: heroHeight + max(0, y))
                 }
                 .overlay { ArcTheme.heroScrim.allowsHitTesting(false) }
-                .overlay(alignment: regularWidth ? .bottomLeading : .bottom) {
+                .overlay(alignment: .bottom) {
                     title()
                         .foregroundStyle(ArcTheme.textPrimary)
                         .multilineTextAlignment(regularWidth ? .leading : .center)
+                        .frame(maxWidth: columnWidth, alignment: regularWidth ? .leading : .center)
                         .padding(.horizontal, inset)
                         .padding(.bottom, 4)
                 }

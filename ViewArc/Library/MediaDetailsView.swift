@@ -253,7 +253,7 @@ struct MediaDetailsView: View {
 
     private var hero: some View {
         let hasLogoTag = !item.images(preferred: [.logo]).isEmpty
-        return ArcDetailHero(model: model, account: account, item: item, height: heroHeight) {
+        return ArcDetailHero(model: model, account: account, item: item, height: heroHeight, columnWidth: 850) {
             ZStack(alignment: .bottomLeading) {
                 if hasLogoTag {
                     MediaArtwork(model: model, account: account, item: item, width: 512, ratio: 4,

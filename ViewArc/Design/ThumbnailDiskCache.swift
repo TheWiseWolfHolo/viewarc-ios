@@ -46,6 +46,8 @@ actor ThumbnailDiskCache {
     private let fileManager = FileManager.default
     private var byteLimit: Int
     private var entries: [ThumbnailCacheKey: Entry]?
+    /// Records of files read before the full index exists, so a later read still notices an altered file.
+    private var coldEntries: [ThumbnailCacheKey: Entry] = [:]
     private var bytes = 0
     private var clearedThrough = 0
     private var accountClearedThrough: [String: Int] = [:]
@@ -66,6 +68,8 @@ actor ThumbnailDiskCache {
         let record: Entry?
         if let entries {
             record = entries[key]
+        } else if let known = coldEntries[key] {
+            record = known
         } else {
             guard let folder = accountURL(key.accountDigest),
                   let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
@@ -84,7 +88,7 @@ actor ThumbnailDiskCache {
            (try? fileManager.setAttributes([.modificationDate: now], ofItemAtPath: file.path)) != nil {
             entry.persistedAccess = now
         }
-        entries?[key] = entry
+        if entries == nil { coldEntries[key] = entry } else { entries?[key] = entry }
         return data
     }
 
@@ -142,11 +146,13 @@ actor ThumbnailDiskCache {
             if let accountDigest {
                 disabledAccounts.remove(accountDigest)
                 createdDirectories.remove(accountDigest)
+                coldEntries = coldEntries.filter { $0.key.accountDigest != accountDigest }
                 if let keys = entries?.keys.filter({ $0.accountDigest == accountDigest }) {
                     for key in keys { bytes -= entries?.removeValue(forKey: key)?.bytes ?? 0 }
                 }
             } else {
                 entries = nil
+                coldEntries.removeAll()
                 bytes = 0
                 disabledAccounts.removeAll()
                 createdDirectories.removeAll()
@@ -197,6 +203,7 @@ actor ThumbnailDiskCache {
                 }
             }
             entries = index
+            coldEntries.removeAll()
             bytes = index.values.reduce(0) { $0 + $1.bytes }
             let now = Date()
             for (key, entry) in index where now.timeIntervalSince(entry.written) >= Self.maxAge {
@@ -245,6 +252,7 @@ actor ThumbnailDiskCache {
         do {
             if fileManager.fileExists(atPath: file.path) { try fileManager.removeItem(at: file) }
             bytes -= entries?.removeValue(forKey: key)?.bytes ?? 0
+            coldEntries.removeValue(forKey: key)
             return true
         } catch {
             return false

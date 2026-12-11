@@ -40,7 +40,8 @@ struct SeriesDetailView: View {
                                               viewportHeight: viewportHeight)
         let inset = ArcLayout.pageInset(regularWidth: regularWidth)
         ScrollView {
-            ArcDetailHero(model: model, account: account, item: displayedItem, height: heroHeight) {
+            ArcDetailHero(model: model, account: account, item: displayedItem, height: heroHeight,
+                          columnWidth: 960 - 2 * inset) {
                 Text(displayedItem.name).font(.largeTitle.bold())
                     .lineLimit(2).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
             }

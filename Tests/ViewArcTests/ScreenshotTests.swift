@@ -37,6 +37,8 @@ final class ScreenshotTests: XCTestCase {
         let account = try await model.client.authenticate(server: server, username: "demo", password: "demo")
         try model.finishLogin(account)
         try await capture("02-home", settle: 6)
+        // 与上一张对照，能分清海报只是加载得慢还是一直没出来。
+        try await capture("02-home-later", settle: 8)
 
         model.requestedTab = "libraries"
         try await capture("03-libraries", settle: 4)
