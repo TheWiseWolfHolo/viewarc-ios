@@ -70,7 +70,7 @@ final class MPVPlayback {
                 width = settings.stereo == .sideBySide ? 12 : 6
                 height = settings.stereo == .topBottom ? 8 : 4
             } else {
-                width = 4
+                width = settings.projection == .dualFisheye360 && settings.stereo == .sideBySide ? 8 : 4
                 height = 4
             }
         }
@@ -145,7 +145,7 @@ final class MPVPlayback {
             case .subtitleText: ("sub-text", MPV_FORMAT_STRING)
             case .hardwareDecode: ("hwdec-current", MPV_FORMAT_STRING)
             case .droppedFrames: ("frame-drop-count", MPV_FORMAT_INT64)
-            case .stereo: ("video-params/stereo-in", MPV_FORMAT_STRING)
+            case .stereo: ("video-dec-params/stereo-in", MPV_FORMAT_STRING)
             case .decodedWidth: ("video-dec-params/w", MPV_FORMAT_INT64)
             case .decodedHeight: ("video-dec-params/h", MPV_FORMAT_INT64)
             case .hardwareFormat: ("video-dec-params/hw-pixelformat", MPV_FORMAT_STRING)
@@ -397,7 +397,9 @@ final class MPVPlayback {
 
     private func applyProjection(_ projection: MPVProjection, playing: Bool, timestamp: CFTimeInterval) {
         guard projectionEnabled, projectionReplyID == nil, resizeRequest == nil else { return }
-        let changesMode = fullSizeVideoPlanes != submittedPlaneMode
+        let mapping = projection.settings.projection
+        let planeMode = fullSizeVideoPlanes && mapping != .flat && mapping != .curvedCinema && mapping != .cylindrical180
+        let changesMode = planeMode != submittedPlaneMode
         if !changesMode, let lastProjection, !projection.layoutChanged(from: lastProjection) {
             guard projection.poseChanged(from: lastProjection, playing: playing) else { return }
             if playing, let lastProjectionTime {
@@ -406,14 +408,14 @@ final class MPVPlayback {
             }
         }
         let reply = commandID + 1
-        let result = shaderOptionMap.withMap(projection, planeMode: fullSizeVideoPlanes) {
+        let result = shaderOptionMap.withMap(projection, planeMode: planeMode) {
             mpv_set_property_async(handle, reply, "glsl-shader-opts", MPV_FORMAT_NODE, $0)
         }
         if result >= 0 {
             lastProjection = projection
             lastProjectionTime = timestamp
             commandID = reply
-            submittedPlaneMode = fullSizeVideoPlanes
+            submittedPlaneMode = planeMode
             projectionReplyID = reply
             if changesMode { state.projectingVideoPlanes = false }
         }
@@ -639,12 +641,12 @@ final class MPVPlayback {
         case .hardwareDecode: state.hardwareDecode = string == "videotoolbox"
         case .droppedFrames: state.droppedFrames = integer
         case .stereo:
-            state.reversedStereo = string == "sbs2r" || string == "ab2r"
             switch string {
             case "sbs2l", "sbs2r": state.stereo = .sideBySide
             case "ab2l", "ab2r": state.stereo = .topBottom
             default: state.stereo = nil
             }
+            state.reversedStereo = string == "sbs2r" || string == "ab2r"
         case .decodedWidth: state.decodedWidth = integer
         case .decodedHeight: state.decodedHeight = integer
         case .hardwareFormat: state.hardwareFormat = string

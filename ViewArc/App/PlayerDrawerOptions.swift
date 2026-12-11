@@ -13,7 +13,8 @@ struct PlayerProjectionOptions {
     }
 
     private static let primary: [Choice] = [.projection(.flat), .projection(.vr180), .projection(.vr360)]
-    private static let more: [Choice] = [.projection(.curvedCinema), .projection(.fisheye180), .projection(.cubemap3x2), .projection(.eac360)]
+    private static let more: [Choice] = [.projection(.curvedCinema), .projection(.fisheye180), .projection(.cubemap3x2), .projection(.eac360),
+                                         .projection(.dualFisheye360), .projection(.cylindrical180)]
     private static let lenses = VRFisheyeLensProfile.allCases.map(Choice.lens)
 
     private var selection: Choice {

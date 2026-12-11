@@ -79,7 +79,7 @@ final class VRProjectionPropertyTests: XCTestCase {
         }
     }
 
-    func testEACBoundsLeaveEqualPaddingOnBothSidesOfEverySeam() {
+    func testEACBoundsPadTheRowEndsAndBothSidesOfTheHorizontalSeam() {
         var random = VRPropertySeed(state: 0xd62397)
         for trial in 0..<160 {
             let paddingX = trial.isMultiple(of: 5) ? 0 : 2.0 / (128 + random.unit() * 8_000)
@@ -88,12 +88,11 @@ final class VRProjectionPropertyTests: XCTestCase {
                 for column in 0..<3 {
                     let bounds = EACProjectionReference.tileBounds(gridX: column, gridY: row,
                                                                    paddingX: paddingX, paddingY: paddingY)
-                    let left = Double(column) / 3
-                    let right = Double(column + 1) / 3
                     let top = Double(row) * 0.5
                     let bottom = Double(row + 1) * 0.5
-                    XCTAssertEqual(bounds.lower.x - left, paddingX, accuracy: 1e-14)
-                    XCTAssertEqual(right - bounds.upper.x, paddingX, accuracy: 1e-14)
+                    if column == 0 { XCTAssertEqual(bounds.lower.x, paddingX, accuracy: 1e-14) }
+                    if column == 2 { XCTAssertEqual(bounds.upper.x, 1 - paddingX, accuracy: 1e-14) }
+                    XCTAssertEqual(bounds.upper.x - bounds.lower.x, (1 - 2 * paddingX) / 3, accuracy: 1e-14)
                     XCTAssertEqual(bounds.lower.y - top, paddingY, accuracy: 1e-14)
                     XCTAssertEqual(bottom - bounds.upper.y, paddingY, accuracy: 1e-14)
                     XCTAssertGreaterThan(bounds.upper.x, bounds.lower.x)
@@ -101,8 +100,7 @@ final class VRProjectionPropertyTests: XCTestCase {
                     if column >= 1 {
                         let previous = EACProjectionReference.tileBounds(gridX: column - 1, gridY: row,
                                                                          paddingX: paddingX, paddingY: paddingY)
-                        XCTAssertLessThanOrEqual(previous.upper.x, bounds.lower.x)
-                        if paddingX > 0 { XCTAssertLessThan(previous.upper.x, bounds.lower.x) }
+                        XCTAssertEqual(previous.upper.x, bounds.lower.x, accuracy: 1e-14)
                     }
                     if row == 1 {
                         let previous = EACProjectionReference.tileBounds(gridX: column, gridY: 0,

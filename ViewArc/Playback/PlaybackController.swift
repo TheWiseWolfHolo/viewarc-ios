@@ -739,10 +739,8 @@ final class PlaybackController {
             let format = media.info.embeddedVRFormat
             automaticVRFormat = format.refining(automaticVRFormat,
                 nameIndicatesUnsupportedProjection: currentInput?.nameIndicatesUnsupportedProjection == true)
-            if !automaticVRFormat.sourceDeclaresMono, format.stereo != nil {
-                automaticVRFormat.eyeSwap = media.info.eyeSwap
-            }
             if manualVRFormat == nil { applyVRFormat(automaticVRFormat) }
+            if format.projection == nil || format.stereo == nil { probeRelayContainerFormat() }
         }
         if let request = snapshot.request, request != directRequest {
             directRequest = request
@@ -875,7 +873,7 @@ final class PlaybackController {
                 self.mpvSurfaceSize = size
                 self.panoramaPresentation = .displayed
                 DiagnosticsRecorder.shared.record(.framePresented)
-                self.probeMPVContainerFormat()
+                self.probeRelayContainerFormat(includeMatroska: true)
                 if let relay = self.relay { self.captureRelayEvidence(from: relay) }
             }
         }
@@ -1041,12 +1039,15 @@ final class PlaybackController {
            previous?.decodedWidth != width || previous?.decodedHeight != height {
             mpvDecodedSize = "\(width) × \(height)"
         }
-        if let stereo = snapshot.stereo, automaticVRFormat.packing == .automatic, !automaticVRFormat.sourceDeclaresMono,
-           automaticVRFormat.stereo != stereo || automaticVRFormat.eyeSwap != snapshot.reversedStereo {
-            automaticVRFormat.stereo = stereo
-            automaticVRFormat.packing = .automatic
-            automaticVRFormat.eyeSwap = snapshot.reversedStereo
-            if manualVRFormat == nil { applyVRFormat(automaticVRFormat) }
+        if let stereo = snapshot.stereo {
+            let aspect: Double? = if let width = snapshot.decodedWidth, let height = snapshot.decodedHeight,
+                                      width > 0, height > 0 { Double(width) / Double(height) } else { nil }
+            let format = EmbeddedVRVideoFormat(projection: nil, stereo: stereo, eyeSwap: snapshot.reversedStereo, aspect: aspect)
+                .refining(automaticVRFormat, nameIndicatesUnsupportedProjection: false)
+            if format != automaticVRFormat {
+                automaticVRFormat = format
+                if manualVRFormat == nil { applyVRFormat(format) }
+            }
         }
         // 认出立体格式后本机文件可能当场换到原生引擎，旧引擎这次回调到此为止。
         guard mpvPlayback === playback else { return }
@@ -1815,17 +1816,27 @@ final class PlaybackController {
         }
     }
 
-    private func probeMPVContainerFormat() {
+    private func probeRelayContainerFormat(includeMatroska: Bool = false) {
         guard let input = currentInput, let localMediaURL, let relay, input.route.mode == .directPlay,
-              manualVRFormat == nil,
-              input.route.source.container?.lowercased().split(separator: ",").contains(where: { $0 == "mp4" || $0 == "mov" || $0 == "m4v" }) == true else { return }
+              manualVRFormat == nil, let container = input.route.source.container?.lowercased() else { return }
+        let formats = container.split(separator: ",")
+        let quickTime = formats.contains { $0 == "mp4" || $0 == "mov" || $0 == "m4v" }
+        let matroska = includeMatroska && formats.contains { $0 == "mkv" || $0 == "webm" || $0 == "matroska" }
+        guard quickTime || matroska else { return }
         let generation = transportGeneration
         colorProbeTask?.cancel()
         colorProbeTask = Task { [weak self] in
             // Avoid a second authenticated lookup for optional container metadata on delegated media.
             if input.route.source.isRemote, !(await relay.hasCachedRedirect()) { return }
-            let asset = AVURLAsset(url: localMediaURL)
-            guard let format = try? await EmbeddedVRVideoFormat.read(from: asset), let self,
+            guard !Task.isCancelled else { return }
+            let metadata: EmbeddedVRVideoFormat?
+            if quickTime {
+                metadata = try? await EmbeddedVRVideoFormat.read(from: AVURLAsset(url: localMediaURL))
+            } else {
+                // libmpv exposes stereo-in but does not publish the Matroska spherical projection.
+                metadata = await NativeVRMedia.probeRelayFormat(url: localMediaURL)
+            }
+            guard let format = metadata, let self,
                   !Task.isCancelled, generation == self.transportGeneration, self.manualVRFormat == nil else { return }
             self.automaticVRFormat = format.refining(self.automaticVRFormat,
                                                       nameIndicatesUnsupportedProjection: input.nameIndicatesUnsupportedProjection)

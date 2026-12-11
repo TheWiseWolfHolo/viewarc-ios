@@ -24,8 +24,7 @@ final class DirectVRViewport: @unchecked Sendable {
     private let renderLock = NSLock()
     private let motion = MotionOrientation.Tracker()
     private var viewport = VRViewportMotion()
-    private var current = ProjectionMath.orientation(yaw: 0, pitch: 0)
-    private var previousDeviceYaw: Double?
+    private var usedDeviceMotion = false
     private var subtitleAnchorYaw: Float = 0
 
     func submit(_ input: Input) { pending.withLock { $0.append(input) } }
@@ -51,51 +50,44 @@ final class DirectVRViewport: @unchecked Sendable {
         for input in inputs {
             switch input {
             case let .pan(horizontal, vertical, height):
-                let factor = viewport.fieldOfView(base: fov) * .pi / 180 * settings.constrainedSensitivity / height
-                viewport.rotate(yaw: -horizontal * factor, pitch: vertical * factor)
+                let delta = viewport.touchAngles(horizontal: horizontal, vertical: vertical, height: height, settings: settings)
+                viewport.rotate(yaw: delta.x, pitch: delta.y)
             case let .zoom(scale): viewport.zoom(scale: scale, base: fov)
             case let .inertia(horizontal, vertical, height):
-                let factor = viewport.fieldOfView(base: fov) * .pi / 180 * settings.constrainedSensitivity / height
-                viewport.startInertia(SIMD2(-min(max(horizontal, -2200), 2200) * factor, min(max(vertical, -2200), 2200) * factor))
+                let velocity = viewport.touchAngles(horizontal: horizontal, vertical: vertical, height: height, settings: settings)
+                viewport.startInertia(velocity)
             case .stopInertia: viewport.stopInertia()
             case let .rotate(yaw, pitch): viewport.rotate(yaw: yaw, pitch: pitch)
             case .recenter:
                 viewport.recenter()
                 motion.reset()
-                current = ProjectionMath.orientation(yaw: 0, pitch: 0)
-                previousDeviceYaw = nil
+                usedDeviceMotion = false
                 subtitleAnchorYaw = 0
             case .calibrate:
-                let angles = VRViewportMotion.deviceAngles(current, previousYaw: nil, horizonLock: false)
-                subtitleAnchorYaw = Float(angles.x)
-                viewport.preserveView(at: SIMD2(angles.x, angles.y), tilt: tilt)
-                motion.reset()
-                previousDeviceYaw = nil
+                subtitleAnchorYaw = Float(viewport.previousView.x)
+                viewport.resetDeviceInput(tilt: tilt)
+                motion.reset(zeroRoll: true)
+                usedDeviceMotion = false
             }
         }
         let motionEnabled = settings.projection != .flat && settings.motionEnabled
         motion.setActive(motionEnabled)
-        if !motionEnabled, previousDeviceYaw != nil {
-            let held = VRViewportMotion.deviceAngles(current, previousYaw: nil, horizonLock: true)
-            viewport.preserveView(at: SIMD2(held.x, held.y), tilt: tilt)
-            previousDeviceYaw = nil
+        if !motionEnabled, usedDeviceMotion {
+            viewport.resetDeviceInput(tilt: tilt)
             motion.reset()
         }
+        usedDeviceMotion = motionEnabled
         viewport.advanceInertia(interval: interval)
         let lens = viewport.fieldOfView(base: fov)
         guard settings.projection != .flat else {
             return Frame(rotation: ProjectionMath.orientation(yaw: 0, pitch: 0), fieldOfView: lens, subtitleAnchorYaw: 0)
         }
-        var device = SIMD3<Double>.zero
         let limit = settings.projectionYawLimit
-        if motionEnabled {
-            let pose = motion.orientation(for: orientation, targetTimestamp: targetTimestamp)
-            device = VRViewportMotion.deviceAngles(pose, previousYaw: previousDeviceYaw, horizonLock: settings.horizonLock)
-            previousDeviceYaw = device.x
-        }
-        let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: tilt, yawLimit: limit)
-        current = ProjectionMath.orientation(yaw: angles.x, pitch: angles.y)
-        if !settings.horizonLock { current = current * simd_quatf(angle: Float(device.z), axis: SIMD3(0, 0, 1)) }
-        return Frame(rotation: current, fieldOfView: lens, subtitleAnchorYaw: subtitleAnchorYaw)
+        let device = motionEnabled ? motion.angles(for: orientation, targetTimestamp: targetTimestamp) : .zero
+        let roll = settings.horizonLock ? 0 : device.z
+        let angles = viewport.angles(device: SIMD2(device.x, device.y), tilt: tilt, yawLimit: limit, roll: roll)
+        var rotation = ProjectionMath.orientation(yaw: angles.x, pitch: angles.y)
+        if roll != 0 { rotation = rotation * simd_quatf(angle: Float(roll), axis: SIMD3(0, 0, 1)) }
+        return Frame(rotation: rotation, fieldOfView: lens, subtitleAnchorYaw: subtitleAnchorYaw)
     }
 }

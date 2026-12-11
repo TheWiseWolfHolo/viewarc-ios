@@ -9,11 +9,20 @@ extension VANativeVRMediaInfo {
         case 1: projection = .vr180
         case 2: projection = .vr360
         case 3: projection = .fisheye
+        case 4: projection = .cubemap3x2
+        case 5: projection = .eac360
         case -1: projection = .unsupported
         default: projection = nil
         }
-        let stereo: VRStereoLayout? = self.stereo == 1 ? .sideBySide : self.stereo == 2 ? .topBottom : nil
-        return EmbeddedVRVideoFormat(projection: projection, stereo: stereo)
+        let stereo: VRStereoLayout? = switch self.stereo {
+        case 1: .sideBySide
+        case 2: .topBottom
+        case 3: .mono
+        default: nil
+        }
+        let aspect: Double? = width > 0 && height > 0 ? Double(width) / Double(height) : nil
+        return EmbeddedVRVideoFormat(projection: projection, stereo: stereo, eyeSwap: stereo == nil ? nil : eyeSwap,
+                                     cubePadding: projection == .cubemap3x2 ? cubePadding : nil, aspect: aspect)
     }
 }
 
@@ -30,6 +39,16 @@ struct NativeVRTrack: Sendable {
 struct NativeVRMedia: @unchecked Sendable {
     let info: VANativeVRMediaInfo
     let tracks: [NativeVRTrack]
+
+    static func probeRelayFormat(url: URL) async -> EmbeddedVRVideoFormat? {
+        await Task.detached(priority: .utility) { () -> EmbeddedVRVideoFormat? in
+            guard let session = VANativeVRCreate() else { return nil }
+            defer { VANativeVRClose(session) }
+            var info = VANativeVRMediaInfo()
+            let result = url.absoluteString.withCString { VANativeVRProbeRelay(session, $0, &info) }
+            return result >= 0 ? info.embeddedVRFormat : nil
+        }.value
+    }
 }
 
 struct NativeVRRequest: Equatable, Sendable {

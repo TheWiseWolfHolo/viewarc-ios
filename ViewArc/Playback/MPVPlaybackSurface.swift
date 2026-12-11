@@ -14,13 +14,14 @@ struct MPVProjection {
                                "viewarc_k1", "viewarc_k2", "viewarc_fisheye_half_fov", "viewarc_fisheye_circle_scale",
                                "viewarc_fisheye_feather", "viewarc_fisheye_curve", "viewarc_fisheye_aspect_mode",
                                "viewarc_fisheye_offset_x", "viewarc_fisheye_offset_y", "viewarc_fisheye_eye_x",
-                               "viewarc_fisheye_eye_y", "viewarc_fisheye_poly_linear", "viewarc_fisheye_poly_cubic"]
+                               "viewarc_fisheye_eye_y", "viewarc_fisheye_poly_linear", "viewarc_fisheye_poly_cubic",
+                               "viewarc_cube_padding"]
     static let viewportKeys = ["viewarc_viewport_aspect", "viewarc_fov", "viewarc_qx", "viewarc_qy", "viewarc_qz", "viewarc_qw"]
     static let keys = settingsKeys + viewportKeys + ["viewarc_plane_mode"]
 
     var settingsValues: [String] {
         let lens = settings.fisheye
-        let params = lens.shaderParams
+        let params = settings.projectionParameters
         let offsets = lens.shaderOffsets
         let poly = lens.shaderPolynomial
         return [String(settings.projection.shaderValue), String(settings.stereo.shaderValue), String(settings.packing.shaderValue),
@@ -28,7 +29,8 @@ struct MPVProjection {
                 settings.horizontalFlip ? "1" : "0", settings.verticalFlip ? "1" : "0", String(settings.flatFill.shaderValue),
                 String(settings.constrainedIPDShift), String(settings.constrainedDistortionK1), String(settings.constrainedDistortionK2),
                 String(params.x), String(params.y), String(params.z), String(lens.curve.rawValue), String(lens.aspectMode.rawValue),
-                String(offsets.x), String(offsets.y), String(offsets.z), String(offsets.w), String(poly.x), String(poly.z)]
+                String(offsets.x), String(offsets.y), String(offsets.z), String(offsets.w), String(poly.x), String(poly.z),
+                String(params.w)]
     }
 
     var viewportValues: [String] {
@@ -45,6 +47,7 @@ struct MPVProjection {
             || settings.eye != other.settings.eye
             || settings.renderFlags != other.settings.renderFlags
             || settings.flatFill != other.settings.flatFill
+            || settings.cubePadding != other.settings.cubePadding
             || settings.constrainedIPDShift != other.settings.constrainedIPDShift
             || settings.constrainedDistortionK1 != other.settings.constrainedDistortionK1
             || settings.constrainedDistortionK2 != other.settings.constrainedDistortionK2

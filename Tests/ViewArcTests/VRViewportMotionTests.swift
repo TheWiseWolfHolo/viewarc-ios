@@ -4,20 +4,19 @@ import XCTest
 @testable import ViewArc
 
 final class VRViewportMotionTests: XCTestCase {
-    func testPredictionUsesLocalGyroscopeAxesAndPanoramaSigns() {
+    func testPredictionUsesLocalGyroscopeAxes() {
         let identity = ProjectionMath.orientation(yaw: 0, pitch: 0)
         let sampleLead = 0.024
         let presets: [(rate: SIMD3<Double>, axis: SIMD3<Float>)] = [
-            (SIMD3(2, 0, 0), SIMD3(-1, 0, 0)),
-            (SIMD3(0, 2, 0), SIMD3(0, -1, 0)),
+            (SIMD3(2, 0, 0), SIMD3(1, 0, 0)),
+            (SIMD3(0, 2, 0), SIMD3(0, 1, 0)),
             (SIMD3(0, 0, 2), SIMD3(0, 0, 1)),
         ]
-        for (rate, panoramaAxis) in presets {
+        for (rate, deviceAxis) in presets {
             let predicted = MotionPrediction.deviceFromReference(identity, angularVelocity: rate, lead: sampleLead)
-            let panorama = ProjectionMath.relativeDeviceOrientation(reference: identity, current: predicted.inverse)
-            let expected = simd_quatf(angle: Float(2 * sampleLead), axis: panoramaAxis)
-            XCTAssertFalse(VRViewportMotion.rotationChanged(panorama, expected))
-            XCTAssertTrue(VRViewportMotion.rotationChanged(panorama, expected.inverse))
+            let expected = simd_quatf(angle: Float(2 * sampleLead), axis: deviceAxis)
+            XCTAssertFalse(VRViewportMotion.rotationChanged(predicted.inverse, expected))
+            XCTAssertTrue(VRViewportMotion.rotationChanged(predicted, expected))
         }
 
         let deviceFromReference = simd_quatf(angle: 0.8, axis: SIMD3<Float>(0, 1, 0))
@@ -50,17 +49,48 @@ final class VRViewportMotionTests: XCTestCase {
         XCTAssertGreaterThan(MotionPrediction.filterWeight(angularSpeed: 1, elapsed: elapsed), 0.95)
     }
 
-    func testQuaternionDoubleCoverAndStableYawAtPole() {
-        let first = ProjectionMath.orientation(yaw: 0.7, pitch: 80 * .pi / 180)
+    func testGravityResolvesQuaternionDirection() {
+        let referenceFromDevice = screenPose(yaw: 0.3, pitch: -0.4, roll: 0.2)
+        let gravity = referenceFromDevice.inverse.act(SIMD3<Float>(0, 0, -1))
+        XCTAssertEqual(MotionPrediction.attitudeNeedsInverse(referenceFromDevice, gravity: gravity), false)
+        XCTAssertEqual(MotionPrediction.attitudeNeedsInverse(referenceFromDevice.inverse, gravity: gravity), true)
+        // Flat on a table both directions agree.
+        let flat = simd_quatf(angle: 1, axis: SIMD3<Float>(0, 0, 1))
+        XCTAssertNil(MotionPrediction.attitudeNeedsInverse(flat, gravity: SIMD3(0, 0, -1)))
+    }
+
+    func testQuaternionDoubleCoverAndStableYawAtBothPoles() {
+        let first = screenPose(yaw: 0.7, pitch: 80 * .pi / 180)
         let negated = simd_quatf(vector: -first.vector)
         XCTAssertFalse(VRViewportMotion.rotationChanged(first, negated))
-        let nearPole = ProjectionMath.orientation(yaw: 1.1, pitch: 89 * .pi / 180)
-        let held = VRViewportMotion.deviceAngles(nearPole, previousYaw: 0.7, horizonLock: true)
-        XCTAssertEqual(held.x, 0.7, accuracy: 0.0001)
-        let afterPole = ProjectionMath.orientation(yaw: 0.7, pitch: 105 * .pi / 180)
-        let continuous = VRViewportMotion.deviceAngles(afterPole, previousYaw: held.x, horizonLock: true)
-        XCTAssertEqual(continuous.x, 0.7, accuracy: 0.0001)
-        XCTAssertGreaterThan(continuous.y, .pi / 2)
+        for direction in [-1.0, 1.0] {
+            var pose = GravityAlignedPose()
+            _ = pose.angles(referenceFromScreen: screenPose(yaw: 0, pitch: 0))
+            for degrees in stride(from: 75, through: 120, by: 1) {
+                let pitch = direction * Double(degrees) * .pi / 180
+                let continuous = pose.angles(referenceFromScreen: screenPose(yaw: 0.7, pitch: pitch, roll: 0.2))
+                XCTAssertEqual(continuous.x, 0.7, accuracy: 0.0001)
+                XCTAssertEqual(continuous.y, pitch, accuracy: 0.0001)
+                XCTAssertEqual(continuous.z, 0.2, accuracy: 0.0001)
+            }
+        }
+    }
+
+    func testWorldVerticalTurnPreservesElevationFromRolledAndPitchedReference() {
+        for pitch in [-40.0, 0, 40] {
+            for roll in [0.0, 0.38, -.pi / 2] {
+                var pose = GravityAlignedPose()
+                let reference = screenPose(yaw: 0.2, pitch: pitch * .pi / 180, roll: roll)
+                let turned = simd_quatf(angle: -.pi / 2, axis: SIMD3<Float>(0, 0, 1)) * reference
+                let first = pose.angles(referenceFromScreen: reference)
+                let next = pose.angles(referenceFromScreen: turned)
+                XCTAssertEqual(first.x, 0, accuracy: 0.0001)
+                XCTAssertEqual(first.y, 0, accuracy: 0.0001)
+                XCTAssertEqual(next.x, .pi / 2, accuracy: 0.0001)
+                XCTAssertEqual(next.y, 0, accuracy: 0.0001)
+                XCTAssertEqual(next.z, roll, accuracy: 0.0001)
+            }
+        }
     }
 
     func testGyroscopeReversesImmediatelyAtVR180Boundary() {
@@ -73,27 +103,25 @@ final class VRViewportMotionTests: XCTestCase {
     }
 
     func testYawStaysContinuousAcrossRepeatedFullTurns() {
-        for horizonLock in [false, true] {
-            var previous: Double?
-            var viewport = VRViewportMotion()
-            let limit = Double.pi / 2
-            for degrees in stride(from: 150, through: 570, by: 5) {
-                let yaw = Double(degrees) * .pi / 180
-                let rotation = ProjectionMath.orientation(yaw: yaw, pitch: 0)
-                let pose = VRViewportMotion.deviceAngles(rotation, previousYaw: previous, horizonLock: horizonLock)
-                XCTAssertEqual(pose.x, yaw, accuracy: 0.00001)
-                previous = pose.x
-                XCTAssertEqual(viewport.angles(device: SIMD2(pose.x, pose.y), tilt: 0, yawLimit: limit).x,
-                               limit, accuracy: 0.00001)
-            }
+        var tracking = GravityAlignedPose()
+        _ = tracking.angles(referenceFromScreen: screenPose(yaw: 0, pitch: 0))
+        var viewport = VRViewportMotion()
+        let limit = Double.pi / 2
+        for degrees in stride(from: 150, through: 570, by: 5) {
+            let yaw = Double(degrees) * .pi / 180
+            let pose = tracking.angles(referenceFromScreen: screenPose(yaw: yaw, pitch: 0))
+            XCTAssertEqual(pose.x, yaw, accuracy: 0.00001)
+            XCTAssertEqual(viewport.angles(device: SIMD2(pose.x, pose.y), tilt: 0, yawLimit: limit).x,
+                           limit, accuracy: 0.00001)
         }
     }
 
     func testHorizonFlickDoesNotFlipPitch() {
         let yaw = 2.3
         let pitch = 0.04
-        let rotation = ProjectionMath.orientation(yaw: yaw, pitch: pitch)
-        let pose = VRViewportMotion.deviceAngles(rotation, previousYaw: 0, horizonLock: true)
+        var tracking = GravityAlignedPose()
+        _ = tracking.angles(referenceFromScreen: screenPose(yaw: 0, pitch: 0))
+        let pose = tracking.angles(referenceFromScreen: screenPose(yaw: yaw, pitch: pitch))
         XCTAssertEqual(pose.x, yaw, accuracy: 0.00001)
         XCTAssertEqual(pose.y, pitch, accuracy: 0.00001)
     }
@@ -114,6 +142,14 @@ final class VRViewportMotionTests: XCTestCase {
                 XCTAssertLessThanOrEqual(abs(moved - reference), abs(drag) + 0.000001)
             }
         }
+    }
+
+    func testDragReversesAtYawLimitEvenWhenEventsShareAFrame() {
+        var viewport = VRViewportMotion()
+        viewport.rotate(yaw: 2, pitch: 0)
+        viewport.rotate(yaw: -0.01, pitch: 0)
+        let view = viewport.angles(device: SIMD2(0.3, 0), tilt: 0, yawLimit: .pi / 2)
+        XCTAssertEqual(view.x, .pi / 2 - 0.01, accuracy: 0.000001)
     }
 
     @MainActor
@@ -195,14 +231,17 @@ final class VRViewportMotionTests: XCTestCase {
         at120Hz.startInertia(SIMD2(1, 0.5))
         at60Hz.startInertia(SIMD2(1, 0.5))
         at120Hz.advanceInertia(interval: 1.0 / 120)
-        XCTAssertGreaterThan(at120Hz.manualAngles.x, 0)
+        let first = at120Hz.angles(device: .zero, tilt: 0, yawLimit: nil)
+        XCTAssertGreaterThan(first.x, 0)
         at120Hz.advanceInertia(interval: 1.0 / 120)
         at60Hz.advanceInertia(interval: 1.0 / 60)
-        XCTAssertEqual(at60Hz.manualAngles.x, at120Hz.manualAngles.x, accuracy: 0.000001)
-        XCTAssertEqual(at60Hz.manualAngles.y, at120Hz.manualAngles.y, accuracy: 0.000001)
+        let sixty = at60Hz.angles(device: .zero, tilt: 0, yawLimit: nil)
+        let oneTwenty = at120Hz.angles(device: .zero, tilt: 0, yawLimit: nil)
+        XCTAssertEqual(sixty.x, oneTwenty.x, accuracy: 0.000001)
+        XCTAssertEqual(sixty.y, oneTwenty.y, accuracy: 0.000001)
         at120Hz.stopInertia()
         at120Hz.advanceInertia(interval: 1.0 / 120)
-        XCTAssertEqual(at60Hz.manualAngles.x, at120Hz.manualAngles.x, accuracy: 0.000001)
+        XCTAssertEqual(sixty.x, at120Hz.angles(device: .zero, tilt: 0, yawLimit: nil).x, accuracy: 0.000001)
     }
 
     func testTransientPinchKeepsBaseFieldOfViewAndUsesNewSliderValue() {
@@ -212,6 +251,26 @@ final class VRViewportMotionTests: XCTestCase {
         XCTAssertLessThan(viewport.fieldOfView(base: settings.constrainedFieldOfView), settings.constrainedFieldOfView)
         XCTAssertEqual(settings.fieldOfView, 80)
         XCTAssertEqual(viewport.fieldOfView(base: 90), 90)
+    }
+
+    func testTouchScaleMatchesPerspectiveAtCentreAndPinchHalvesIt() {
+        var viewport = VRViewportMotion()
+        let settings = VRSettings()
+        let before = viewport.touchAngles(horizontal: 0, vertical: 1, height: 400, settings: settings).y
+        XCTAssertEqual(before, 2 * tan(settings.fieldOfView * .pi / 360) / 400, accuracy: 0.000001)
+        viewport.zoom(scale: 2, base: settings.fieldOfView)
+        let after = viewport.touchAngles(horizontal: 0, vertical: 1, height: 400, settings: settings).y
+        XCTAssertEqual(after, before / 2, accuracy: 0.000001)
+        _ = viewport.angles(device: .zero, tilt: 0, yawLimit: nil, roll: .pi / 2)
+        let rolled = viewport.touchAngles(horizontal: 0, vertical: 1, height: 400, settings: settings)
+        XCTAssertEqual(rolled.x, -after, accuracy: 0.000001)
+        XCTAssertEqual(rolled.y, 0, accuracy: 0.000001)
+    }
+
+    private func screenPose(yaw: Double, pitch: Double, roll: Double = 0) -> simd_quatf {
+        simd_quatf(angle: -Float(yaw), axis: SIMD3<Float>(0, 0, 1))
+            * simd_quatf(angle: Float(.pi / 2 + pitch), axis: SIMD3<Float>(1, 0, 0))
+            * simd_quatf(angle: Float(roll), axis: SIMD3<Float>(0, 0, 1))
     }
 
     func testEdgeDragOnlyAdjustsVolumeOrBrightnessWhenClearlyVertical() {
