@@ -76,6 +76,20 @@ final class VRViewportMotionTests: XCTestCase {
         }
     }
 
+    func testHeadingStaysSteadyWhenTheViewPointsAlmostStraightDownOrUp() {
+        // A phone resting on a table, or held overhead, with a twentieth of a degree of sensor noise.
+        for pitch in [-88.0, 88.5] {
+            var pose = GravityAlignedPose()
+            let base = screenPose(yaw: 0.4, pitch: pitch * .pi / 180)
+            let start = pose.angles(referenceFromScreen: base)
+            for step in 0..<64 {
+                let direction = Float(step) * .pi / 32
+                let noise = simd_quatf(angle: 0.001, axis: SIMD3<Float>(cos(direction), sin(direction), 0))
+                XCTAssertEqual(pose.angles(referenceFromScreen: noise * base).x, start.x, accuracy: 0.005)
+            }
+        }
+    }
+
     func testWorldVerticalTurnPreservesElevationFromRolledAndPitchedReference() {
         for pitch in [-40.0, 0, 40] {
             for roll in [0.0, 0.38, -.pi / 2] {

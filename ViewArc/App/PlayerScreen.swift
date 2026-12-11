@@ -681,14 +681,37 @@ struct PlayerScreen: View {
     }
 
     private var centerControls: some View {
-        HStack(spacing: ArcLayout.isRegularWidth(horizontalSizeClass) ? 68 : 44) {
+        let queued = (queue?.items.count ?? 0) > 1
+        let regular = ArcLayout.isRegularWidth(horizontalSizeClass)
+        // 多出两个换段按钮时收紧间距，窄屏竖放也排得下。
+        return HStack(spacing: regular ? (queued ? 52 : 68) : (queued ? 22 : 44)) {
+            if queued { queueButton(queue?.previous, forward: false) }
             jumpButton("后退 \(seekStep) 秒", symbol: jumpSymbol("gobackward"), delta: -Double(seekStep))
             ArcGlassCircleButton(title: controller.isPlaying ? "暂停" : "播放",
                                  symbol: controller.isPlaying ? "pause.fill" : "play.fill", size: 60) { togglePlayback() }
                 .contentTransition(.symbolEffect(.replace))
             jumpButton("前进 \(seekStep) 秒", symbol: jumpSymbol("goforward"), delta: Double(seekStep))
+            if queued { queueButton(queue?.next, forward: true) }
         }
         .foregroundStyle(.white)
+    }
+
+    private func queueButton(_ entry: PlaybackQueueItem?, forward: Bool) -> some View {
+        let unit = if case .episode? = queue?.current?.kind { "集" } else { "段" }
+        return Button {
+            guard let entry else { return }
+            openQueueItem(entry)
+            setControls(true)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            Label((forward ? "下一" : "上一") + unit, systemImage: forward ? "forward.end.fill" : "backward.end.fill")
+                .labelStyle(.iconOnly)
+                .font(.system(size: 19, weight: .semibold))
+                .frame(width: 48, height: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(PlayerJumpPressStyle())
+        .disabled(entry == nil || queue?.isSwitching == true)
+        .opacity(entry == nil ? 0.35 : 1)
     }
 
     private func jumpSymbol(_ base: String) -> String {

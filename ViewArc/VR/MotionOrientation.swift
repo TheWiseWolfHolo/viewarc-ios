@@ -4,6 +4,8 @@ import simd
 
 enum MotionPrediction {
     static let maximumLead = 0.032
+    /// Below this rotation rate (rad/s) the phone counts as resting and the view holds still.
+    static let restingSpeed = 0.02
 
     static func deviceFromReference(_ orientation: simd_quatf, angularVelocity: SIMD3<Double>,
                                     lead: TimeInterval) -> simd_quatf {
@@ -42,26 +44,22 @@ struct GravityAlignedPose {
     mutating func angles(referenceFromScreen: simd_quatf, zeroRoll: Bool = false) -> SIMD3<Double> {
         let forward = SIMD3<Double>(referenceFromScreen.act(SIMD3(0, 0, -1)))
         let right = SIMD3<Double>(referenceFromScreen.act(SIMD3(1, 0, 0)))
-        let horizontalLength = hypot(forward.x, forward.y)
-        var yaw = atan2(-forward.y, forward.x)
-        var pitch = atan2(forward.z, horizontalLength)
-        if horizontalLength < 1e-5 {
-            // Azimuth is undefined at the pole. Keep the last heading, or use screen right at startup.
-            yaw = previous?.x ?? atan2(-right.x, -right.y)
-        } else if let previous {
-            yaw = Self.nearest(yaw, to: previous.x)
-            let alternateYaw = Self.nearest(yaw + .pi, to: previous.x)
-            let alternatePitch = Self.nearest(.pi - pitch, to: previous.y)
-            pitch = Self.nearest(pitch, to: previous.y)
-            // Both branches describe the same screen normal. At a pole, continue the branch
-            // with the smaller heading change until it crosses back.
-            if cos(previous.y) < 0 || (abs(previous.y) > 1.3 && abs(pitch) > 1.3) {
-                if abs(alternateYaw - previous.x) < abs(yaw - previous.x) {
-                    yaw = alternateYaw
-                    pitch = alternatePitch
-                }
-            }
-        }
+        // Azimuth read from the view direction is ill-conditioned near a pole, where screen right stays
+        // horizontal. Hand over to screen right there, carrying the last roll so the heading stays exact.
+        let heldRoll = previous?.z ?? 0
+        let rightYaw = atan2(-right.x, -right.y) - atan2(sin(heldRoll) * forward.z, cos(heldRoll))
+        let poleBlend = min(max((abs(forward.z) - 0.99) / 0.009, 0), 1)
+        let poleWeight = poleBlend * poleBlend * (3 - 2 * poleBlend)
+        var yaw = hypot(forward.x, forward.y) > 1e-5 ? atan2(-forward.y, forward.x) : rightYaw
+        let target = poleWeight > 0 ? rightYaw : previous?.x ?? yaw
+        yaw = Self.nearest(yaw, to: target)
+        // Both azimuth branches describe the same view direction. Past a pole, keep the one the screen faces.
+        let flipped = Self.nearest(yaw + .pi, to: target)
+        let pastPole = previous.map { cos($0.y) < 0 } ?? false
+        if poleWeight > 0 || pastPole, abs(flipped - target) < abs(yaw - target) { yaw = flipped }
+        yaw += poleWeight * (rightYaw - yaw).remainder(dividingBy: 2 * .pi)
+        if let previous { yaw = Self.nearest(yaw, to: previous.x) }
+        var pitch = atan2(forward.z, forward.x * cos(yaw) - forward.y * sin(yaw))
         if let previous { pitch = Self.nearest(pitch, to: previous.y) }
         let levelRight = SIMD3(-sin(yaw), -cos(yaw), 0.0)
         let levelUp = simd_cross(levelRight, forward)
@@ -194,12 +192,18 @@ final class MotionOrientation: @unchecked Sendable {
             let predicted = MotionPrediction.deviceFromReference(referenceFromDevice.inverse, angularVelocity: angularVelocity,
                                                                   lead: targetTimestamp - motion.timestamp)
             let referenceFromScreen = predicted.inverse * screenToDevice
-            if priorInterfaceOrientation != interface || wasReversed != isReversed, let filtered {
+            let frameChanged = priorInterfaceOrientation != interface || wasReversed != isReversed
+            if frameChanged, let filtered {
                 // Keep looking at the same point when the screen's up direction or the pose convention changes.
                 anchor = SIMD3(filtered.x, filtered.y, 0)
                 pose = GravityAlignedPose()
             }
             var panorama = anchor + pose.angles(referenceFromScreen: referenceFromScreen, zeroRoll: zeroRoll)
+            // Sensor noise and slow yaw drift would creep across a paused frame. Hold the view and absorb the difference.
+            if !frameChanged, let held = filtered, simd_length(angularVelocity) < MotionPrediction.restingSpeed {
+                anchor += held - panorama
+                panorama = held
+            }
             if let previous = filtered, let renderTimestamp {
                 panorama.z = previous.z + (panorama.z - previous.z).remainder(dividingBy: 2 * .pi)
                 let weight = Double(MotionPrediction.filterWeight(angularSpeed: simd_length(angularVelocity),
