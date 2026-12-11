@@ -32,8 +32,11 @@ final class PlaybackGeometryTests: XCTestCase {
         let forward = SIMD3<Float>(0, 0, 1)
         let turned = ProjectionMath.orientation(yaw: .pi / 2, pitch: 0).act(forward)
         XCTAssertEqual(turned.x, 1, accuracy: 0.0001)
-        let recentered = ProjectionMath.relativeDeviceOrientation(reference: .init(angle: 1, axis: SIMD3(0, 0, 1)),
-                                                                  current: .init(angle: 1, axis: SIMD3(0, 0, 1))).act(forward)
+        var tracker = GravityAlignedPose()
+        let device = simd_quatf(angle: 1, axis: SIMD3<Float>(1, 0, 0))
+        _ = tracker.angles(referenceFromScreen: device)
+        let repeated = tracker.angles(referenceFromScreen: device)
+        let recentered = ProjectionMath.orientation(yaw: repeated.x, pitch: repeated.y).act(forward)
         XCTAssertEqual(recentered.z, 1, accuracy: 0.0001)
         let tilt = ProjectionMath.orientation(yaw: 0, pitch: .pi / 3).act(forward)
         XCTAssertEqual(tilt.y, sin(.pi / 3), accuracy: 0.0001)
