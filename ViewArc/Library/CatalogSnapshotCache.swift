@@ -9,6 +9,7 @@ struct CatalogSnapshot<Value> {
 @MainActor
 final class CatalogSnapshotCache {
     enum Shelf: String, Hashable, CaseIterable, Sendable { case libraries, resume, recent, nextUp, favorites, collections }
+    enum SeriesList: Hashable, Sendable { case seasons, episodes(seasonID: String?), nextUp }
 
     struct Directory {
         let items: [MediaItem]
@@ -22,6 +23,7 @@ final class CatalogSnapshotCache {
         case directory(parent: String?, query: String, sort: MediaSort, filter: MediaFilter)
         case item(String)
         case parts(String)
+        case series(String, SeriesList)
 
         var group: Group {
             switch self {
@@ -29,12 +31,20 @@ final class CatalogSnapshotCache {
             case .directory: .directory
             case .item: .item
             case .parts: .parts
+            case .series: .series
+            }
+        }
+
+        var changesWithPlayback: Bool {
+            switch self {
+            case .directory, .series(_, .episodes), .series(_, .nextUp): true
+            default: false
             }
         }
     }
 
     private enum Group: Equatable {
-        case shelf, directory, item, parts
+        case shelf, directory, item, parts, series
 
         var limits: (perAccount: Int, total: Int) {
             switch self {
@@ -42,6 +52,7 @@ final class CatalogSnapshotCache {
             case .directory: (4, 12)
             case .item: (8, 16)
             case .parts: (4, 8)
+            case .series: (8, 24)
             }
         }
     }
@@ -65,6 +76,7 @@ final class CatalogSnapshotCache {
     private let clock = ContinuousClock()
     private var entries: [Key: Entry] = [:]
     private var partsRequests: [Key: PartsRequest] = [:]
+    private var seriesRequests: [Key: UUID] = [:]
     private let disk = ShelfDisk()
     private var diskWork: Task<Void, Never>?
     private var accountEpochs: [String: UUID] = [:]
@@ -121,6 +133,38 @@ final class CatalogSnapshotCache {
         write(item, scope: .item(AppModel.preferenceID(item.id)), for: account)
     }
 
+    func seriesList(_ list: SeriesList, for account: AccountProfile, seriesID: String) -> CatalogSnapshot<[MediaItem]>? {
+        read(.series(AppModel.preferenceID(seriesID), list), for: account)
+    }
+
+    func storeSeriesList(_ items: [MediaItem], _ list: SeriesList, for account: AccountProfile, seriesID: String) {
+        guard items.count <= 600 else { return }
+        write(items, scope: .series(AppModel.preferenceID(seriesID), list), for: account)
+    }
+
+    func refreshSeriesList(_ list: SeriesList, for account: JellyfinAccount, seriesID: String,
+                           client: JellyfinClient) async throws -> [MediaItem] {
+        try Task.checkCancellation()
+        let scope = Scope.series(AppModel.preferenceID(seriesID), list)
+        let key = Key(account: AppModel.preferenceID(account.profile.id), scope: scope)
+        let request = UUID()
+        seriesRequests[key] = request
+        defer { if seriesRequests[key] == request { seriesRequests.removeValue(forKey: key) } }
+        let items: [MediaItem]
+        switch list {
+        case .seasons:
+            items = try await client.seasons(for: account, seriesID: seriesID)
+        case .episodes(let seasonID):
+            items = try await client.episodes(for: account, seriesID: seriesID, seasonID: seasonID)
+        case .nextUp:
+            items = try await client.nextUp(for: account, seriesID: seriesID, limit: 1)
+        }
+        try Task.checkCancellation()
+        guard seriesRequests[key] == request else { throw CancellationError() }
+        storeSeriesList(items, list, for: account.profile, seriesID: seriesID)
+        return items
+    }
+
     func additionalParts(for account: JellyfinAccount, itemID: String, client: JellyfinClient, force: Bool = false) async throws -> [MediaItem] {
         let scope = Scope.parts(AppModel.preferenceID(itemID))
         if !force, let cached: CatalogSnapshot<[MediaItem]> = read(scope, for: account.profile), cached.isFresh {
@@ -147,11 +191,10 @@ final class CatalogSnapshotCache {
         entries[Key(account: id, scope: .shelf(.nextUp))]?.invalidated = true
         entries[Key(account: id, scope: .shelf(.recent))]?.invalidated = true
         entries[Key(account: id, scope: .shelf(.favorites))]?.invalidated = true
-        for key in entries.keys where key.account == id {
-            if case .directory = key.scope {
-                entries[key]?.invalidated = true
-            }
+        for key in entries.keys where key.account == id && key.scope.changesWithPlayback {
+            entries[key]?.invalidated = true
         }
+        seriesRequests = seriesRequests.filter { $0.key.account != id || !$0.key.scope.changesWithPlayback }
         for item in Set([itemID, parentID].compactMap { $0 }) {
             let itemKey = AppModel.preferenceID(item)
             entries[Key(account: id, scope: .item(itemKey))]?.invalidated = true
@@ -165,6 +208,7 @@ final class CatalogSnapshotCache {
         let id = AppModel.preferenceID(account.id)
         accountEpochs[id] = UUID()
         entries = entries.filter { $0.key.account != id }
+        seriesRequests = seriesRequests.filter { $0.key.account != id }
         let pending = partsRequests.keys.filter { $0.account == id }
         for key in pending { partsRequests.removeValue(forKey: key)?.task.cancel() }
         diskWork = Task(priority: .utility) { [previous = diskWork, disk] in
@@ -184,9 +228,15 @@ final class CatalogSnapshotCache {
         }
 
         func store(_ items: [MediaItem], shelf: Shelf, accountID: String) {
-            guard let url = file(shelf, accountID: accountID), let directory,
-                  let data = try? JSONSerialization.data(withJSONObject: items.prefix(48).map(shelfRecord)),
-                  data.count <= 512 * 1024 else { return }
+            guard let url = file(shelf, accountID: accountID), let directory else { return }
+            let records = items.prefix(48).map(shelfRecord)
+            let byteLimit = 512 * 1024
+            guard var data = try? JSONSerialization.data(withJSONObject: records) else { return }
+            if data.count > byteLimit {
+                let compact = records.map { $0.filter { $0.key != "ImageBlurHashes" } }
+                guard let encoded = try? JSONSerialization.data(withJSONObject: compact), encoded.count <= byteLimit else { return }
+                data = encoded
+            }
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -232,6 +282,15 @@ final class CatalogSnapshotCache {
             record["ParentBackdropImageTags"] = item.artwork.parentBackdropImageTags
             record["ParentThumbItemId"] = item.artwork.parentThumbItemID
             record["ParentThumbImageTag"] = item.artwork.parentThumbImageTag
+            record["ParentLogoItemId"] = item.artwork.parentLogoItemID
+            record["ParentLogoImageTag"] = item.artwork.parentLogoImageTag
+            var hashes: [String: [String: String]] = [:]
+            for image in item.images(preferred: [.backdrop, .thumb, .logo, .primary]) {
+                if let hash = image.blurHash, (6...166).contains(hash.utf8.count) {
+                    hashes[image.kind.rawValue, default: [:]][image.tag] = hash
+                }
+            }
+            if !hashes.isEmpty { record["ImageBlurHashes"] = hashes }
             var userData: [String: Any] = ["IsFavorite": item.isFavorite, "Played": item.isPlayed]
             userData["PlaybackPositionTicks"] = item.positionTicks
             userData["LastPlayedDate"] = item.userData?.lastPlayedDate

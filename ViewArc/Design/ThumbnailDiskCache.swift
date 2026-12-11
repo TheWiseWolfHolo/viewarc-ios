@@ -60,11 +60,19 @@ actor ThumbnailDiskCache {
         self.byteLimit = byteLimit
     }
 
-    func prewarm() { _ = prepare() }
-
     func data(for key: ThumbnailCacheKey, generation: Int) -> Data? {
-        guard permits(key, generation: generation), prepare(), var entry = entries?[key],
-              let file = fileURL(key) else { return nil }
+        guard permits(key, generation: generation), let file = fileURL(key) else { return nil }
+        // A cold hit needs only this file. Build the full index when counting or making room for writes.
+        let record: Entry?
+        if let entries {
+            record = entries[key]
+        } else {
+            guard let folder = accountURL(key.accountDigest),
+                  let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return nil }
+            record = entryInfo(at: file)
+        }
+        guard var entry = record else { return nil }
         let now = Date()
         guard now.timeIntervalSince(entry.written) < Self.maxAge,
               let data = try? Data(contentsOf: file), data.count == entry.bytes else {
