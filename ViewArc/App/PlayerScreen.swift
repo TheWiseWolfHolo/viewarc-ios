@@ -834,7 +834,7 @@ struct PlayerScreen: View {
             if let error = controller.errorMessage {
                 Text(error).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            Button("重试此片源") { retry(from: controller.position) }.buttonStyle(.borderedProminent)
+            Button("重试此片源") { retry(from: controller.position) }.buttonStyle(ArcPrimaryButtonStyle(width: 160, height: 44, onDarkMedia: true))
             ShareLink(item: diagnosticText) { Label("分享诊断", systemImage: "square.and.arrow.up") }
             if account != nil, presentation.input.route.mode != .transcode {
                 Button("返回查看兼容选项") {

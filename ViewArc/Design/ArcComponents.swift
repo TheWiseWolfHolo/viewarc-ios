@@ -163,14 +163,11 @@ struct ArcFilterPill: View {
                 if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
                 Text(title).lineLimit(1).monospacedDigit()
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(selected ? ArcTheme.accent : ArcTheme.textPrimary)
-            .padding(.horizontal, 12)
+            .font(.subheadline.weight(selected ? .semibold : .regular))
+            .foregroundStyle(selected ? ArcTheme.canvasPrimary : ArcTheme.textPrimary)
+            .padding(.horizontal, 13)
             .frame(minHeight: compact ? 32 : 34)
-            .background(selected ? ArcTheme.surfacePillSelected : ArcTheme.surfacePill, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(selected ? ArcTheme.accent.opacity(0.55) : ArcTheme.strokeHairline, lineWidth: selected ? 1 : 0.5)
-            }
+            .background(selected ? ArcTheme.textPrimary : ArcTheme.surfacePill, in: Capsule())
             .frame(minHeight: compact ? 36 : 44).contentShape(Rectangle())
         }
         .buttonStyle(ArcSpringPressStyle())
@@ -190,7 +187,7 @@ struct ArcPosterCard<Content: View>: View {
             artwork()
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(ArcTheme.textPrimary)
                     .lineLimit(1)
                 if watched {
@@ -199,7 +196,7 @@ struct ArcPosterCard<Content: View>: View {
                 }
             }
             if let subtitle {
-                Text(subtitle).font(.caption).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+                Text(subtitle).font(.caption2).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -372,8 +369,7 @@ struct ArcPrimaryButtonStyle: ButtonStyle {
             .font(.headline)
             .frame(minWidth: width, maxWidth: width ?? .infinity, minHeight: height)
             .foregroundStyle(onDarkMedia ? Color(hex: 0x080A0F) : ArcTheme.ctaForeground)
-            .background(onDarkMedia ? Color.white : ArcTheme.ctaBackground, in: Capsule())
-            .shadow(color: onDarkMedia ? .white.opacity(0.20) : ArcTheme.accent.opacity(0.14), radius: 12, x: 0, y: 4)
+            .background(onDarkMedia ? Color.white : ArcTheme.ctaBackground, in: RoundedRectangle(cornerRadius: ArcRadius.sm, style: .continuous))
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.965 : 1)
             .opacity(isEnabled ? 1 : 0.45)
             .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
@@ -386,7 +382,8 @@ struct ArcHairlineProgress: View {
 
     var body: some View {
         let fraction = min(1, max(0, value))
-        let trackColor = onDarkMedia ? Color.white.opacity(0.28) : Color.primary.opacity(0.14)
+        let trackColor = onDarkMedia ? Color.white.opacity(0.30) : Color.primary.opacity(0.14)
+        let fillColor = onDarkMedia ? Color.white : ArcTheme.accent
         Canvas { context, size in
             guard size.width > 0, size.height > 0 else { return }
             let radius = size.height / 2
@@ -395,11 +392,7 @@ struct ArcHairlineProgress: View {
             let fillWidth = size.width * fraction
             if fillWidth > 0 {
                 let filled = CGRect(x: 0, y: 0, width: fillWidth, height: size.height)
-                let gradient = Gradient(colors: [ArcTheme.accent, Color(hex: 0x7DD3FC)])
-                context.fill(
-                    Path(roundedRect: filled, cornerRadius: radius),
-                    with: .linearGradient(gradient, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0))
-                )
+                context.fill(Path(roundedRect: filled, cornerRadius: radius), with: .color(fillColor))
             }
         }
         .frame(height: 3)
@@ -439,8 +432,8 @@ struct ArcSkeletonGrid: View {
     var count = 9
 
     var body: some View {
-        let minWidth: CGFloat = ratio > 1 ? (regularWidth ? 220 : 164) : (regularWidth ? 152 : 112)
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 12)], spacing: 14) {
+        let minWidth: CGFloat = ratio > 1 ? (regularWidth ? 220 : 164) : (regularWidth ? 152 : 108)
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth), spacing: 10)], spacing: 18) {
             ForEach(0..<count, id: \.self) { _ in
                 VStack(alignment: .leading, spacing: 6) {
                     RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
@@ -649,13 +642,13 @@ struct ArcScrubber: View {
                 Capsule().fill(.white.opacity(0.24)).frame(height: height)
                 if hasDuration {
                     Capsule().fill(.white.opacity(0.46)).frame(width: width * fraction(buffered), height: height)
-                    Capsule().fill(ArcTheme.progressGradient).frame(width: width * fraction(position), height: height)
+                    Capsule().fill(.white).frame(width: width * fraction(position), height: height)
                     ForEach(Array(chapters.enumerated()), id: \.offset) { _, time in
                         Capsule().fill(.black.opacity(0.72)).frame(width: 2, height: height)
                             .offset(x: min(max(0, width - 2), width * fraction(time)))
                     }
                     Circle().fill(.white).frame(width: knob)
-                        .shadow(color: editing ? ArcTheme.accent.opacity(0.70) : .clear, radius: 5)
+                        .shadow(color: .black.opacity(editing ? 0.5 : 0.25), radius: 4)
                         .offset(x: width * fraction(position) - knob / 2)
                 }
             }

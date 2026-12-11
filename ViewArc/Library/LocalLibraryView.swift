@@ -98,7 +98,7 @@ struct LocalLibraryView: View {
         } description: {
             Text("从「文件」添加视频或文件夹，也可以把片子拷进「我的 iPhone」或「我的 iPad」下的 ViewArc 文件夹。外挂字幕和视频放在一起、文件名相同即可。")
         } actions: {
-            Button("添加视频") { importing = .files }.buttonStyle(.borderedProminent)
+            Button("添加视频") { importing = .files }.buttonStyle(ArcPrimaryButtonStyle(width: 160, height: 44))
             Button("添加文件夹") { importing = .folder }
         }
         .listRowBackground(Color.clear)
@@ -251,7 +251,7 @@ private struct LocalPlayerHost: View {
             if let failure {
                 Image(systemName: "exclamationmark.circle").font(.title)
                 Text(failure).multilineTextAlignment(.center)
-                Button("关闭") { dismiss() }.buttonStyle(.borderedProminent)
+                Button("关闭") { dismiss() }.buttonStyle(ArcPrimaryButtonStyle(width: 160, height: 44, onDarkMedia: true))
             } else {
                 ProgressView("正在读取文件")
                 Button("取消") { dismiss() }.frame(minHeight: 44)

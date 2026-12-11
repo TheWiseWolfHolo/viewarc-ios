@@ -415,18 +415,7 @@ private struct HomeHeroCarousel: View {
             MediaArtwork(model: model, account: account, item: item, width: 960,
                          ratio: max(0.01, proxy.size.width / max(1, proxy.size.height)),
                          preferred: [.backdrop, .thumb, .primary], rounded: false)
-                .overlay {
-                    ZStack {
-                        ArcTheme.homeHeroScrim
-                        RadialGradient(
-                            colors: [ArcTheme.accent.opacity(0.16), .clear],
-                            center: .bottom,
-                            startRadius: 12,
-                            endRadius: 240
-                        )
-                    }
-                    .allowsHitTesting(false)
-                }
+                .overlay { ArcTheme.heroScrim.allowsHitTesting(false) }
                 .overlay(alignment: .bottom) {
                     Group {
                         if compactHeight {
@@ -454,7 +443,7 @@ private struct HomeHeroCarousel: View {
     }
 
     private func metadata(for item: MediaItem) -> some View {
-        Text([item.productionYear.map { String($0) }, item.catalogDuration,
+        Text([item.genres.first, item.productionYear.map { String($0) }, item.catalogDuration,
               item.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
             .font(.footnote.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
     }
@@ -511,17 +500,17 @@ private struct HomeHeroTitle: View {
         ZStack {
             if colorScheme == .light || !hasLogo {
                 Text(item.name)
-                    .font(.title.bold())
-                    .lineLimit(2)
+                    .font(.largeTitle.bold())
+                    .lineLimit(2).minimumScaleFactor(0.8)
             }
             if colorScheme == .dark {
-                MediaArtwork(model: model, account: account, item: item, width: 480, ratio: 4,
-                             preferred: [.logo], fit: true, rounded: false,
+                MediaArtwork(model: model, account: account, item: item, width: 640, ratio: 3,
+                             preferred: [.logo], fit: true, rounded: false, contentAlignment: .bottom,
                              onImageAvailability: { hasLogo = $0 })
-                    .frame(maxHeight: hasLogo ? 56 : 0)
+                    .frame(maxHeight: hasLogo ? 100 : 0)
             }
         }
-        .frame(maxWidth: 280)
+        .frame(maxWidth: 300)
         .multilineTextAlignment(.center)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.name)
@@ -545,16 +534,14 @@ private struct LibraryArtworkCard: View {
                     .allowsHitTesting(false)
             }
             .overlay(alignment: .bottomLeading) {
-                Label(library.name, systemImage: library.collectionSymbol)
-                    .font(.headline).foregroundStyle(.white).lineLimit(1)
+                Text(library.name)
+                    .font(.title3.bold()).foregroundStyle(.white).lineLimit(1)
                     .shadow(color: .black.opacity(0.42), radius: 4, x: 0, y: 1)
-                    .padding(12)
+                    .padding(14)
             }
             .clipShape(shape)
             .overlay {
-                shape.strokeBorder(colorScheme == .dark ? AnyShapeStyle(ArcTheme.cardSpecularBorder) : AnyShapeStyle(ArcTheme.strokeHairline),
-                                   lineWidth: 0.5)
-                    .allowsHitTesting(false)
+                shape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
             }
             .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 8, x: 0, y: 3)
     }
@@ -572,8 +559,7 @@ struct LibrariesView: View {
     private var pageInset: CGFloat { ArcLayout.pageInset(regularWidth: regularWidth) }
 
     var body: some View {
-        let minWidth: CGFloat = regularWidth ? 240 : 168
-        let columns = [GridItem(.adaptive(minimum: minWidth), spacing: 12)]
+        let columns = [GridItem(.adaptive(minimum: 300), spacing: 12)]
         ScrollView {
             VStack(spacing: 16) {
                 localEntry

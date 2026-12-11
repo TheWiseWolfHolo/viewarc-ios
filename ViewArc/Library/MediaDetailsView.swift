@@ -40,6 +40,7 @@ struct MediaDetailsView: View {
     @State private var didAutoplay = false
     @State private var hasHeroLogo = false
     @State private var scrolledPastHero = false
+    @State private var viewportHeight: CGFloat = 844
     @State private var detectedVRBadge: String?
 
     private struct VRDetectionKey: Hashable {
@@ -81,7 +82,7 @@ struct MediaDetailsView: View {
     private var favorite: Bool { model.userData.value(.favorite, item: item, account: account) }
     private var watched: Bool { model.userData.value(.watched, item: item, account: account) }
     private var heroHeight: CGFloat {
-        ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact)
+        ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact, viewportHeight: viewportHeight)
     }
     private var externalLinks: [MediaExternalLink] {
         item.externalURLs.filter { $0.url?.hasPrefix("https://") == true }
@@ -110,11 +111,12 @@ struct MediaDetailsView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 hero
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 20) {
                     metadataHeader
 
                     if item.isPlayable || source != nil {
                         playbackActions
+                        secondaryActions
                         if preparingPlayback || waitingForAutoplay { ProgressView("正在准备播放").font(.subheadline) }
                         if let compatibilityAttempt {
                             ViewThatFits(in: .horizontal) {
@@ -153,6 +155,7 @@ struct MediaDetailsView: View {
         }
         .background(ArcPalette.background)
         .ignoresSafeArea(.container, edges: .top)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { if $0.isFinite && $0 > 0 { viewportHeight = $0 } }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top > height * 0.7
         } action: { _, visible in
@@ -267,21 +270,20 @@ struct MediaDetailsView: View {
     }
 
     private var metadataHeader: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 7) {
-                let fields = [item.productionYear.map { String($0) }, item.catalogDuration].compactMap { $0 }
-                if !fields.isEmpty { Text(fields.joined(separator: " · ")).foregroundStyle(ArcTheme.textSecondary) }
-                if let score = item.catalogRating {
-                    Label(score, systemImage: "star.fill").foregroundStyle(ArcTheme.ratingGold)
-                }
-                if watched {
-                    Label("已观看", systemImage: "checkmark").foregroundStyle(ArcTheme.watched)
-                }
-                technicalBadges
+        let fields = [item.genres.first, item.productionYear.map { String($0) }, item.catalogDuration,
+                      item.catalogRating.map { "★ \($0)" }].compactMap { $0 }
+        return VStack(alignment: regularWidth ? .leading : .center, spacing: 10) {
+            if !fields.isEmpty {
+                Text(fields.joined(separator: " · "))
+                    .font(.footnote.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
             }
-            .font(.subheadline.monospacedDigit()).lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { technicalBadges }
+                ScrollView(.horizontal) { HStack(spacing: 6) { technicalBadges } }.scrollIndicators(.hidden)
+            }
         }
-        .scrollIndicators(.hidden).scrollClipDisabled()
+        .frame(maxWidth: .infinity, alignment: regularWidth ? .leading : .center)
+        .padding(.top, 2)
     }
 
     @ViewBuilder private var technicalBadges: some View {
@@ -329,52 +331,61 @@ struct MediaDetailsView: View {
     }
 
     private var playbackActions: some View {
-        HStack(spacing: 8) {
+        VStack(spacing: 10) {
             Button(action: startFromResume) {
-                VStack(spacing: 3) {
-                    Label(hasResume ? "继续观看" : "播放", systemImage: "play.fill")
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                    if hasResume, let ticks = resumeItem.runtimeTicks, ticks > 0 {
-                        let position = model.userData.positionTicks(for: resumeItem, account: account)
-                        if let remaining = catalogRemainingTime(runtimeTicks: ticks, positionTicks: position) {
-                            Text(remaining).font(.caption.monospacedDigit()).lineLimit(1)
-                                .minimumScaleFactor(0.75).opacity(0.78)
-                        }
-                        ArcHairlineProgress(value: resumeSeconds / (Double(ticks) / 1e7), onDarkMedia: colorScheme == .light)
-                            .opacity(0.72)
-                    }
-                }.padding(.horizontal, 16).padding(.vertical, 8)
+                Label(hasResume ? "继续观看" : "播放", systemImage: "play.fill")
+                    .lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal, 16)
             }
             .buttonStyle(ArcPrimaryButtonStyle())
+            if hasResume, let ticks = resumeItem.runtimeTicks, ticks > 0 {
+                let position = model.userData.positionTicks(for: resumeItem, account: account)
+                HStack(spacing: 10) {
+                    ArcHairlineProgress(value: resumeSeconds / (Double(ticks) / 1e7))
+                    if let remaining = catalogRemainingTime(runtimeTicks: ticks, positionTicks: position) {
+                        Text(remaining).font(.caption.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary).fixedSize()
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: regularWidth ? 360 : .infinity)
+        .frame(maxWidth: .infinity, alignment: regularWidth ? .leading : .center)
+        .disabled(preparingPlayback || waitingForAutoplay)
+    }
+
+    private var secondaryActions: some View {
+        HStack(spacing: 0) {
             if hasResume {
                 Button(action: startFromBeginning) {
-                    CatalogActionCircle(title: "从头播放", symbol: "gobackward")
+                    CatalogActionTile(title: "从头播放", symbol: "gobackward")
                 }.buttonStyle(ArcSpringPressStyle())
             }
-            Button {
-                change(.favorite, !favorite)
-            } label: {
-                CatalogActionCircle(title: favorite ? "取消收藏" : "收藏",
-                                    symbol: favorite ? "heart.fill" : "heart", favorite: favorite)
+            Button { change(.favorite, !favorite) } label: {
+                CatalogActionTile(title: favorite ? "已收藏" : "收藏", symbol: favorite ? "heart.fill" : "heart",
+                                  tint: favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
                     .symbolEffect(.bounce, value: favorite)
             }
             .buttonStyle(ArcSpringPressStyle())
             .disabled(model.userData.isPending(.favorite, item: item, account: account))
-            Menu {
-                Button(watched ? "取消已观看" : "标记已观看", systemImage: watched ? "circle" : "checkmark.circle") {
-                    change(.watched, !watched)
-                }.disabled(model.userData.isPending(.watched, item: item, account: account))
-                if !externalLinks.isEmpty { Divider() }
-                ForEach(externalLinks, id: \.self) { link in
-                    if let raw = link.url, let url = URL(string: raw) {
-                        Link(link.name ?? "查看外部资料", destination: url)
+            Button { change(.watched, !watched) } label: {
+                CatalogActionTile(title: watched ? "已观看" : "标记已看", symbol: watched ? "checkmark.circle.fill" : "checkmark.circle",
+                                  tint: watched ? ArcTheme.watched : ArcTheme.textPrimary)
+            }
+            .buttonStyle(ArcSpringPressStyle())
+            .disabled(model.userData.isPending(.watched, item: item, account: account))
+            if !externalLinks.isEmpty {
+                Menu {
+                    ForEach(externalLinks, id: \.self) { link in
+                        if let raw = link.url, let url = URL(string: raw) {
+                            Link(link.name ?? "查看外部资料", destination: url)
+                        }
                     }
-                }
-            } label: {
-                CatalogActionCircle(title: "更多", symbol: "ellipsis")
-            }.buttonStyle(ArcSpringPressStyle())
+                } label: {
+                    CatalogActionTile(title: "资料", symbol: "link")
+                }.buttonStyle(ArcSpringPressStyle())
+            }
         }
-        .frame(maxWidth: regularWidth ? 440 : nil, alignment: .leading)
+        .frame(maxWidth: regularWidth ? 360 : .infinity)
+        .frame(maxWidth: .infinity, alignment: regularWidth ? .leading : .center)
         .disabled(preparingPlayback || waitingForAutoplay)
     }
 
@@ -445,7 +456,6 @@ struct MediaDetailsView: View {
 
     @ViewBuilder private var streamDetails: some View {
         if let source {
-            let cardShape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
             DisclosureGroup("媒体与流信息") {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
                     if let container = source.container { specification("容器", value: container.uppercased()) }
@@ -454,14 +464,7 @@ struct MediaDetailsView: View {
                     if let bitrate = source.bitrate { specification("码率", value: String(format: "%.1f Mbps", Double(bitrate) / 1e6)) }
                 }.monospacedDigit().font(.subheadline).padding(.vertical, 8)
             }
-            .padding(12)
-            .background(ArcTheme.surfaceCard, in: cardShape)
-            .overlay {
-                if colorScheme == .dark {
-                    cardShape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
-                }
-            }
-            .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
+            .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -502,20 +505,19 @@ struct MediaDetailsView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(ArcTheme.textPrimary)
                 .padding(.horizontal, 12).frame(minHeight: 44)
-                .background(ArcTheme.surfaceCard, in: .rect(cornerRadius: ArcRadius.sm))
-                .overlay {
-                    RoundedRectangle(cornerRadius: ArcRadius.sm).strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
+                .background(ArcTheme.surfacePill, in: .rect(cornerRadius: ArcRadius.sm))
                 .fixedSize(horizontal: true, vertical: false)
         }.buttonStyle(ArcSpringPressStyle())
     }
 
     @ViewBuilder private func mediaOptions(_ source: MediaSourceInfo, sources: [MediaSourceInfo]) -> some View {
         if sources.count > 1 || source.audioStreams.count > 1 || !source.subtitleStreams.isEmpty {
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) { trackMenus(source, sources: sources) }
-            }.scrollIndicators(.hidden).scrollClipDisabled()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 22) { trackMenus(source, sources: sources) }
+                ScrollView(.horizontal) { HStack(spacing: 22) { trackMenus(source, sources: sources) } }
+                    .scrollIndicators(.hidden)
+            }
+            .frame(maxWidth: .infinity, alignment: regularWidth ? .leading : .center)
         }
     }
 
@@ -584,18 +586,14 @@ struct MediaDetailsView: View {
     }
 
     private func optionLabel(_ title: String, symbol: String, selected: Bool) -> some View {
-        Label(title, systemImage: symbol)
-            .font(.subheadline.weight(.semibold)).lineLimit(1)
-            .foregroundStyle(selected ? ArcTheme.accent : ArcTheme.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(height: 36)
-            .background(selected ? ArcTheme.surfacePillSelected : ArcTheme.surfacePill, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(selected ? ArcTheme.accent.opacity(0.55) : ArcTheme.strokeHairline,
-                                       lineWidth: selected ? 1 : 0.5)
-                    .allowsHitTesting(false)
-            }
-            .frame(minHeight: 44).contentShape(Rectangle())
+        HStack(spacing: 5) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(title).lineLimit(1)
+            Image(systemName: "chevron.up.chevron.down").font(.caption2).accessibilityHidden(true)
+        }
+        .font(.footnote.weight(selected ? .semibold : .regular))
+        .foregroundStyle(selected ? ArcTheme.textPrimary : ArcTheme.textSecondary)
+        .frame(minHeight: 44).contentShape(Rectangle())
     }
 
     private func reload(force: Bool = false) async {
@@ -775,6 +773,21 @@ struct MediaDetailsView: View {
 
 }
 
+private struct CatalogActionTile: View {
+    let title: String
+    let symbol: String
+    var tint = ArcTheme.textPrimary
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: symbol).font(.title3).foregroundStyle(tint).frame(height: 24).accessibilityHidden(true)
+            Text(title).font(.caption2).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .contentShape(Rectangle())
+    }
+}
+
 struct CatalogActionCircle: View {
     let title: String
     let symbol: String
@@ -786,8 +799,7 @@ struct CatalogActionCircle: View {
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(favorite ? ArcTheme.favorite : ArcTheme.textPrimary)
             .frame(width: 44, height: 44)
-            .background(favorite ? ArcTheme.favorite.opacity(0.14) : ArcTheme.surfaceCard, in: Circle())
-            .overlay { Circle().strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false) }
+            .background(ArcTheme.surfacePill, in: Circle())
             .contentShape(Circle())
     }
 }
@@ -826,12 +838,10 @@ struct PlayerPresentation: Identifiable {
 struct MediaSynopsis: View {
     let text: String
     @Binding var expanded: Bool
-    @Environment(\.colorScheme) private var colorScheme
     @State private var fullHeight: CGFloat = 0
     @State private var visibleHeight: CGFloat = 0
 
     var body: some View {
-        let cardShape = RoundedRectangle(cornerRadius: ArcRadius.md, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             synopsisText.lineLimit(expanded ? nil : 3).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -858,21 +868,13 @@ struct MediaSynopsis: View {
                 Button(expanded ? "收起简介" : "展开简介") {
                     withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
                 }
-                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+                .font(.subheadline.weight(.semibold)).foregroundStyle(ArcTheme.textPrimary).frame(minHeight: 44)
             }
         }
-        .padding(12)
-        .background(ArcTheme.surfaceCard, in: cardShape)
-        .overlay {
-            if colorScheme == .dark {
-                cardShape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5).allowsHitTesting(false)
-            }
-        }
-        .shadow(color: colorScheme == .light ? ArcTheme.cardShadow : .clear, radius: 6, x: 0, y: 2)
     }
 
     private var synopsisText: some View {
-        Text(text).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4)
+        Text(text).font(.subheadline).foregroundStyle(ArcTheme.textSecondary).lineSpacing(4)
     }
 }
 

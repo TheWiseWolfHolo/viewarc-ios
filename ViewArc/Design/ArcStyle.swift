@@ -98,8 +98,7 @@ struct MediaArtwork: View {
             .clipShape(shape)
             .overlay {
                 if !fit, rounded {
-                    shape.strokeBorder(colorScheme == .dark ? AnyShapeStyle(ArcTheme.cardSpecularBorder) : AnyShapeStyle(ArcTheme.strokeHairline),
-                                       lineWidth: 0.5)
+                    shape.strokeBorder(ArcTheme.strokeHairline, lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
             }
@@ -152,7 +151,8 @@ struct ArcDetailHero<Title: View>: View {
     var body: some View {
         let motionDisabled = reduceMotion
         let heroHeight = height
-        let inset = ArcLayout.pageInset(regularWidth: ArcLayout.isRegularWidth(horizontalSizeClass))
+        let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
+        let inset = ArcLayout.pageInset(regularWidth: regularWidth)
         GeometryReader { proxy in
             MediaArtwork(model: model, account: account, item: item, width: 1280,
                          ratio: max(0.01, proxy.size.width / heroHeight), preferred: [.backdrop, .thumb, .primary], rounded: false)
@@ -168,12 +168,13 @@ struct ArcDetailHero<Title: View>: View {
                     let y = motionDisabled ? 0 : proxy.frame(in: .scrollView(axis: .vertical)).minY
                     Rectangle().frame(height: heroHeight + max(0, y))
                 }
-                .overlay { ArcTheme.heroBackdropScrim.allowsHitTesting(false) }
-                .overlay(alignment: .bottomLeading) {
+                .overlay { ArcTheme.heroScrim.allowsHitTesting(false) }
+                .overlay(alignment: regularWidth ? .bottomLeading : .bottom) {
                     title()
                         .foregroundStyle(ArcTheme.textPrimary)
+                        .multilineTextAlignment(regularWidth ? .leading : .center)
                         .padding(.horizontal, inset)
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 4)
                 }
         }
         .frame(height: height)

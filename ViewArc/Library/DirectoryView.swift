@@ -52,10 +52,6 @@ struct DirectoryView: View {
     private var context: LoadContext {
         LoadContext(query: query.trimmingCharacters(in: .whitespacesAndNewlines), sort: sort, filter: filter, vrOnly: vrOnly)
     }
-    private var advancedCount: Int {
-        [!filter.genres.isEmpty, !filter.years.isEmpty, !filter.tags.isEmpty, filter.nameStartsWithOrGreater != nil]
-            .filter { $0 }.count
-    }
     private var hasFilters: Bool { filter != MediaFilter() || vrOnly }
     private var regularWidth: Bool { ArcLayout.isRegularWidth(horizontalSizeClass) }
     private var pageInset: CGFloat { ArcLayout.pageInset(regularWidth: regularWidth) }
@@ -71,11 +67,13 @@ struct DirectoryView: View {
 
     var body: some View {
         listing
+            // 空状态和报错视图按内容大小排版，不撑满时顶部的筛选摘要会跟着挤到屏幕中间。
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ArcPalette.background)
             .navigationTitle(folder?.name ?? "全部媒体")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "搜索媒体")
-            .safeAreaInset(edge: .top, spacing: 8) { if folder != nil { filters } }
+            .safeAreaInset(edge: .top, spacing: 8) { if hasFilters { filterSummary } }
             .navigationDestination(isPresented: $showingPeople) {
                 PeopleDirectoryView(model: model, account: account, initialLibrary: folder)
             }
@@ -118,6 +116,9 @@ struct DirectoryView: View {
     }
 
     @ToolbarContentBuilder private var directoryToolbar: some ToolbarContent {
+        if folder != nil {
+            ToolbarItem(placement: .primaryAction) { filterMenu }
+        }
         ToolbarItem(placement: .primaryAction) {
             Menu {
                 Picker("排序", selection: $sort) {
@@ -129,70 +130,75 @@ struct DirectoryView: View {
                 if folder != nil {
                     Button("按此库浏览演员", systemImage: "person.2") { showingPeople = true }
                 }
-            } label: { Label("排序与显示方式", systemImage: "line.3.horizontal.decrease.circle") }
+            } label: { Label("排序与显示方式", systemImage: "arrow.up.arrow.down") }
         }
     }
 
-    private var filters: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                ArcFilterPill(title: "全部", selected: !hasFilters, action: resetFilters)
-                ArcFilterPill(title: "未观看", selected: filter.playState == .unplayed) {
-                    filter.playState = filter.playState == .unplayed ? nil : .unplayed
-                }
-                ArcFilterPill(title: "VR", selected: vrOnly) { vrOnly.toggle() }
-                ArcFilterPill(title: "4K · 8K", selected: filter.is4K == true) {
-                    filter.is4K = filter.is4K == true ? nil : true
-                }
-                ArcFilterPill(title: "有字幕", selected: filter.hasSubtitles == true) {
-                    filter.hasSubtitles = filter.hasSubtitles == true ? nil : true
-                }
-                ArcFilterPill(title: "含子文件夹", selected: filter.recursive == true) {
-                    filter.recursive = filter.recursive == true ? nil : true
-                }
-                advancedMenu
-            }
-        }
-        .contentMargins(.horizontal, pageInset, for: .scrollContent)
-        .scrollIndicators(.hidden)
-        .background(ArcPalette.background.opacity(0.92))
-        .overlay(alignment: .bottom) { Rectangle().fill(ArcTheme.strokeHairline).frame(height: 0.5) }
-    }
-
-    private var advancedMenu: some View {
+    private var filterMenu: some View {
         Menu {
-            if let serverFilters {
-                Picker("类型", selection: Binding(get: { filter.genres.first }, set: { filter.genres = $0.map { [$0] } ?? [] })) {
-                    Text("不限").tag(nil as String?)
-                    ForEach(serverFilters.genres, id: \.name) { Text($0.name).tag(Optional($0.name)) }
-                }
-                Picker("年份", selection: Binding(get: { filter.years.first }, set: { filter.years = $0.map { [$0] } ?? [] })) {
-                    Text("不限").tag(nil as Int?)
-                    ForEach(serverFilters.years, id: \.self) { Text(String($0)).tag(Optional($0)) }
-                }
-                Picker("标签", selection: Binding(get: { filter.tags.first }, set: { filter.tags = $0.map { [$0] } ?? [] })) {
-                    Text("不限").tag(nil as String?)
-                    ForEach(visibleMediaTags(serverFilters.tags), id: \.self) { Text($0).tag(Optional($0)) }
-                }
-            } else if let filterIssue {
-                Text(filterIssue)
-                Button("重试") { Task { await loadFilters() } }
+            Section {
+                Toggle("未观看", isOn: Binding(get: { filter.playState == .unplayed }, set: { filter.playState = $0 ? .unplayed : nil }))
+                Toggle("VR", isOn: $vrOnly)
+                Toggle("4K · 8K", isOn: Binding(get: { filter.is4K == true }, set: { filter.is4K = $0 ? true : nil }))
+                Toggle("有字幕", isOn: Binding(get: { filter.hasSubtitles == true }, set: { filter.hasSubtitles = $0 ? true : nil }))
+                Toggle("含子文件夹", isOn: Binding(get: { filter.recursive == true }, set: { filter.recursive = $0 ? true : nil }))
             }
-            Picker("按首字母开始", selection: $filter.nameStartsWithOrGreater) {
-                Text("全部").tag(nil as String?)
-                ForEach("ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init), id: \.self) { Text($0).tag(Optional($0)) }
+            Section {
+                if let serverFilters {
+                    Picker("类型", selection: Binding(get: { filter.genres.first }, set: { filter.genres = $0.map { [$0] } ?? [] })) {
+                        Text("不限").tag(nil as String?)
+                        ForEach(serverFilters.genres, id: \.name) { Text($0.name).tag(Optional($0.name)) }
+                    }.pickerStyle(.menu)
+                    Picker("年份", selection: Binding(get: { filter.years.first }, set: { filter.years = $0.map { [$0] } ?? [] })) {
+                        Text("不限").tag(nil as Int?)
+                        ForEach(serverFilters.years, id: \.self) { Text(String($0)).tag(Optional($0)) }
+                    }.pickerStyle(.menu)
+                    Picker("标签", selection: Binding(get: { filter.tags.first }, set: { filter.tags = $0.map { [$0] } ?? [] })) {
+                        Text("不限").tag(nil as String?)
+                        ForEach(visibleMediaTags(serverFilters.tags), id: \.self) { Text($0).tag(Optional($0)) }
+                    }.pickerStyle(.menu)
+                } else if let filterIssue {
+                    Text(filterIssue)
+                    Button("重新载入筛选项") { Task { await loadFilters() } }
+                }
+                Picker("按首字母开始", selection: $filter.nameStartsWithOrGreater) {
+                    Text("全部").tag(nil as String?)
+                    ForEach("ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init), id: \.self) { Text($0).tag(Optional($0)) }
+                }.pickerStyle(.menu)
+            }
+            if hasFilters {
+                Button("清除筛选", systemImage: "xmark.circle", action: resetFilters)
             }
         } label: {
-            Label(advancedCount == 0 ? "更多筛选" : "更多筛选 · \(advancedCount)", systemImage: "slider.horizontal.3")
-                .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(minHeight: 34)
-                .background(advancedCount == 0 ? ArcTheme.surfacePill : ArcTheme.surfacePillSelected, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(advancedCount == 0 ? ArcTheme.strokeHairline : ArcTheme.accent.opacity(0.55),
-                                           lineWidth: advancedCount == 0 ? 0.5 : 1)
-                }
-                .frame(minHeight: 44).contentShape(Rectangle())
-                .foregroundStyle(advancedCount == 0 ? ArcTheme.textPrimary : ArcTheme.accent)
+            Label(hasFilters ? "筛选，已启用" : "筛选",
+                  systemImage: hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
         }
+    }
+
+    private var activeFilterNames: [String] {
+        var names: [String] = []
+        if filter.playState == .unplayed { names.append("未观看") }
+        if vrOnly { names.append("VR") }
+        if filter.is4K == true { names.append("4K · 8K") }
+        if filter.hasSubtitles == true { names.append("有字幕") }
+        if filter.recursive == true { names.append("含子文件夹") }
+        names += filter.genres
+        names += filter.years.map { String($0) }
+        names += filter.tags
+        if let letter = filter.nameStartsWithOrGreater { names.append("\(letter) 起") }
+        return names
+    }
+
+    private var filterSummary: some View {
+        HStack(spacing: 12) {
+            Text(activeFilterNames.joined(separator: " · "))
+                .font(.footnote).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
+            Spacer(minLength: 0)
+            Button("清除", action: resetFilters).font(.footnote.weight(.semibold))
+                .frame(minWidth: 44, minHeight: 36)
+        }
+        .padding(.horizontal, pageInset)
+        .background(ArcPalette.background.opacity(0.94))
     }
 
     private var collection: some View {
@@ -211,10 +217,10 @@ struct DirectoryView: View {
         let minimum: CGFloat = isFolder || layout == .wide
             ? (regularWidth ? 240 : 168)
             : layout == .poster
-                ? (regularWidth ? 120 : 100)
-                : (regularWidth ? 152 : 124)
-        let columns = [GridItem(usesList ? .flexible() : .adaptive(minimum: minimum), spacing: 12, alignment: .top)]
-        return LazyVGrid(columns: columns, spacing: usesList ? 8 : 16) {
+                ? (regularWidth ? 116 : 80)
+                : (regularWidth ? 152 : 108)
+        let columns = [GridItem(usesList ? .flexible() : .adaptive(minimum: minimum), spacing: 10, alignment: .top)]
+        return LazyVGrid(columns: columns, spacing: usesList ? 8 : 18) {
             ForEach(entries) { item in
                 NavigationLink(value: item) {
                     if usesList {

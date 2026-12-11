@@ -17,7 +17,6 @@ struct ViewArcApp: App {
     var body: some Scene {
         WindowGroup {
             AppRoot(model: model)
-                .tint(ArcPalette.accent)
                 .modifier(AITranslationSyncLifecycle())
                 #if DEBUG
                 .onAppear { Self.debugModel = model }

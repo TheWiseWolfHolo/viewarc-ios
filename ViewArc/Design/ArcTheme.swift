@@ -11,8 +11,8 @@ enum ArcAppearance: String, CaseIterable, Identifiable {
 
 enum ArcRadius {
     static let xs: CGFloat = 6
-    static let sm: CGFloat = 10
-    static let md: CGFloat = 12
+    static let sm: CGFloat = 8
+    static let md: CGFloat = 10
     static let lg: CGFloat = 16
     static let xl: CGFloat = 24
 }
@@ -40,22 +40,22 @@ enum ArcLayout {
             return min(250, max(190, safeHeight * 0.56))
         }
         if regularWidth {
-            return min(460, max(360, safeHeight * 0.46))
+            return min(560, max(400, safeHeight * 0.56))
         }
-        return min(400, max(300, safeHeight * 0.44))
+        return min(580, max(380, safeHeight * 0.64))
     }
 
     static let readableMaxWidth: CGFloat = 760
 }
 
 enum ArcTheme {
-    static let canvasPrimary = color(0xF6F7FA, 0x050608)
-    static let canvasElevated = color(0xECEFF5, 0x101218)
-    static let surfaceCard = color(0xFFFFFF, 0x161922)
-    static let surfacePill = color(0x111521, 0xFFFFFF).opacity(0.08)
-    static let surfacePillSelected = color(0x0284C7, 0x38BDF8).opacity(0.18)
-    static let surfaceBadge = color(0x111521, 0xFFFFFF).opacity(0.08)
-    static let strokeHairline = color(0x111521, 0xFFFFFF).opacity(0.09)
+    static let canvasPrimary = color(0xFFFFFF, 0x000000)
+    static let canvasElevated = color(0xF2F2F7, 0x101012)
+    static let surfaceCard = color(0xF2F2F7, 0x1C1C1E)
+    static let surfacePill = color(0x000000, 0xFFFFFF).opacity(0.10)
+    static let surfacePillSelected = color(0x000000, 0xFFFFFF).opacity(0.18)
+    static let surfaceBadge = color(0x000000, 0xFFFFFF).opacity(0.08)
+    static let strokeHairline = color(0x000000, 0xFFFFFF).opacity(0.10)
     static let strokeGlass = Color.white.opacity(0.16)
     static let glassSpecularBorder = LinearGradient(
         colors: [.white.opacity(0.36), .white.opacity(0.12), .white.opacity(0.04)],
@@ -67,20 +67,15 @@ enum ArcTheme {
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
-    static let progressGradient = LinearGradient(
-        colors: [accent, color(0x38BDF8, 0x7DD3FC)],
-        startPoint: .leading,
-        endPoint: .trailing
-    )
     static let cardShadow = color(0x0F172A, 0x000000).opacity(0.08)
 
-    static let textPrimary = color(0x0F1420, 0xF5F7FA)
-    static let textSecondary = color(0x525B6E, 0x9CA3B2)
-    static let textTertiary = color(0x6B7280, 0x7B8394)
+    static let textPrimary = color(0x000000, 0xF5F5F7)
+    static let textSecondary = color(0x6E6E73, 0xA1A1A6)
+    static let textTertiary = color(0x8E8E93, 0x6E6E73)
 
     static let accent = Color("AccentColor")
-    static let ctaBackground = color(0x111521, 0xF5F7FA)
-    static let ctaForeground = color(0xFFFFFF, 0x080A0F)
+    static let ctaBackground = color(0x000000, 0xFFFFFF)
+    static let ctaForeground = color(0xFFFFFF, 0x000000)
 
     static let vrTint = color(0x5B21B6, 0xA78BFA)
     static let vrBadgeSurface = color(0x5B21B6, 0x7C3AED).opacity(0.15)
@@ -95,19 +90,12 @@ enum ArcTheme {
     static let hudAnimation = Animation.easeOut(duration: 0.2)
     static let drawerAnimation = Animation.spring(response: 0.28, dampingFraction: 0.90)
 
-    static let heroBackdropScrim = LinearGradient(stops: [
-        .init(color: .black.opacity(0.32), location: 0),
-        .init(color: .clear, location: 0.26),
-        .init(color: canvasPrimary.opacity(0.20), location: 0.52),
-        .init(color: canvasPrimary.opacity(0.86), location: 0.82),
-        .init(color: canvasPrimary, location: 1),
-    ], startPoint: .top, endPoint: .bottom)
-
-    static let homeHeroScrim = LinearGradient(stops: [
-        .init(color: .black.opacity(0.32), location: 0),
-        .init(color: .clear, location: 0.24),
-        .init(color: canvasPrimary.opacity(0.24), location: 0.52),
-        .init(color: canvasPrimary.opacity(0.84), location: 0.80),
+    static let heroScrim = LinearGradient(stops: [
+        .init(color: .black.opacity(0.40), location: 0),
+        .init(color: .clear, location: 0.22),
+        .init(color: .clear, location: 0.48),
+        .init(color: canvasPrimary.opacity(0.55), location: 0.72),
+        .init(color: canvasPrimary.opacity(0.90), location: 0.88),
         .init(color: canvasPrimary, location: 1),
     ], startPoint: .top, endPoint: .bottom)
 

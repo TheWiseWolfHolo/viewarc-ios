@@ -23,6 +23,7 @@ struct SeriesDetailView: View {
     @State private var seasonRequest = UUID()
     @State private var overviewExpanded = false
     @State private var scrolledPastHero = false
+    @State private var viewportHeight: CGFloat = 844
 
     private var displayedItem: MediaItem { detail ?? item }
     private var loading: Bool { loadingSeasons || loadingEpisodes }
@@ -35,20 +36,19 @@ struct SeriesDetailView: View {
 
     var body: some View {
         let regularWidth = ArcLayout.isRegularWidth(horizontalSizeClass)
-        let heroHeight = ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact)
+        let heroHeight = ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact,
+                                              viewportHeight: viewportHeight)
         let inset = ArcLayout.pageInset(regularWidth: regularWidth)
         ScrollView {
             ArcDetailHero(model: model, account: account, item: displayedItem, height: heroHeight) {
-                Text(displayedItem.name).font(.title.bold())
-                    .lineLimit(2).accessibilityAddTraits(.isHeader)
+                Text(displayedItem.name).font(.largeTitle.bold())
+                    .lineLimit(2).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
             }
             LazyVStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 7) {
-                    if let year = displayedItem.productionYear { Text(String(year)).foregroundStyle(ArcTheme.textSecondary) }
-                    if let score = displayedItem.catalogRating {
-                        Label(score, systemImage: "star.fill").foregroundStyle(ArcTheme.ratingGold)
-                    }
-                }.font(.subheadline.monospacedDigit())
+                Text([displayedItem.genres.first, displayedItem.productionYear.map { String($0) },
+                      displayedItem.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
+                    .font(.footnote.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: regularWidth ? .leading : .center)
                 primaryActions(regularWidth: regularWidth)
                 if let overview = displayedItem.overview, !overview.isEmpty {
                     MediaSynopsis(text: overview, expanded: $overviewExpanded)
@@ -81,6 +81,7 @@ struct SeriesDetailView: View {
         }
         .background(ArcPalette.background)
         .ignoresSafeArea(.container, edges: .top)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { if $0.isFinite && $0 > 0 { viewportHeight = $0 } }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top > heroHeight * 0.7
         } action: { _, visible in
@@ -157,10 +158,9 @@ struct SeriesDetailView: View {
         } label: {
             Label(currentSeasonName, systemImage: "chevron.up.chevron.down")
                 .font(.subheadline.weight(.semibold)).lineLimit(1)
-                .foregroundStyle(ArcTheme.accent)
+                .foregroundStyle(ArcTheme.textPrimary)
                 .padding(.horizontal, 12).frame(minHeight: 34)
-                .background(ArcTheme.surfacePillSelected, in: Capsule())
-                .overlay { Capsule().strokeBorder(ArcTheme.accent.opacity(0.45), lineWidth: 0.5) }
+                .background(ArcTheme.surfacePill, in: Capsule())
                 .frame(minHeight: 44).contentShape(Rectangle())
         }
     }
