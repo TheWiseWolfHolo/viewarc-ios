@@ -430,7 +430,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
                                       Float(settings.constrainedDistortionK2), max(1, headroom)),
                         layout: SIMD4(settings.stereo.shaderValue, settings.packing.shaderValue, settings.eye.shaderValue, settings.renderFlags),
                         appearance: SIMD4(settings.flatFill.shaderValue, frame.transfer, frame.primaries, settings.fisheye.shaderFlags),
-                        fisheyeParams: settings.fisheye.shaderParams, fisheyeOffsets: settings.fisheye.shaderOffsets,
+                        fisheyeParams: settings.projectionParameters, fisheyeOffsets: settings.fisheye.shaderOffsets,
                         fisheyePoly: settings.fisheye.shaderPolynomial)
     }
 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import ViewArcCore
@@ -65,7 +66,16 @@ enum LocalPlaybackLoader {
         let defaults = GlobalVRPreferences.load().applying(to: detection.settings, width: width, height: height)
         var inferred = probe.format.refining(VRVideoFormat(settings: defaults),
                                              nameIndicatesUnsupportedProjection: detection.unsupportedProjection)
-        if !inferred.sourceDeclaresMono, probe.format.stereo != nil { inferred.eyeSwap = probe.eyeSwap }
+        if ["mp4", "mov"].contains(source.container?.lowercased() ?? ""),
+           probe.format.projection == nil || probe.format.stereo == nil {
+            let access = LocalPlaybackFileAccess(video.url)
+            defer { withExtendedLifetime(access) {} }
+            // AVFoundation can surface st3d modes the FFmpeg demuxer does not expose.
+            if let embedded = try? await EmbeddedVRVideoFormat.read(from: AVURLAsset(url: video.url)) {
+                inferred = embedded.refining(inferred, nameIndicatesUnsupportedProjection: detection.unsupportedProjection)
+            }
+        }
+        try Task.checkCancellation()
         var settings = VRPreferences.load(for: formatKey) ?? defaults
         inferred.apply(to: &settings)
 
@@ -113,7 +123,6 @@ enum LocalPlaybackLoader {
         let source: MediaSourceInfo
         let duration: Double?
         let format: EmbeddedVRVideoFormat
-        let eyeSwap: Bool
         let sidecars: [Int: URL]
     }
 
@@ -177,7 +186,7 @@ enum LocalPlaybackLoader {
             defaultAudioStreamIndex: info.audioIndex >= 0 ? Int(info.audioIndex) : nil,
             defaultSubtitleStreamIndex: defaultSubtitle?.index)
         return Probe(source: source, duration: info.duration > 0 ? info.duration : nil,
-                     format: info.embeddedVRFormat, eyeSwap: info.eyeSwap, sidecars: sidecars)
+                     format: info.embeddedVRFormat, sidecars: sidecars)
     }
 
     private static func codecTag(_ value: UInt32) -> String? {

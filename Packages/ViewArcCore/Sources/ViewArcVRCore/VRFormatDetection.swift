@@ -2,6 +2,7 @@ import Foundation
 
 public enum VRProjection: String, CaseIterable, Codable, Identifiable, Sendable {
     case flat, vr180, vr360, curvedCinema, fisheye180, fisheye190, fisheye200, fisheye220, cubemap3x2, eac360
+    case dualFisheye360, cylindrical180
 
     public var id: Self { self }
     public var isEquirectangular: Bool { self == .vr180 || self == .vr360 }
@@ -71,11 +72,12 @@ public struct VRFormatDetection: Equatable, Sendable {
         let layoutConflict = labels.conflictingLayouts || names.conflictingLayouts
         let spherical: [VRProjection] = if !angles.isEmpty { angles }
             else if equirectangular { [.vr180, .vr360] }
+            else if !names.chinesePanoramaAngles.isEmpty { names.chinesePanoramaAngles }
             else { [] }
         let jellyfinStereo = StereoHint.jellyfin(video3DFormat)
         var stereo = jellyfinStereo ?? labels.explicitStereo ?? names.explicitStereo
         if stereo == nil { stereo = labels.compoundStereo ?? names.compoundStereo }
-        if stereo == nil, fisheyeLens != nil,
+        if stereo == nil, special != .dualFisheye360, fisheyeLens != nil,
            fisheyeLens?.isDualLens == true || names.hasDualFisheye || labels.hasDualFisheye || context.hasDualFisheye
             || (aspect.map { $0 >= 1.55 } ?? false) {
             stereo = StereoHint(layout: .sideBySide, packing: .full)
@@ -100,37 +102,50 @@ public struct VRFormatDetection: Equatable, Sendable {
         settings.explicitMono = explicitMono
         settings.fisheyeLens = fisheyeLens
         if explicitMono { stereo = nil }
-        settings.stereo = stereo?.layout ?? .mono
-        settings.packing = stereo?.packing ?? .automatic
-        settings.eyeSwap = settings.stereo != .mono
-            && (stereo?.reversed == true || labels.eyeSwap || names.eyeSwap || fisheyeLens?.swapsEyes == true)
         if let special {
             settings.projection = special
         } else if angles.count == 1 {
             settings.projection = angles[0]
         } else if angles.isEmpty, labels.hasPanoramaHint || names.hasPanoramaHint || context.hasPanoramaHint || !context.explicitAngles.isEmpty,
-                  let jellyfinStereo, let aspect, let projection = jellyfinStereo.fullPanoramaProjection(for: aspect) {
+                  let stereo, let aspect, let projection = stereo.fullPanoramaProjection(for: aspect) {
             settings.projection = projection
-        } else if angles.isEmpty, let width, width >= 5_120, let aspect,
+        } else if angles.isEmpty, !explicitMono, let width, width >= 5_120, let aspect,
                   jellyfinStereo?.layout == .sideBySide, jellyfinStereo?.packing == .full,
                   abs(aspect / 2 - 1) <= 0.04 {
             settings.projection = .vr180
-        } else if angles.isEmpty, equirectangular, let aspect,
+        } else if angles.isEmpty, !spherical.isEmpty, let aspect,
                   !layoutConflict || stereo != nil,
                   !hints.hasWeakStereoEvidence || stereo != nil {
             let candidates = spherical.filter { projection in
-                StereoPacking.packedAspects(projection: projection, layout: settings.stereo, packing: settings.packing)
+                StereoPacking.packedAspects(projection: projection, layout: stereo?.layout ?? .mono, packing: stereo?.packing ?? .automatic)
                     .contains { StereoPacking.matches(aspect, $0) }
             }
             if candidates.count == 1 { settings.projection = candidates[0] }
         }
-        if settings.projection.isEquirectangular, settings.stereo != .mono, settings.packing == .automatic, let aspect {
-            let full = StereoPacking.fullAspect(for: settings.projection, layout: settings.stereo)
-            let half = StereoPacking.monoAspect(for: settings.projection)
-            if StereoPacking.matches(aspect, full) { settings.packing = .full }
-            if StereoPacking.matches(aspect, half) { settings.packing = .half }
+        settings.stereo = stereo?.layout ?? .mono
+        settings.packing = stereo?.packing ?? .automatic
+        if !explicitMono, settings.packing == .automatic, let aspect {
+            let mayInferLayout = !layoutConflict && !hints.hasDirectionalAlias
+            (settings.stereo, settings.packing) = stereoGeometry(projection: settings.projection, aspect: aspect,
+                layout: stereo?.layout ?? (mayInferLayout ? nil : .mono))
         }
+        settings.eyeSwap = settings.stereo != .mono
+            && (stereo?.reversed == true || labels.eyeSwap || names.eyeSwap || fisheyeLens?.swapsEyes == true)
         return settings
+    }
+
+    /// Frame shape only supplies a layout once an equirectangular angle is known.
+    public static func stereoGeometry(projection: VRProjection, aspect: Double, layout: VRStereoLayout?)
+        -> (VRStereoLayout, StereoPacking) {
+        guard projection.isEquirectangular else { return (layout ?? .mono, .automatic) }
+        let fullLayouts: [VRStereoLayout] = layout.map { [$0] } ?? [.sideBySide, .topBottom]
+        if let match = fullLayouts.first(where: {
+            $0 != .mono && StereoPacking.matches(aspect, StereoPacking.fullAspect(for: projection, layout: $0))
+        }) { return (match, .full) }
+        if let layout, layout != .mono, StereoPacking.matches(aspect, StereoPacking.monoAspect(for: projection)) {
+            return (layout, .half)
+        }
+        return (layout ?? .mono, .automatic)
     }
 }
 
@@ -170,18 +185,41 @@ private struct VRNameHints {
                                    "bt", "bottomtop", "bottomtotop", "tbf", "btf"]
     private static let shortHalf: Set<String> = ["hsbs", "htb", "htab", "hou"]
     private static let shortFull: Set<String> = ["fsbs", "ftb", "ftab", "fou", "lrf", "rlf", "tbf", "btf"]
-    private static let unsupported = ["fisheye", "dualfisheye", "cubemap", "eac", "equiangularcubemap"]
+    private static let unsupported = ["fisheye", "dualfisheye", "dfisheye", "cubemap", "eac", "equiangularcubemap"]
     private let terms: Set<String>
     private let hasChinesePanorama: Bool
+    let chinesePanoramaAngles: [VRProjection]
 
     init(names: [String]) {
-        let hints = names.map { String($0.prefix(600)).lowercased() }
-        hasChinesePanorama = hints.contains { $0.contains("全景") }
+        let hints = names.map { String($0.prefix(600)).folding(options: .widthInsensitive, locale: nil).lowercased() }
+        let panorama = #"(?:全景(?!声|聲|音)|(?:环绕|環繞)(?!声|聲|音|立[体體][声聲])|环视|環視)"#
+        hasChinesePanorama = hints.contains { $0.range(of: panorama, options: .regularExpression) != nil }
+        // A VR-qualified panorama name can use geometry to disambiguate 180° from 360°.
+        chinesePanoramaAngles = hints.contains {
+            let gap = #"[\s_\-]*"#
+            return $0.range(of: "vr" + gap + panorama + "|" + panorama + gap + "vr", options: .regularExpression) != nil
+        } ? [.vr180, .vr360] : []
         var terms = Set<String>()
         for hint in hints {
-            for angle in Self.angles where hint.range(of: #"(?<![a-z0-9])"# + angle + #"\s*°(?![cf]\b)"#,
+            for angle in Self.angles where hint.range(of: #"(?<![a-z0-9])"# + angle + #"\s*(?:°(?![cf]\b)|度)"#,
                                                       options: .regularExpression) != nil {
                 terms.insert(angle + "deg")
+            }
+            let gap = #"[\s_\-·]*"#
+            let layoutMarker = #"3d|立[体體]|格式|布局|佈局|分[屏螢]|并排|並排|拼接"#
+            for (direction, layout) in [("上下", "tb"), ("左右", "sbs")] {
+                let pattern = "(?:" + direction + gap + "(?:" + layoutMarker + ")|(?:3d|立[体體])" + gap + direction
+                    + #"(?![集部册冊篇卷页頁期季分分鐘小時为為])"#
+                    + ")"
+                if hint.range(of: pattern, options: .regularExpression) != nil { terms.insert(layout) }
+            }
+            for (marker, alias) in [("半[宽寬]", "hsbs"), ("全[宽寬]", "fsbs"), ("半高", "htb"), ("全高", "ftb")] {
+                let isolated = #"(?:^|[\s_.\-\[\(【])"# + marker + #"(?:$|[\s_.\-\]\)】])"#
+                if hint.range(of: isolated, options: .regularExpression) != nil ||
+                    (hint.range(of: marker, options: .regularExpression) != nil &&
+                     hint.range(of: #"3d|立[体體]|格式|上下|左右|sbs|tab|\btb\b"#, options: .regularExpression) != nil) {
+                    terms.insert(alias)
+                }
             }
             for angle in ["180", "190", "200", "220"] {
                 let degrees = #"(?<![a-z0-9])"# + angle + #"\s*[°度]"#
@@ -191,7 +229,14 @@ private struct VRNameHints {
                     terms.insert("fisheye" + angle)
                 }
             }
-            var words = hint.split { $0.asciiValue == nil || (!$0.isLetter && !$0.isNumber) }.map(String.init)
+            // E-AC-3 is a common release-name audio suffix. Mask it before looking for EAC video.
+            let videoHint = hint.replacingOccurrences(of: #"(?<![a-z0-9])e[\s_-]*ac[\s_-]*3(?![a-z0-9])"#,
+                                                       with: " eac3audio ", options: .regularExpression)
+                .replacingOccurrences(of: #"(?<![a-z0-9])([0-9]{2,5})\s*[x×]\s*([0-9]{2,5})(?![a-z0-9])"#,
+                                      with: "$1x$2", options: .regularExpression)
+                .replacingOccurrences(of: #"(?<![a-z0-9])(180|360)\s*(?=[帧幀]|像素)"#,
+                                      with: "$1rate", options: .regularExpression)
+            var words = videoHint.split { $0.asciiValue == nil || (!$0.isLetter && !$0.isNumber) }.map(String.init)
             let units: Set<String> = ["p", "fps", "hz"]
             for index in words.indices where Self.angles.contains(words[index]) {
                 let precedingIsUnit = index > 0 && units.contains(words[index - 1])
@@ -220,7 +265,10 @@ private struct VRNameHints {
             terms.insert("fisheye")
         }
         if hints.contains(where: { $0.contains("双鱼眼") || $0.contains("雙魚眼") }) { terms.insert("dualfisheye") }
-        if hints.contains(where: { $0.contains("立方体贴图") }) { terms.insert("cubemap") }
+        if hints.contains(where: { $0.contains("立方体贴图") || $0.contains("立方體貼圖") }) { terms.insert("cubemap") }
+        if hints.contains(where: { $0.contains("柱面") || $0.contains("圆柱投影") || $0.contains("圓柱投影") }) {
+            terms.insert("cylindrical")
+        }
         self.terms = terms
     }
 
@@ -231,6 +279,10 @@ private struct VRNameHints {
     var specialProjection: VRProjection? {
         if !terms.isDisjoint(with: ["eac", "equiangularcubemap"]) { return .eac360 }
         if terms.contains("cubemap") { return .cubemap3x2 }
+        if terms.contains("dfisheye") || (hasDualFisheye && explicitAngles.contains(.vr360)) { return .dualFisheye360 }
+        if terms.contains("cylindrical180") || (terms.contains("cylindrical") && explicitAngles.contains(.vr180)) {
+            return .cylindrical180
+        }
         return fisheyeLens?.projection
     }
 
@@ -246,13 +298,14 @@ private struct VRNameHints {
         if !terms.isDisjoint(with: ["f180", "180f", "fisheye180", "180fisheye", "vr180fisheyesbs", "vr180fisheyetb"]) {
             return .fisheye180
         }
-        if hasDualFisheye || (terms.contains("fisheye") && (explicitAngles.contains(.vr180) || explicitStereo != nil)) {
+        if (hasDualFisheye && !terms.contains("dfisheye") && !explicitAngles.contains(.vr360))
+            || (terms.contains("fisheye") && !hasDualFisheye && (explicitAngles.contains(.vr180) || explicitStereo != nil)) {
             return .fisheye180
         }
         return nil
     }
 
-    var hasDualFisheye: Bool { terms.contains("dualfisheye") }
+    var hasDualFisheye: Bool { terms.contains("dualfisheye") || terms.contains("dfisheye") }
     var explicitMono: Bool { !terms.isDisjoint(with: ["2d", "mono"]) }
     var eyeSwap: Bool { !terms.isDisjoint(with: ["rl", "rlf", "sbs2r", "ab2r", "righttoleft", "bt", "btf", "bottomtop", "bottomtotop"]) }
 
@@ -263,9 +316,10 @@ private struct VRNameHints {
     var explicitAngles: [VRProjection] {
         Self.angles.compactMap { angle in
             let marked = Self.panorama.contains { terms.contains($0 + angle) || terms.contains(angle + $0) }
-            let separate = terms.contains(angle) && (hasPanoramaHint || explicitStereo != nil || hasWeakStereoEvidence)
+            let separate = terms.contains(angle) && (hasPanoramaHint || explicitStereo != nil || hasWeakStereoEvidence || hasDualFisheye)
             let degrees = ["deg", "degree", "degrees"].contains { terms.contains(angle + $0) }
-            guard marked || separate || degrees || terms.contains(angle + "x" + angle) else { return nil }
+            let squareAngle = terms.contains(angle + "x" + angle) && (hasPanoramaHint || hasDirectionalAlias)
+            guard marked || separate || degrees || squareAngle else { return nil }
             return angle == "180" ? .vr180 : .vr360
         }
     }

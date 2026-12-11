@@ -118,6 +118,10 @@
 //!TYPE DYNAMIC float
 0.0
 
+//!PARAM viewarc_cube_padding
+//!TYPE DYNAMIC float
+0.0
+
 //!HOOK LUMA
 //!HOOK CHROMA
 //!HOOK ALPHA
@@ -126,7 +130,7 @@
 //!WIDTH OUTPUT.w
 //!HEIGHT OUTPUT.h
 //!OFFSET ALIGN
-//!WHEN viewarc_plane_mode 0.5 > viewarc_projection 0.5 > * viewarc_projection 3 = ! *
+//!WHEN viewarc_plane_mode 0.5 > viewarc_projection 0.5 > * viewarc_projection 3 = ! * viewarc_projection 11 = ! *
 //!DESC ViewArc panorama from original planes
 
 struct ArcView {
@@ -193,7 +197,6 @@ ArcSample arcCube(vec3 ray, bool equiangular, vec2 fullEyePixels) {
         face = ray.y > 0.0 ? 2 : 3;
         withinFace = vec2(ray.x, ray.y > 0.0 ? ray.z : -ray.z) / a.y;
     }
-    vec2 padding = vec2(0.0);
     if (equiangular) {
         // EAC 3x2 uses left/front/right over down/back/up, with rotated bottom faces.
         const int faces[6] = int[6](2, 0, 5, 3, 1, 4);
@@ -201,13 +204,36 @@ ArcSample arcCube(vec3 ray, bool equiangular, vec2 fullEyePixels) {
         if (face == 4) withinFace = vec2(-withinFace.y, withinFace.x);
         else if (face >= 3) withinFace = vec2(withinFace.y, -withinFace.x);
         withinFace = atan(withinFace) * (4.0 / arcPi);
-        padding = vec2(2.0) / fullEyePixels;
     }
     vec2 grid = vec2(float(face % 3), float(face / 3));
-    vec2 tile = vec2(1.0 / 3.0 - padding.x * 2.0, 0.5 - padding.y * 2.0);
-    vec2 lower = vec2(padding.x + grid.x / 3.0, padding.y + grid.y * 0.5);
+    vec2 tile = vec2(1.0 / 3.0, 0.5);
+    vec2 padding = min(vec2(equiangular ? 2.0 : viewarc_cube_padding) / fullEyePixels, tile * 0.49);
+    vec2 lower = padding + grid * tile;
+    if (equiangular) {
+        tile.x = (1.0 - 2.0 * padding.x) / 3.0;
+        lower.x = padding.x + grid.x * tile.x;
+    } else {
+        tile.x -= 2.0 * padding.x;
+    }
+    tile.y -= 2.0 * padding.y;
     vec2 upper = lower + tile;
     return ArcSample(lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, true, 1.0);
+}
+
+ArcSample arcDualFisheye(vec3 ray, vec2 eyeSize) {
+    // The v360 dual-fisheye atlas stores back on the left and front on the right.
+    bool front = ray.z >= 0.0;
+    float lensX = front ? 0.5 : 0.0;
+    vec2 lensSize = eyeSize * vec2(0.5, 1.0);
+    int stereo = int(viewarc_stereo);
+    if (int(viewarc_packing) == 2) lensSize *= vec2(stereo == 1 ? 2.0 : 1.0, stereo == 2 ? 2.0 : 1.0);
+    vec2 radius = 0.5 * min(lensSize.x, lensSize.y) / lensSize;
+    float lengthXY = length(ray.xy);
+    vec2 polar = lengthXY > 1e-6 ? vec2(front ? ray.x : -ray.x, -ray.y) / lengthXY : vec2(0.0);
+    float theta = ray.z == 0.0 ? arcPi * 0.5 : atan(lengthXY, abs(ray.z));
+    vec2 lensUV = 0.5 + polar * (theta * (2.0 / arcPi)) * radius;
+    return ArcSample(vec2(lensX + lensUV.x * 0.5, lensUV.y),
+                     vec2(lensX, 0.0), vec2(lensX + 0.5, 1.0), false, true, 1.0);
 }
 
 vec3 arcFisheye(vec3 ray, int eye, vec2 eyeSize, float theta, float t) {
@@ -260,8 +286,9 @@ ArcSample arcMap(ArcView view, vec4 rotation, int projection, int fill, float ta
         if (flipX) ray.x = -ray.x;
         if (flipY) ray.y = -ray.y;
         if (!visible) return ArcSample(uv, vec2(0.0), vec2(1.0), false, false, 0.0);
-        if (projection >= 8) return arcCube(ray, projection == 9, fullEyePixels);
-        if (projection >= 4) {
+        if (projection == 8 || projection == 9) return arcCube(ray, projection == 9, fullEyePixels);
+        if (projection == 10) return arcDualFisheye(ray, fullEyePixels);
+        if (projection >= 4 && projection <= 7) {
             float theta = arcFisheyeTheta(ray);
             float t = theta / viewarc_fisheye_half_fov;
             // Extend source sampling before the RGB mask, so chroma interpolation sees the same edge as luma.
@@ -269,8 +296,8 @@ ArcSample arcMap(ArcView view, vec4 rotation, int projection, int fill, float ta
             if (t >= limit) return ArcSample(uv, vec2(0.0), vec2(1.0), false, false, 0.0);
             vec3 fish = arcFisheye(ray, view.eye, fullEyePixels, theta, t);
             return ArcSample(fish.xy, vec2(0.0), vec2(1.0), false, true, 1.0);
-        } else if (projection == 3) {
-            float halfArc = arcPi * 0.35;
+        } else if (projection == 3 || projection == 11) {
+            float halfArc = arcPi * (projection == 11 ? 0.5 : 0.35);
             uv = vec2(0.5 + arcLongitude(ray) / (2.0 * halfArc),
                       0.5 - ray.y * videoAspect / (2.0 * halfArc * max(length(ray.xz), 0.00001)));
             visible = min(uv.x, uv.y) >= 0.0 && max(uv.x, uv.y) <= 1.0;
@@ -332,7 +359,7 @@ vec4 hook() {
 //!BIND HOOKED
 //!WIDTH OUTPUT.w
 //!HEIGHT OUTPUT.h
-//!WHEN viewarc_plane_mode 0.5 > ! viewarc_projection 0.5 < + viewarc_projection 3 = +
+//!WHEN viewarc_plane_mode 0.5 > ! viewarc_projection 0.5 < + viewarc_projection 3 = + viewarc_projection 11 = +
 //!DESC ViewArc panorama RGB projection
 
 // Full RGB is the fallback for inputs and projections without plane sampling.
@@ -400,7 +427,6 @@ ArcSample arcCube(vec3 ray, bool equiangular, vec2 fullEyePixels) {
         face = ray.y > 0.0 ? 2 : 3;
         withinFace = vec2(ray.x, ray.y > 0.0 ? ray.z : -ray.z) / a.y;
     }
-    vec2 padding = vec2(0.0);
     if (equiangular) {
         // EAC 3x2 uses left/front/right over down/back/up, with rotated bottom faces.
         const int faces[6] = int[6](2, 0, 5, 3, 1, 4);
@@ -408,13 +434,36 @@ ArcSample arcCube(vec3 ray, bool equiangular, vec2 fullEyePixels) {
         if (face == 4) withinFace = vec2(-withinFace.y, withinFace.x);
         else if (face >= 3) withinFace = vec2(withinFace.y, -withinFace.x);
         withinFace = atan(withinFace) * (4.0 / arcPi);
-        padding = vec2(2.0) / fullEyePixels;
     }
     vec2 grid = vec2(float(face % 3), float(face / 3));
-    vec2 tile = vec2(1.0 / 3.0 - padding.x * 2.0, 0.5 - padding.y * 2.0);
-    vec2 lower = vec2(padding.x + grid.x / 3.0, padding.y + grid.y * 0.5);
+    vec2 tile = vec2(1.0 / 3.0, 0.5);
+    vec2 padding = min(vec2(equiangular ? 2.0 : viewarc_cube_padding) / fullEyePixels, tile * 0.49);
+    vec2 lower = padding + grid * tile;
+    if (equiangular) {
+        tile.x = (1.0 - 2.0 * padding.x) / 3.0;
+        lower.x = padding.x + grid.x * tile.x;
+    } else {
+        tile.x -= 2.0 * padding.x;
+    }
+    tile.y -= 2.0 * padding.y;
     vec2 upper = lower + tile;
     return ArcSample(lower + (withinFace * 0.5 + 0.5) * tile, lower, upper, false, true, 1.0);
+}
+
+ArcSample arcDualFisheye(vec3 ray, vec2 eyeSize) {
+    // The v360 dual-fisheye atlas stores back on the left and front on the right.
+    bool front = ray.z >= 0.0;
+    float lensX = front ? 0.5 : 0.0;
+    vec2 lensSize = eyeSize * vec2(0.5, 1.0);
+    int stereo = int(viewarc_stereo);
+    if (int(viewarc_packing) == 2) lensSize *= vec2(stereo == 1 ? 2.0 : 1.0, stereo == 2 ? 2.0 : 1.0);
+    vec2 radius = 0.5 * min(lensSize.x, lensSize.y) / lensSize;
+    float lengthXY = length(ray.xy);
+    vec2 polar = lengthXY > 1e-6 ? vec2(front ? ray.x : -ray.x, -ray.y) / lengthXY : vec2(0.0);
+    float theta = ray.z == 0.0 ? arcPi * 0.5 : atan(lengthXY, abs(ray.z));
+    vec2 lensUV = 0.5 + polar * (theta * (2.0 / arcPi)) * radius;
+    return ArcSample(vec2(lensX + lensUV.x * 0.5, lensUV.y),
+                     vec2(lensX, 0.0), vec2(lensX + 0.5, 1.0), false, true, 1.0);
 }
 
 vec3 arcFisheye(vec3 ray, int eye, vec2 eyeSize, float theta, float t) {
@@ -467,15 +516,16 @@ ArcSample arcMap(ArcView view, vec4 rotation, int projection, int fill, float ta
         if (flipX) ray.x = -ray.x;
         if (flipY) ray.y = -ray.y;
         if (!visible) return ArcSample(uv, vec2(0.0), vec2(1.0), false, false, 0.0);
-        if (projection >= 8) return arcCube(ray, projection == 9, fullEyePixels);
-        if (projection >= 4) {
+        if (projection == 8 || projection == 9) return arcCube(ray, projection == 9, fullEyePixels);
+        if (projection == 10) return arcDualFisheye(ray, fullEyePixels);
+        if (projection >= 4 && projection <= 7) {
             float theta = arcFisheyeTheta(ray);
             float t = theta / viewarc_fisheye_half_fov;
             if (t >= 1.0) return ArcSample(uv, vec2(0.0), vec2(1.0), false, false, 0.0);
             vec3 fish = arcFisheye(ray, view.eye, fullEyePixels, theta, t);
             return ArcSample(fish.xy, vec2(0.0), vec2(1.0), false, fish.z > 0.0, fish.z);
-        } else if (projection == 3) {
-            float halfArc = arcPi * 0.35;
+        } else if (projection == 3 || projection == 11) {
+            float halfArc = arcPi * (projection == 11 ? 0.5 : 0.35);
             uv = vec2(0.5 + arcLongitude(ray) / (2.0 * halfArc),
                       0.5 - ray.y * videoAspect / (2.0 * halfArc * max(length(ray.xz), 0.00001)));
             visible = min(uv.x, uv.y) >= 0.0 && max(uv.x, uv.y) <= 1.0;
@@ -529,7 +579,7 @@ vec4 hook() {
 //!BIND HOOKED
 //!WIDTH OUTPUT.w
 //!HEIGHT OUTPUT.h
-//!WHEN viewarc_plane_mode 0.5 > viewarc_projection 0.5 > * viewarc_projection 3 = ! * viewarc_projection 1 = viewarc_projection 3.5 > viewarc_projection 7.5 < * + viewarc_display 0.5 > + *
+//!WHEN viewarc_plane_mode 0.5 > viewarc_projection 0.5 > * viewarc_projection 3 = ! * viewarc_projection 11 = ! * viewarc_projection 1 = viewarc_projection 3.5 > viewarc_projection 7.5 < * + viewarc_display 0.5 > + *
 //!DESC ViewArc mask after planar projection
 
 struct ArcView {

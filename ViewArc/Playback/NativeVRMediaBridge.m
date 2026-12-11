@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 @import Libavutil;
@@ -180,20 +181,49 @@ static int VAReadMediaInfo(VANativeVRSession *session, int32_t preferredAudioInd
     const AVStereo3D *stereoLayout = stereo && stereo->size >= sizeof(AVStereo3D) ? (const AVStereo3D *)stereo->data : NULL;
     const AVPacketSideData *spherical = av_packet_side_data_get(parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_SPHERICAL);
     const AVSphericalMapping *mapping = spherical && spherical->size >= sizeof(AVSphericalMapping) ? (const AVSphericalMapping *)spherical->data : NULL;
+    const char *container = session->format->iformat->name;
+    bool isQuickTime = strncmp(container, "mov,", sizeof("mov,") - 1) == 0;
     int projection = 0;
+    uint32_t cubePadding = 0;
     if (mapping) {
         switch (mapping->projection) {
             case AV_SPHERICAL_RECTILINEAR: break;
             case AV_SPHERICAL_HALF_EQUIRECTANGULAR: projection = 1; break;
             case AV_SPHERICAL_EQUIRECTANGULAR: projection = 2; break;
-            case AV_SPHERICAL_FISHEYE:
-            case AV_SPHERICAL_PARAMETRIC_IMMERSIVE: projection = 3; break;
+            case AV_SPHERICAL_EQUIRECTANGULAR_TILE:
+                // SV3D signals a centered hemisphere by cropping one quarter off each horizontal edge.
+                projection = !mapping->bound_top && !mapping->bound_bottom &&
+                    llabs((int64_t)mapping->bound_left - 0x40000000LL) <= 1 &&
+                    llabs((int64_t)mapping->bound_right - 0x40000000LL) <= 1 ? 1 : -1;
+                break;
+            case AV_SPHERICAL_FISHEYE: projection = 3; break;
+            case AV_SPHERICAL_CUBEMAP: projection = 4; cubePadding = mapping->padding; break;
             default: projection = -1; break;
         }
     }
+    // FFmpeg exposes linear cubemaps in AVSphericalMapping. An explicitly named EAC tag is separate.
+    const AVDictionaryEntry *projectionTag = av_dict_get(stream->metadata, "projection", NULL, 0);
+    if (!projectionTag) projectionTag = av_dict_get(session->format->metadata, "projection", NULL, 0);
+    if (projectionTag && (strcasecmp(projectionTag->value, "eac") == 0 ||
+                          strcasecmp(projectionTag->value, "equiangularcubemap") == 0)) projection = 5;
     int packing = 0;
-    if (stereoLayout && stereoLayout->type == AV_STEREO3D_SIDEBYSIDE) packing = 1;
-    if (stereoLayout && stereoLayout->type == AV_STEREO3D_TOPBOTTOM) packing = 2;
+    bool eyeSwap = false;
+    if (stereoLayout) {
+        if (stereoLayout->type == AV_STEREO3D_SIDEBYSIDE) packing = 1;
+        if (stereoLayout->type == AV_STEREO3D_TOPBOTTOM) packing = 2;
+        // Matroska can synthesize 2D side data from a missing StereoMode element.
+        if (stereoLayout->type == AV_STEREO3D_2D && isQuickTime) packing = 3;
+        eyeSwap = (stereoLayout->flags & AV_STEREO3D_FLAG_INVERT) != 0;
+    }
+    if (!packing) {
+        const AVDictionaryEntry *tag = av_dict_get(stream->metadata, "stereo_mode", NULL, 0);
+        if (tag) {
+            if (strcmp(tag->value, "left_right") == 0) packing = 1;
+            if (strcmp(tag->value, "right_left") == 0) { packing = 1; eyeSwap = true; }
+            if (strcmp(tag->value, "top_bottom") == 0) packing = 2;
+            if (strcmp(tag->value, "bottom_top") == 0) { packing = 2; eyeSwap = true; }
+        }
+    }
     double fps = av_q2d(av_guess_frame_rate(session->format, stream, NULL));
     session->videoDuration = isfinite(fps) && fps > 0 ? 1 / fps : 1.0 / 30;
     double origin = VAStreamTime(session->format->start_time, AV_TIME_BASE_Q, 0, INFINITY);
@@ -209,8 +239,7 @@ static int VAReadMediaInfo(VANativeVRSession *session, int32_t preferredAudioInd
     session->origin = isfinite(origin) ? origin : 0;
     double duration = VAStreamTime(session->format->duration, AV_TIME_BASE_Q, 0, 0);
     if (duration <= 0) duration = VAStreamTime(stream->duration, stream->time_base, 0, 0);
-    const char *container = session->format->iformat->name;
-    if (strncmp(container, "mov,", sizeof("mov,") - 1) == 0) {
+    if (isQuickTime) {
         const AVDictionaryEntry *brand = av_dict_get(session->format->metadata, "major_brand", NULL, 0);
         if (!brand || strcmp(brand->value, "qt  ") == 0) container = "mov";
         else if (strncmp(brand->value, "3g2", 3) == 0) container = "3g2";
@@ -222,18 +251,27 @@ static int VAReadMediaInfo(VANativeVRSession *session, int32_t preferredAudioInd
         .bitRate = session->format->bit_rate, .container = container,
         .framesPerSecond = fps, .videoIndex = video, .audioIndex = audio >= 0 ? audio : -1,
         .width = parameters->width, .height = parameters->height, .projection = projection, .stereo = packing,
-        .eyeSwap = stereoLayout && (stereoLayout->flags & AV_STEREO3D_FLAG_INVERT),
+        .cubePadding = cubePadding, .eyeSwap = (packing == 1 || packing == 2) && eyeSwap,
         .seekable = session->format->pb && (session->format->pb->seekable & AVIO_SEEKABLE_NORMAL),
         .hdr = parameters->color_trc == AVCOL_TRC_SMPTE2084 || parameters->color_trc == AVCOL_TRC_ARIB_STD_B67,
     };
     return 0;
 }
 
-int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t preferredAudioIndex, VANativeVRMediaInfo *info) {
+static int VAReadRelay(VANativeVRSession *session, const char *url, int32_t preferredAudioIndex,
+                       bool probing, VANativeVRMediaInfo *info) {
     // The URL comes from MediaRelay. Its token and any resolved upstream URL stay out of diagnostics.
     if (strncmp(url, "http://127.0.0.1:", sizeof("http://127.0.0.1:") - 1) != 0) return AVERROR(EINVAL);
     int status = VAOpenInput(session, url, false);
-    return status < 0 ? status : VAReadMediaInfo(session, preferredAudioIndex, false, info);
+    return status < 0 ? status : VAReadMediaInfo(session, preferredAudioIndex, probing, info);
+}
+
+int32_t VANativeVROpen(VANativeVRSession *session, const char *url, int32_t preferredAudioIndex, VANativeVRMediaInfo *info) {
+    return VAReadRelay(session, url, preferredAudioIndex, false, info);
+}
+
+int32_t VANativeVRProbeRelay(VANativeVRSession *session, const char *url, VANativeVRMediaInfo *info) {
+    return VAReadRelay(session, url, -1, true, info);
 }
 
 int32_t VANativeVROpenLocal(VANativeVRSession *session, const char *path, int32_t preferredAudioIndex, VANativeVRMediaInfo *info) {

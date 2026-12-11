@@ -69,6 +69,8 @@ extension VRProjection {
         case .fisheye220: "鱼眼 220°"
         case .cubemap3x2: "立方体 3×2"
         case .eac360: "等角立方体"
+        case .dualFisheye360: "360° 前后双鱼眼"
+        case .cylindrical180: "180° 柱面"
         }
     }
 
@@ -84,6 +86,8 @@ extension VRProjection {
         case .fisheye220: 7
         case .cubemap3x2: 8
         case .eac360: 9
+        case .dualFisheye360: 10
+        case .cylindrical180: 11
         }
     }
 }
@@ -155,6 +159,7 @@ struct VRSettings: Codable, Hashable, Sendable {
             guard projection != oldValue else { return }
             fisheye = .default(for: projection)
             fisheyeLens = nil
+            cubePadding = nil
         }
     }
     var stereo: VRStereoLayout = .mono
@@ -176,13 +181,14 @@ struct VRSettings: Codable, Hashable, Sendable {
     var distortionK2: Double = 0.24
     var fisheye = VRFisheyeCalibration()
     var fisheyeLens: VRFisheyeLensProfile?
+    var cubePadding: UInt32?
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
         case projection, stereo, eye, motionEnabled, fieldOfView, sensitivity, packing, sourceDeclaresMono
         case display, eyeSwap, horizontalFlip, verticalFlip, flatFill, horizonLock, tiltOffset, ipdShift, distortionK1, distortionK2
-        case fisheye, fisheyeLens
+        case fisheye, fisheyeLens, cubePadding
     }
 
     init(from decoder: any Decoder) throws {
@@ -207,6 +213,7 @@ struct VRSettings: Codable, Hashable, Sendable {
         sourceDeclaresMono = try fields.decodeIfPresent(Bool.self, forKey: .sourceDeclaresMono) ?? false
         fisheye = try fields.decodeIfPresent(VRFisheyeCalibration.self, forKey: .fisheye) ?? .default(for: projection)
         fisheyeLens = try fields.decodeIfPresent(VRFisheyeLensProfile.self, forKey: .fisheyeLens)
+        cubePadding = try fields.decodeIfPresent(UInt32.self, forKey: .cubePadding)
     }
 
     var usesMetal: Bool {
@@ -225,7 +232,12 @@ struct VRSettings: Codable, Hashable, Sendable {
     var constrainedSensitivity: Double { sensitivity.isFinite ? min(max(sensitivity, 0.25), 3) : 1 }
     var projectionYawLimit: Double? {
         if projection.isFisheye { return fisheye.constrainedFieldOfView * .pi / 360 }
-        return projection == .vr180 ? .pi / 2 : nil
+        return projection == .vr180 || projection == .cylindrical180 ? .pi / 2 : nil
+    }
+    var projectionParameters: SIMD4<Float> {
+        var values = fisheye.shaderParams
+        values.w = Float(cubePadding ?? 0)
+        return values
     }
     func suggestsPanorama(width: Int?, height: Int?) -> Bool {
         let canUseFullSideBySide = stereo == .sideBySide && packing != .half
@@ -328,11 +340,17 @@ struct GlobalVRPreferences: Codable, Hashable, Sendable {
         var settings = source
         if let libraryKey, let projection = libraryProjection[libraryKey] {
             if source.projection == .flat { settings.projection = projection }
-            if settings.projection == projection, (projection.isFisheye || projection == .vr180),
+            if settings.projection == projection,
                settings.stereo == .mono, !source.sourceDeclaresMono,
-               let width, let height, height > 0, abs(Double(width) / Double(height) - 2) <= 0.08 {
-                settings.stereo = .sideBySide
-                settings.packing = .full
+               let width, let height, width > 0, height > 0 {
+                let aspect = Double(width) / Double(height)
+                if projection.isFisheye, abs(aspect - 2) <= 0.08 {
+                    settings.stereo = .sideBySide
+                    settings.packing = .full
+                } else {
+                    (settings.stereo, settings.packing) = VRFormatDetection.stereoGeometry(
+                        projection: projection, aspect: aspect, layout: nil)
+                }
             }
         }
         settings.motionEnabled = motionEnabled
@@ -363,6 +381,7 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
     let flatFill: VRFlatFill
     let fisheye: VRFisheyeCalibration?
     let fisheyeLens: VRFisheyeLensProfile?
+    let cubePadding: UInt32?
 
     init(_ settings: VRSettings) {
         let global = GlobalVRPreferences.load()
@@ -379,6 +398,7 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         flatFill = settings.flatFill
         fisheye = settings.projection.isFisheye ? settings.fisheye : nil
         fisheyeLens = settings.fisheyeLens
+        cubePadding = settings.cubePadding
     }
 
     func applying(to source: VRSettings) -> VRSettings {
@@ -396,6 +416,7 @@ struct PerMediaVROverride: Codable, Hashable, Sendable {
         settings.flatFill = flatFill
         settings.fisheye = fisheye ?? .default(for: projection)
         settings.fisheyeLens = fisheyeLens
+        settings.cubePadding = cubePadding
         return settings
     }
 }
@@ -404,13 +425,6 @@ enum ProjectionMath {
     static func orientation(yaw: Double, pitch: Double) -> simd_quatf {
         simd_quatf(angle: Float(yaw), axis: SIMD3(0, 1, 0)) *
             simd_quatf(angle: Float(pitch), axis: SIMD3(-1, 0, 0))
-    }
-
-    static func relativeDeviceOrientation(reference: simd_quatf, current: simd_quatf) -> simd_quatf {
-        let relative = reference.inverse * current
-        // Device cameras face toward -Z. The panorama world uses +Z as forward.
-        return simd_normalize(simd_quatf(ix: -relative.imag.x, iy: -relative.imag.y,
-                                        iz: relative.imag.z, r: relative.real))
     }
 
     static func yawPitchRoll(_ rotation: simd_quatf) -> SIMD3<Float> {

@@ -27,6 +27,7 @@ typedef struct {
     int32_t height;
     int32_t projection;
     int32_t stereo;
+    uint32_t cubePadding;
     bool eyeSwap;
     bool seekable;
     bool hdr;
@@ -76,6 +77,8 @@ int32_t VANativeVROpenLocal(VANativeVRSession * _Nonnull session, const char * _
                            int32_t preferredAudioIndex, VANativeVRMediaInfo * _Nonnull info);
 // Metadata pointers belong to the session and must be copied before closing it.
 int32_t VANativeVRProbeLocal(VANativeVRSession * _Nonnull session, const char * _Nonnull path,
+                            VANativeVRMediaInfo * _Nonnull info);
+int32_t VANativeVRProbeRelay(VANativeVRSession * _Nonnull session, const char * _Nonnull loopbackURL,
                             VANativeVRMediaInfo * _Nonnull info);
 void VANativeVRClose(VANativeVRSession * _Nonnull session);
 int32_t VANativeVRTrackCount(const VANativeVRSession * _Nonnull session);

@@ -65,6 +65,7 @@ struct PlaybackLaunchCoordinator {
             } else {
                 settings.fisheye = .default(for: settings.projection)
                 settings.fisheyeLens = nil
+                settings.cubePadding = nil
                 settings.sourceDeclaresMono = defaults.sourceDeclaresMono
                 if settings.sourceDeclaresMono {
                     settings.stereo = .mono
