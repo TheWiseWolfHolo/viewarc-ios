@@ -130,7 +130,7 @@ struct EmbeddedVRVideoFormat: Sendable {
             if raw == (kCMFormatDescriptionProjectionKind_Rectilinear as String) { return nil }
             if raw == (kCMFormatDescriptionProjectionKind_Equirectangular as String) { return .vr360 }
             if raw == (kCMFormatDescriptionProjectionKind_HalfEquirectangular as String) { return .vr180 }
-            if raw == "Fisheye" { return .fisheye }
+            if raw == "Fisheye" || raw == "ParametricImmersive" { return .fisheye }
             return .unsupported
         }()
         let packing = (atoms?["st3d"] as? Data).flatMap(Self.stereoPacking)

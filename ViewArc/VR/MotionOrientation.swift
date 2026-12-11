@@ -16,6 +16,17 @@ enum MotionPrediction {
         return simd_normalize(delta * orientation)
     }
 
+    /// Resolves the quaternion's direction against measured gravity. Returns nil while the pose cannot tell them apart.
+    static func attitudeNeedsInverse(_ attitude: simd_quatf, gravity: SIMD3<Float>) -> Bool? {
+        let down = SIMD3<Float>(0, 0, -1)
+        // A device-to-reference quaternion maps measured gravity onto -Z in the vertical reference frame.
+        let direct = simd_dot(attitude.act(gravity), down)
+        let reversed = simd_dot(attitude.inverse.act(gravity), down)
+        // A flat phone agrees in both directions. Keep sampling until the pose distinguishes them.
+        guard max(direct, reversed) > 0.9, abs(direct - reversed) > 0.2 else { return nil }
+        return reversed > direct
+    }
+
     static func filterWeight(angularSpeed: Double, elapsed: TimeInterval) -> Float {
         guard elapsed.isFinite, elapsed > 0 else { return 0 }
         let speed = angularSpeed.isFinite ? angularSpeed : 0
@@ -75,6 +86,7 @@ final class MotionOrientation: @unchecked Sendable {
     private struct Sample {
         let timestamp: TimeInterval
         let attitude: simd_quatf
+        let gravity: SIMD3<Float>
         let angularVelocity: SIMD3<Double>
     }
 
@@ -108,8 +120,10 @@ final class MotionOrientation: @unchecked Sendable {
                     guard let self, let motion else { return }
                     let q = motion.attitude.quaternion
                     let rate = motion.rotationRate
+                    let gravity = motion.gravity
                     let sample = Sample(timestamp: motion.timestamp,
                         attitude: simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w)),
+                        gravity: SIMD3(Float(gravity.x), Float(gravity.y), Float(gravity.z)),
                         angularVelocity: SIMD3(rate.x, rate.y, rate.z))
                     self.sampleLock.withLock {
                         if self.samplingGeneration == generation { self.sample = sample }
@@ -132,6 +146,7 @@ final class MotionOrientation: @unchecked Sendable {
         private var filtered: SIMD3<Double>?
         private var renderTimestamp: TimeInterval?
         private var priorInterfaceOrientation: UIInterfaceOrientation?
+        private var reversesAttitude: Bool?
         private var anchor = SIMD3<Double>.zero
         private var zeroRoll = false
 
@@ -170,12 +185,17 @@ final class MotionOrientation: @unchecked Sendable {
             if renderTimestamp == targetTimestamp, priorInterfaceOrientation == interface, let filtered { return filtered }
             let screenToDevice = Self.screenToDevice(interface)
             let angularVelocity = motion.angularVelocity
-            // Core Motion reports the transform from its reference frame into device coordinates.
-            let predicted = MotionPrediction.deviceFromReference(motion.attitude, angularVelocity: angularVelocity,
+            let wasReversed = reversesAttitude ?? false
+            if reversesAttitude == nil {
+                reversesAttitude = MotionPrediction.attitudeNeedsInverse(motion.attitude, gravity: motion.gravity)
+            }
+            let isReversed = reversesAttitude ?? false
+            let referenceFromDevice = isReversed ? motion.attitude.inverse : motion.attitude
+            let predicted = MotionPrediction.deviceFromReference(referenceFromDevice.inverse, angularVelocity: angularVelocity,
                                                                   lead: targetTimestamp - motion.timestamp)
             let referenceFromScreen = predicted.inverse * screenToDevice
-            if priorInterfaceOrientation != interface, let filtered {
-                // Keep looking at the same point when UIKit changes the screen's up direction.
+            if priorInterfaceOrientation != interface || wasReversed != isReversed, let filtered {
+                // Keep looking at the same point when the screen's up direction or the pose convention changes.
                 anchor = SIMD3(filtered.x, filtered.y, 0)
                 pose = GravityAlignedPose()
             }

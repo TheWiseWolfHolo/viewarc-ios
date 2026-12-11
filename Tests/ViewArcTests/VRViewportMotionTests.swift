@@ -49,6 +49,16 @@ final class VRViewportMotionTests: XCTestCase {
         XCTAssertGreaterThan(MotionPrediction.filterWeight(angularSpeed: 1, elapsed: elapsed), 0.95)
     }
 
+    func testGravityResolvesQuaternionDirection() {
+        let referenceFromDevice = screenPose(yaw: 0.3, pitch: -0.4, roll: 0.2)
+        let gravity = referenceFromDevice.inverse.act(SIMD3<Float>(0, 0, -1))
+        XCTAssertEqual(MotionPrediction.attitudeNeedsInverse(referenceFromDevice, gravity: gravity), false)
+        XCTAssertEqual(MotionPrediction.attitudeNeedsInverse(referenceFromDevice.inverse, gravity: gravity), true)
+        // Flat on a table both directions agree.
+        let flat = simd_quatf(angle: 1, axis: SIMD3<Float>(0, 0, 1))
+        XCTAssertNil(MotionPrediction.attitudeNeedsInverse(flat, gravity: SIMD3(0, 0, -1)))
+    }
+
     func testQuaternionDoubleCoverAndStableYawAtBothPoles() {
         let first = screenPose(yaw: 0.7, pitch: 80 * .pi / 180)
         let negated = simd_quatf(vector: -first.vector)

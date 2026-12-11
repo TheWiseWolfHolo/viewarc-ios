@@ -196,7 +196,8 @@ static int VAReadMediaInfo(VANativeVRSession *session, int32_t preferredAudioInd
                     llabs((int64_t)mapping->bound_left - 0x40000000LL) <= 1 &&
                     llabs((int64_t)mapping->bound_right - 0x40000000LL) <= 1 ? 1 : -1;
                 break;
-            case AV_SPHERICAL_FISHEYE: projection = 3; break;
+            case AV_SPHERICAL_FISHEYE:
+            case AV_SPHERICAL_PARAMETRIC_IMMERSIVE: projection = 3; break;
             case AV_SPHERICAL_CUBEMAP: projection = 4; cubePadding = mapping->padding; break;
             default: projection = -1; break;
         }
