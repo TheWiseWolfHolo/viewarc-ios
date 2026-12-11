@@ -6,16 +6,25 @@ import ViewArcCore
 
 @MainActor
 final class ThumbnailStore {
-    private struct MemoryEntry {
+    private final class MemoryEntry {
+        let key: ThumbnailCacheKey
         let image: UIImage
         let bytes: Int
-        var accessed: UInt64
+        weak var older: MemoryEntry?
+        var newer: MemoryEntry?
+
+        init(key: ThumbnailCacheKey, image: UIImage, bytes: Int) {
+            self.key = key
+            self.image = image
+            self.bytes = bytes
+        }
     }
 
     private struct Flight {
         let id: UUID
         let task: Task<UIImage, any Error>
         var consumers: Set<UUID>
+        var retirement: Task<Void, Never>?
     }
 
     private struct KeyInput: Hashable {
@@ -26,34 +35,40 @@ final class ThumbnailStore {
 
     private let disk: ThumbnailDiskCache
     private let memoryLimit: Int
-    private let countLimit = 400
+    private let countLimit: Int
     private let placeholders = NSCache<NSString, UIImage>()
     private var memory: [ThumbnailCacheKey: MemoryEntry] = [:]
+    private var oldest: MemoryEntry?
+    private var newest: MemoryEntry?
     private var keys: [KeyInput: ThumbnailCacheKey] = [:]
     private var memoryBytes = 0
-    private var accessOrder: UInt64 = 0
     private var inFlight: [ThumbnailCacheKey: Flight] = [:]
+    private var idleFlights: [ThumbnailCacheKey] = []
+    private var prefetchBatch: (id: UUID, accountID: String)?
     private var generation = 0
     private var pendingClear: Task<Bool, Never>?
     private var memoryWarnings: AnyCancellable?
 
-    init() {
+    convenience init() {
         let storedLimit = UserDefaults.standard.integer(forKey: "artwork.diskMiB")
         let diskLimit = [128, 256, 512, 1_024].contains(storedLimit) ? storedLimit : 256
-        disk = ThumbnailDiskCache(byteLimit: diskLimit * 1_048_576)
         let bytesPerMiB: UInt64 = 1_048_576
         let suggestedLimit = ProcessInfo.processInfo.physicalMemory / 32
         let lowerLimit = 96 * bytesPerMiB
         let upperLimit = 256 * bytesPerMiB
-        memoryLimit = Int(min(upperLimit, max(lowerLimit, suggestedLimit)))
+        self.init(disk: ThumbnailDiskCache(byteLimit: diskLimit * 1_048_576),
+                  memoryLimit: Int(min(upperLimit, max(lowerLimit, suggestedLimit))))
+    }
+
+    init(disk: ThumbnailDiskCache, memoryLimit: Int, countLimit: Int = 400) {
+        self.disk = disk
+        self.memoryLimit = memoryLimit
+        self.countLimit = countLimit
         placeholders.countLimit = 100
         memoryWarnings = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in self?.clearMemory() }
             }
-        if UIApplication.shared.isProtectedDataAvailable {
-            Task(priority: .utility) { [disk] in await disk.prewarm() }
-        }
     }
 
     static func widthBucket(_ width: Int) -> Int {
@@ -62,8 +77,10 @@ final class ThumbnailStore {
 
     func cachedImage(for key: ThumbnailCacheKey) -> UIImage? {
         guard let entry = memory[key] else { return nil }
-        accessOrder += 1
-        memory[key]?.accessed = accessOrder
+        if entry !== newest {
+            unlink(entry)
+            append(entry)
+        }
         return entry.image
     }
 
@@ -102,12 +119,39 @@ final class ThumbnailStore {
 
     func image(client: JellyfinClient, account: JellyfinAccount, item: MediaItem, width: Int,
                preferred: [ImageKind] = [.primary]) async throws -> UIImage {
+        try await loadItem(client: client, account: account, item: item, width: width, preferred: preferred, keepWarm: true)
+    }
+
+    // One short, cancellable batch shares the same cache and flights as visible artwork.
+    func prefetch(client: JellyfinClient, account: JellyfinAccount, items: [MediaItem], width: Int,
+                  preferred: [ImageKind] = [.primary]) async {
+        guard prefetchBatch == nil, !Task.isCancelled else { return }
+        let batch = UUID()
+        prefetchBatch = (batch, account.profile.id)
+        defer { if prefetchBatch?.id == batch { prefetchBatch = nil } }
+        for item in items.prefix(8) {
+            guard prefetchBatch?.id == batch, !Task.isCancelled else { return }
+            do {
+                _ = try await loadItem(client: client, account: account, item: item, width: width, preferred: preferred, keepWarm: false)
+            } catch JellyfinError.notFound {
+                continue
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func loadItem(client: JellyfinClient, account: JellyfinAccount, item: MediaItem, width: Int,
+                          preferred: [ImageKind], keepWarm: Bool) async throws -> UIImage {
+        try Task.checkCancellation()
+        let requestGeneration = generation
         let width = Self.widthBucket(width)
         if let cached = cachedImage(for: account, item: item, width: width, preferred: preferred) { return cached }
         let candidates = item.images(preferred: preferred)
         for (index, candidate) in candidates.enumerated() {
+            guard generation == requestGeneration else { throw CancellationError() }
             do {
-                return try await load(client: client, account: account, image: candidate, width: width)
+                return try await load(client: client, account: account, image: candidate, width: width, keepWarm: keepWarm)
             } catch JellyfinError.notFound where index < candidates.count - 1 {
                 continue
             }
@@ -119,12 +163,17 @@ final class ThumbnailStore {
     func clear(for accountID: String? = nil) -> Task<Bool, Never> {
         let accountDigest = accountID.map { ThumbnailCacheKey.digest([$0]) }
         generation += 1
+        if accountID == nil || prefetchBatch?.accountID == accountID { prefetchBatch = nil }
         let staleFlights = inFlight.keys.filter { accountDigest == nil || $0.accountDigest == accountDigest }
-        for key in staleFlights { inFlight.removeValue(forKey: key)?.task.cancel() }
+        for key in staleFlights {
+            if let flight = takeFlight(for: key) { flight.task.cancel() }
+        }
         if let accountDigest {
             keys = keys.filter { $0.value.accountDigest != accountDigest }
             let keys = memory.keys.filter { $0.accountDigest == accountDigest }
-            for key in keys { memoryBytes -= memory.removeValue(forKey: key)?.bytes ?? 0 }
+            for key in keys {
+                if let entry = memory[key] { evict(entry) }
+            }
             // BlurHash entries have no account ID and may be reused by several accounts.
             placeholders.removeAllObjects()
         } else {
@@ -161,13 +210,19 @@ final class ThumbnailStore {
         return key
     }
 
-    private func load(client: JellyfinClient, account: JellyfinAccount, image: ImageReference, width: Int) async throws -> UIImage {
+    private func load(client: JellyfinClient, account: JellyfinAccount, image: ImageReference, width: Int,
+                      keepWarm: Bool = true) async throws -> UIImage {
         try Task.checkCancellation()
         let key = key(for: account, image: image, width: width)
         if let image = cachedImage(for: key) { return image }
         let consumer = UUID()
         let flight: Flight
         if var existing = inFlight[key] {
+            if let retirement = existing.retirement {
+                retirement.cancel()
+                idleFlights.removeAll { $0 == key }
+                existing.retirement = nil
+            }
             existing.consumers.insert(consumer)
             flight = existing
         } else {
@@ -176,20 +231,26 @@ final class ThumbnailStore {
         inFlight[key] = flight
         let flightID = flight.id
         return try await withTaskCancellationHandler {
-            defer { finished(consumer, flightID: flightID, key: key) }
+            defer { release(consumer, flightID: flightID, key: key, keepWarm: keepWarm) }
             let result = try await flight.task.value
             try Task.checkCancellation()
             return result
         } onCancel: { [weak self] in
-            Task { @MainActor [weak self] in self?.finished(consumer, flightID: flightID, key: key) }
+            Task { @MainActor [weak self] in
+                self?.release(consumer, flightID: flightID, key: key, keepWarm: keepWarm)
+            }
         }
     }
 
     private func startLoad(client: JellyfinClient, account: JellyfinAccount, image: ImageReference, width: Int,
                            key: ThumbnailCacheKey, consumer: UUID) -> Flight {
+        let id = UUID()
         let generation = generation
         let clear = pendingClear
         let task = Task { [weak self, disk] in
+            defer {
+                if let self, self.inFlight[key]?.id == id { _ = self.takeFlight(for: key) }
+            }
             _ = await clear?.value
             try Task.checkCancellation()
             if let data = await disk.data(for: key, generation: generation) {
@@ -220,41 +281,86 @@ final class ThumbnailStore {
             }
             return image
         }
-        return Flight(id: UUID(), task: task, consumers: [consumer])
+        return Flight(id: id, task: task, consumers: [consumer])
     }
 
-    private func finished(_ consumer: UUID, flightID: UUID, key: ThumbnailCacheKey) {
-        guard var flight = inFlight[key], flight.id == flightID else { return }
-        flight.consumers.remove(consumer)
-        if flight.consumers.isEmpty {
-            inFlight.removeValue(forKey: key)
-            flight.task.cancel()
-        } else {
+    private func release(_ consumer: UUID, flightID: UUID, key: ThumbnailCacheKey, keepWarm: Bool) {
+        guard var flight = inFlight[key], flight.id == flightID, flight.consumers.remove(consumer) != nil else { return }
+        guard flight.consumers.isEmpty else {
             inFlight[key] = flight
+            return
         }
+        guard keepWarm else {
+            _ = takeFlight(for: key)
+            flight.task.cancel()
+            return
+        }
+        // Retain only a few unobserved loads during a quick scroll reversal.
+        if idleFlights.count >= 4, let first = idleFlights.first {
+            takeFlight(for: first)?.task.cancel()
+        }
+        idleFlights.append(key)
+        flight.retirement = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, inFlight[key]?.id == flightID else { return }
+            takeFlight(for: key)?.task.cancel()
+        }
+        inFlight[key] = flight
+    }
+
+    private func takeFlight(for key: ThumbnailCacheKey) -> Flight? {
+        let flight = inFlight.removeValue(forKey: key)
+        if let retirement = flight?.retirement {
+            retirement.cancel()
+            idleFlights.removeAll { $0 == key }
+        }
+        return flight
     }
 
     private func remember(_ bitmap: ThumbnailBitmap, for key: ThumbnailCacheKey) -> UIImage {
         let image = bitmap.image
         let result = UIImage(cgImage: image)
         let cost = image.bytesPerRow * image.height
-        guard cost <= memoryLimit else { return result }
-        memoryBytes -= memory.removeValue(forKey: key)?.bytes ?? 0
+        guard countLimit > 0, cost <= memoryLimit else { return result }
+        if let entry = memory[key] { evict(entry) }
         while memory.count >= countLimit || memoryBytes + cost > memoryLimit {
-            guard let oldest = memory.min(by: { $0.value.accessed < $1.value.accessed }) else { break }
-            memoryBytes -= oldest.value.bytes
-            memory.removeValue(forKey: oldest.key)
+            guard let oldest else { break }
+            evict(oldest)
         }
-        accessOrder += 1
-        memory[key] = MemoryEntry(image: result, bytes: cost, accessed: accessOrder)
+        let entry = MemoryEntry(key: key, image: result, bytes: cost)
+        memory[key] = entry
+        append(entry)
         memoryBytes += cost
         return result
     }
 
     private func clearMemory() {
         memory.removeAll()
+        oldest = nil
+        newest = nil
         memoryBytes = 0
         placeholders.removeAllObjects()
+    }
+
+    private func evict(_ entry: MemoryEntry) {
+        unlink(entry)
+        memory.removeValue(forKey: entry.key)
+        memoryBytes -= entry.bytes
+    }
+
+    private func unlink(_ entry: MemoryEntry) {
+        let older = entry.older
+        let newer = entry.newer
+        if let older { older.newer = newer } else { oldest = newer }
+        if let newer { newer.older = older } else { newest = older }
+        entry.older = nil
+        entry.newer = nil
+    }
+
+    private func append(_ entry: MemoryEntry) {
+        entry.older = newest
+        if let newest { newest.newer = entry } else { oldest = entry }
+        newest = entry
     }
 
     private struct ThumbnailBitmap: @unchecked Sendable {
