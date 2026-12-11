@@ -4,8 +4,13 @@ import simd
 
 enum MotionPrediction {
     static let maximumLead = 0.032
-    /// Below this rotation rate (rad/s) the phone counts as resting and the view holds still.
-    static let restingSpeed = 0.02
+    /// Play in the view, in radians. About two pixels on screen, wider than a resting phone's sensor noise.
+    static let slack = 0.15 * Double.pi / 180
+
+    /// Moves the held view only once the pose pulls past the slack, so noise stays put and any real turn follows.
+    static func settle(_ held: SIMD3<Double>, toward pose: SIMD3<Double>) -> SIMD3<Double> {
+        simd_clamp(held, pose - slack, pose + slack)
+    }
 
     static func deviceFromReference(_ orientation: simd_quatf, angularVelocity: SIMD3<Double>,
                                     lead: TimeInterval) -> simd_quatf {
@@ -192,23 +197,18 @@ final class MotionOrientation: @unchecked Sendable {
             let predicted = MotionPrediction.deviceFromReference(referenceFromDevice.inverse, angularVelocity: angularVelocity,
                                                                   lead: targetTimestamp - motion.timestamp)
             let referenceFromScreen = predicted.inverse * screenToDevice
-            let frameChanged = priorInterfaceOrientation != interface || wasReversed != isReversed
-            if frameChanged, let filtered {
+            if priorInterfaceOrientation != interface || wasReversed != isReversed, let filtered {
                 // Keep looking at the same point when the screen's up direction or the pose convention changes.
                 anchor = SIMD3(filtered.x, filtered.y, 0)
                 pose = GravityAlignedPose()
             }
             var panorama = anchor + pose.angles(referenceFromScreen: referenceFromScreen, zeroRoll: zeroRoll)
-            // Sensor noise and slow yaw drift would creep across a paused frame. Hold the view and absorb the difference.
-            if !frameChanged, let held = filtered, simd_length(angularVelocity) < MotionPrediction.restingSpeed {
-                anchor += held - panorama
-                panorama = held
-            }
             if let previous = filtered, let renderTimestamp {
                 panorama.z = previous.z + (panorama.z - previous.z).remainder(dividingBy: 2 * .pi)
                 let weight = Double(MotionPrediction.filterWeight(angularSpeed: simd_length(angularVelocity),
                                                                   elapsed: targetTimestamp - renderTimestamp))
-                filtered = previous + (panorama - previous) * weight
+                // Without the slack, sensor noise keeps a paused frame trembling.
+                filtered = previous + (MotionPrediction.settle(previous, toward: panorama) - previous) * weight
             } else {
                 filtered = panorama
             }

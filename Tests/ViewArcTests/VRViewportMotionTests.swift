@@ -76,6 +76,23 @@ final class VRViewportMotionTests: XCTestCase {
         }
     }
 
+    func testSlackIgnoresSensorNoiseButFollowsAnySlowTurn() {
+        let slack = MotionPrediction.slack
+        var held = SIMD3<Double>.zero
+        for step in 0..<100 {
+            let noise = (step.isMultiple(of: 2) ? 0.9 : -0.9) * slack
+            held = MotionPrediction.settle(held, toward: SIMD3(noise, noise, 0))
+        }
+        XCTAssertEqual(held, .zero)
+        // Steps of a twentieth of a degree fit inside the slack, yet the whole turn still arrives.
+        var turned = 0.0
+        for _ in 0..<1_000 {
+            turned += 0.05 * .pi / 180
+            held = MotionPrediction.settle(held, toward: SIMD3(turned, 0, 0))
+        }
+        XCTAssertEqual(held.x, turned - slack, accuracy: 0.000001)
+    }
+
     func testHeadingStaysSteadyWhenTheViewPointsAlmostStraightDownOrUp() {
         // A phone resting on a table, or held overhead, with a twentieth of a degree of sensor noise.
         for pitch in [-88.0, 88.5] {
