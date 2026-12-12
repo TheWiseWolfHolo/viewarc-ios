@@ -89,13 +89,13 @@ final class ScreenshotTests: XCTestCase {
         model.updates.announcement = nil
         try await pause(1.5)
 
-        if let url = videos.first, let video = await model.local.video(opening: url) {
-            model.openedVideo = LocalPlayRequest(video: video)
-            try await waitForPlayer(in: root)
-            try await capture("13-player", settle: 2)
-            model.openedVideo = nil
-            try await pause(2)
-        }
+        let local = await model.local.video(opening: try XCTUnwrap(videos.first))
+        model.openedVideo = LocalPlayRequest(video: try XCTUnwrap(local))
+        try await waitForPlayer(in: root)
+        try await capture("13-player", settle: 2)
+        model.openedVideo = nil
+        try await pause(2)
+        XCTAssertNil(root.presentedViewController)
 
         // iPhone 上设置是一张弹出页，放在最后，避免挡住后面的画面。
         model.requestedTab = "settings"

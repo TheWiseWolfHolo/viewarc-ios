@@ -78,7 +78,7 @@ jobs:
           if-no-files-found: ignore
 
   screenshots:
-    if: inputs.screenshots
+    if: inputs.screenshots || (inputs.release && github.ref == 'refs/heads/main')
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -91,7 +91,7 @@ jobs:
         with:
           path: build/SourcePackages
           key: viewarc-sourcepackages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ViewArc.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-      - name: Render screenshots against the demo server
+      - name: Check first VR presentation and render iPhone and iPad screenshots
         run: bash scripts/screenshots-macos.sh
       - name: Upload screenshots
         if: always()
@@ -103,7 +103,7 @@ jobs:
 
   release:
     if: inputs.release && github.ref == 'refs/heads/main'
-    needs: [portable-tests, package]
+    needs: [portable-tests, package, screenshots]
     runs-on: ubuntu-latest
     permissions:
       contents: write

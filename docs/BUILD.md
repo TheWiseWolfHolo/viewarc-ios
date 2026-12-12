@@ -50,8 +50,8 @@ swift test --package-path Packages/ViewArcCore
 | 开关 | 作用 |
 | --- | --- |
 | `tests` | 运行 Linux 静态检查、Linux 和 macOS 的 SwiftPM 测试、iPhone 和 iPad 模拟器测试及设备版编译 |
-| `release` | 仅从 `main` 发布。自动包含上述测试，全部通过后创建 GitHub Release 并附上本轮构建的 IPA 与 `latest.json` |
-| `screenshots` | 在 iPhone 与 iPad 模拟器上渲染界面截图，产物名 `ViewArc-screenshots` |
+| `release` | 仅从 `main` 发布。自动包含 `tests` 和 `screenshots`，全部通过后创建 GitHub Release 并附上本轮构建的 IPA 与 `latest.json` |
+| `screenshots` | 在 iPhone 与 iPad 模拟器上验证首次进入全屏播放器、退出和再次打开，生成界面截图，产物名 `ViewArc-screenshots` |
 
 工作流默认只读仓库权限，只有发布任务申请 `contents: write`。它不使用任何签名证书或密钥。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
 
@@ -76,4 +76,4 @@ Release 的标签是 `v<版本号>-b<构建号>`。应用内的检查更新读�
 bash scripts/screenshots-macos.sh
 ```
 
-截图不含系统状态栏，视频画面本身可能是黑的，用来看布局和文字。
+截图任务保留 Debug 测试入口，使用 Swift 优化并关闭隐式类型擦除。每台模拟器先从演示服务器的 VR 条目打开全屏播放器，退出后再打开普通本机视频。两次都要确认播放器视图进入窗口并能退出。演示视频由测试生成，截图不含系统状态栏，视频画面本身可能是黑的。这项检查只验证界面和生命周期，无法证明真机解码、传感器和显示效果。
