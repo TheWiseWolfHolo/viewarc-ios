@@ -661,10 +661,10 @@ final class NativeVRPlayback: PlaybackEngine {
     private var pendingPosition: Double
     private var bufferGate = NativeVRBufferGate()
 
-    init?(url: URL, position: Double, audioIndex: Int?, subtitleIndex: Int?) {
+    init?(url: URL, position: Double, audioIndex: Int?, subtitleIndex: Int?, preciseStart: Bool = false) {
         pendingPosition = position
         let initial = NativeVRRequest(position: position, audioIndex: Int32(clamping: audioIndex ?? -1),
-                                      subtitleIndex: Int32(clamping: subtitleIndex ?? -1))
+                                      subtitleIndex: Int32(clamping: subtitleIndex ?? -1), alignToKeyframe: !preciseStart)
         guard let worker = NativeVRWorker(request: initial),
               let clock = NativeVRAudioClock(onFailure: { [weak worker] code, serial in worker?.fail(code, serial: serial) }) else { return nil }
         self.worker = worker
@@ -749,11 +749,11 @@ final class NativeVRPlayback: PlaybackEngine {
         }
     }
 
-    func seek(to position: Double) {
+    func seek(to position: Double, precise: Bool = false) {
         prepareForPositionChange(to: position)
         worker.change(force: true) {
             $0.position = position
-            $0.alignToKeyframe = true
+            $0.alignToKeyframe = !precise
         }
     }
 

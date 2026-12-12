@@ -68,18 +68,103 @@ final class CatalogSnapshotCache {
         var invalidated = false
     }
 
-    private struct PartsRequest {
+    private struct ListRequest {
         let id: UUID
         let task: Task<[MediaItem], any Error>
     }
 
     private let clock = ContinuousClock()
     private var entries: [Key: Entry] = [:]
-    private var partsRequests: [Key: PartsRequest] = [:]
-    private var seriesRequests: [Key: UUID] = [:]
+    private var listRequests: [Key: ListRequest] = [:]
     private let disk = ShelfDisk()
     private var diskWork: Task<Void, Never>?
     private var accountEpochs: [String: UUID] = [:]
+    private var folderParents: [String: [String: String]] = [:]
+
+    func libraryID(for item: MediaItem, account: AccountProfile) -> String? {
+        let roots = Set(shelf(.libraries, for: account)?.value.map(\.id) ?? [])
+        let parents = folderParents[account.id] ?? [:]
+        var next = parents[item.id] ?? item.seriesID.flatMap { parents[$0] } ?? item.parentID
+        var seen = Set<String>()
+        while let id = next, seen.insert(id).inserted {
+            if roots.contains(id) { return id }
+            next = parents[id]
+        }
+        return nil
+    }
+
+    func rememberLibrary(_ library: String, for items: [MediaItem], account: AccountProfile) {
+        for item in items {
+            folderParents[account.id, default: [:]][item.id] = library
+            if let series = item.seriesID { folderParents[account.id, default: [:]][series] = library }
+        }
+    }
+
+    func projectionKey(for item: MediaItem, preferences: GlobalVRPreferences, account: JellyfinAccount,
+                       client: JellyfinClient) async throws -> String? {
+        let profile = account.profile
+        guard !preferences.libraryProjection.isEmpty else { return nil }
+        func key(_ id: String) -> String { GlobalVRPreferences.libraryKey(profile, library: id) }
+        if let library = libraryID(for: item, account: profile) { return key(library) }
+        if let parent = item.parentID, preferences.libraryProjection[key(parent)] != nil { return key(parent) }
+        if let roots = shelf(.libraries, for: profile)?.value,
+           !roots.contains(where: { preferences.libraryProjection[key($0.id)] != nil }) { return nil }
+        let epoch = accountEpochs[AppModel.preferenceID(profile.id)]
+        let ancestors = try await client.ancestorIDs(for: account, itemID: item.id)
+        try Task.checkCancellation()
+        guard epoch == accountEpochs[AppModel.preferenceID(profile.id)] else { return nil }
+        let roots = Set(shelf(.libraries, for: profile)?.value.map(\.id) ?? [])
+        guard let library = ancestors.first(where: { roots.contains($0) || preferences.libraryProjection[key($0)] != nil }) else {
+            return nil
+        }
+        rememberLibrary(library, for: [item], account: profile)
+        return key(library)
+    }
+
+    /// 只取当前账号已经载入的条目。匹配在主线程之外做，候选不参与服务器分页。
+    func searchCandidates(for account: AccountProfile) -> [[MediaItem]] {
+        let id = AppModel.preferenceID(account.id)
+        return entries.filter { $0.key.account == id }
+            .sorted { $0.value.saved > $1.value.saved }.compactMap { entry in
+                let value = entry.value.value
+                if let item = value as? MediaItem { return [item] }
+                if let directory = value as? Directory { return directory.items }
+                return value as? [MediaItem]
+            }
+    }
+
+    func refreshLibraries(for account: JellyfinAccount, client: JellyfinClient) async throws -> [MediaItem] {
+        try await request(.shelf(.libraries), for: account) {
+            try await client.libraries(for: account)
+        }
+    }
+
+    // 共用正在读取的列表。只允许发起请求的那一代写缓存。
+    private func request(_ scope: Scope, for account: JellyfinAccount, force: Bool = false,
+                         load: @escaping @MainActor () async throws -> [MediaItem]) async throws -> [MediaItem] {
+        try Task.checkCancellation()
+        let key = Key(account: AppModel.preferenceID(account.profile.id), scope: scope)
+        if !force, let pending = listRequests[key] { return try await pending.task.value }
+        if force { listRequests.removeValue(forKey: key)?.task.cancel() }
+        let id = UUID()
+        let task = Task {
+            defer { if listRequests[key]?.id == id { listRequests.removeValue(forKey: key) } }
+            let items = try await load()
+            try Task.checkCancellation()
+            guard listRequests[key]?.id == id else { throw CancellationError() }
+            if case .shelf(let shelf) = scope { storeShelf(items, shelf, for: account.profile) }
+            else if scope.group == .parts || items.count <= 600 { write(items, scope: scope, for: account.profile) }
+            return items
+        }
+        listRequests[key] = ListRequest(id: id, task: task)
+        return try await task.value
+    }
+
+    func cancelRequests(for account: AccountProfile, playbackOnly: Bool = false) {
+        let id = AppModel.preferenceID(account.id)
+        let pending = listRequests.keys.filter { $0.account == id && (!playbackOnly || $0.scope.changesWithPlayback) }
+        for key in pending { listRequests.removeValue(forKey: key)?.task.cancel() }
+    }
 
     func shelf(_ shelf: Shelf, for account: AccountProfile) -> CatalogSnapshot<[MediaItem]>? {
         read(.shelf(shelf), for: account)
@@ -118,7 +203,12 @@ final class CatalogSnapshotCache {
     }
 
     func storeDirectory(_ directory: Directory, for account: AccountProfile, parentID: String?, query: String, sort: MediaSort,
-                        filter: MediaFilter = .init()) {
+                        filter: MediaFilter = .init(), additions: [MediaItem]? = nil) {
+        for item in additions ?? directory.items where item.isFolder {
+            if let parent = item.parentID ?? parentID {
+                folderParents[account.id, default: [:]][item.id] = parent
+            }
+        }
         // A capped snapshot must retain the matching offset, so keep the last complete one.
         if sort != .random, directory.items.count <= 600 {
             write(directory, scope: directoryScope(parentID: parentID, query: query, sort: sort, filter: filter), for: account)
@@ -144,25 +234,17 @@ final class CatalogSnapshotCache {
 
     func refreshSeriesList(_ list: SeriesList, for account: JellyfinAccount, seriesID: String,
                            client: JellyfinClient) async throws -> [MediaItem] {
-        try Task.checkCancellation()
         let scope = Scope.series(AppModel.preferenceID(seriesID), list)
-        let key = Key(account: AppModel.preferenceID(account.profile.id), scope: scope)
-        let request = UUID()
-        seriesRequests[key] = request
-        defer { if seriesRequests[key] == request { seriesRequests.removeValue(forKey: key) } }
-        let items: [MediaItem]
-        switch list {
-        case .seasons:
-            items = try await client.seasons(for: account, seriesID: seriesID)
-        case .episodes(let seasonID):
-            items = try await client.episodes(for: account, seriesID: seriesID, seasonID: seasonID)
-        case .nextUp:
-            items = try await client.nextUp(for: account, seriesID: seriesID, limit: 1)
+        return try await request(scope, for: account) {
+            switch list {
+            case .seasons:
+                return try await client.seasons(for: account, seriesID: seriesID)
+            case .episodes(let seasonID):
+                return try await client.episodes(for: account, seriesID: seriesID, seasonID: seasonID)
+            case .nextUp:
+                return try await client.nextUp(for: account, seriesID: seriesID, limit: 1)
+            }
         }
-        try Task.checkCancellation()
-        guard seriesRequests[key] == request else { throw CancellationError() }
-        storeSeriesList(items, list, for: account.profile, seriesID: seriesID)
-        return items
     }
 
     func additionalParts(for account: JellyfinAccount, itemID: String, client: JellyfinClient, force: Bool = false) async throws -> [MediaItem] {
@@ -170,19 +252,9 @@ final class CatalogSnapshotCache {
         if !force, let cached: CatalogSnapshot<[MediaItem]> = read(scope, for: account.profile), cached.isFresh {
             return cached.value
         }
-        let key = Key(account: AppModel.preferenceID(account.profile.id), scope: scope)
-        if !force, let pending = partsRequests[key] { return try await pending.task.value }
-        if force { partsRequests.removeValue(forKey: key)?.task.cancel() }
-        let id = UUID()
-        let task = Task {
-            let items = try await client.additionalParts(for: account, itemID: itemID)
-            try Task.checkCancellation()
-            if partsRequests[key]?.id == id { write(items, scope: scope, for: account.profile) }
-            return items
+        return try await request(scope, for: account, force: force) {
+            try await client.additionalParts(for: account, itemID: itemID)
         }
-        partsRequests[key] = PartsRequest(id: id, task: task)
-        defer { if partsRequests[key]?.id == id { partsRequests.removeValue(forKey: key) } }
-        return try await task.value
     }
 
     func invalidatePlayback(for account: AccountProfile, itemID: String, parentID: String? = nil) {
@@ -194,27 +266,36 @@ final class CatalogSnapshotCache {
         for key in entries.keys where key.account == id && key.scope.changesWithPlayback {
             entries[key]?.invalidated = true
         }
-        seriesRequests = seriesRequests.filter { $0.key.account != id || !$0.key.scope.changesWithPlayback }
+        cancelRequests(for: account, playbackOnly: true)
         for item in Set([itemID, parentID].compactMap { $0 }) {
             let itemKey = AppModel.preferenceID(item)
             entries[Key(account: id, scope: .item(itemKey))]?.invalidated = true
             let key = Key(account: id, scope: .parts(itemKey))
             entries[key]?.invalidated = true
-            partsRequests.removeValue(forKey: key)?.task.cancel()
+            listRequests.removeValue(forKey: key)?.task.cancel()
         }
     }
 
     func remove(for account: AccountProfile) {
         let id = AppModel.preferenceID(account.id)
         accountEpochs[id] = UUID()
+        folderParents[account.id] = nil
         entries = entries.filter { $0.key.account != id }
-        seriesRequests = seriesRequests.filter { $0.key.account != id }
-        let pending = partsRequests.keys.filter { $0.account == id }
-        for key in pending { partsRequests.removeValue(forKey: key)?.task.cancel() }
+        cancelRequests(for: account)
         diskWork = Task(priority: .utility) { [previous = diskWork, disk] in
             await previous?.value
             await disk.remove(accountID: id)
         }
+    }
+
+    static func playbackSummary(_ item: MediaItem) -> Data? {
+        let row = ShelfDisk.shelfRecord(item).filter {
+            ["Id", "Name", "Type", "IsFolder", "MediaType", "ParentId", "RunTimeTicks",
+             "SeriesId", "SeasonId", "SeriesName", "PartCount", "IndexNumber", "ParentIndexNumber",
+             "ImageTags", "BackdropImageTags", "ParentBackdropItemId", "ParentBackdropImageTags"].contains($0.key)
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: row), data.count <= 8192 else { return nil }
+        return data
     }
 
     private actor ShelfDisk {
@@ -229,7 +310,7 @@ final class CatalogSnapshotCache {
 
         func store(_ items: [MediaItem], shelf: Shelf, accountID: String) {
             guard let url = file(shelf, accountID: accountID), let directory else { return }
-            let records = items.prefix(48).map(shelfRecord)
+            let records = items.prefix(48).map(Self.shelfRecord)
             let byteLimit = 512 * 1024
             guard var data = try? JSONSerialization.data(withJSONObject: records) else { return }
             if data.count > byteLimit {
@@ -255,7 +336,7 @@ final class CatalogSnapshotCache {
             directory?.appendingPathComponent("\(accountID)-\(shelf.rawValue).json")
         }
 
-        private func shelfRecord(_ item: MediaItem) -> [String: Any] {
+        static func shelfRecord(_ item: MediaItem) -> [String: Any] {
             var record: [String: Any] = ["Id": item.id, "Name": item.name, "Type": item.kind, "IsFolder": item.isFolder]
             if item.isPlayable { record["MediaType"] = "Video" }
             else if !item.isFolder { record["LocationType"] = "Virtual" }

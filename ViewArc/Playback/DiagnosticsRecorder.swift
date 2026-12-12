@@ -2,9 +2,17 @@ import Foundation
 import MetricKit
 import UIKit
 
-@MainActor
-final class DiagnosticsRecorder: NSObject, MXMetricManagerSubscriber {
+/// 事件随播放器会话保存，手动导出旧报告时也不会拼入另一次播放的记录。
+struct PlaybackTrace {
     enum Event: String {
+        case preparing = "开始准备片源"
+        case opening = "播放输入就绪"
+        case relayReady = "本机转发就绪"
+        case engineChanged = "切换播放引擎"
+        case buffering = "开始缓冲"
+        case resumed = "结束缓冲"
+        case seekFailed = "跳转未完成"
+        case nativeLayerReady = "系统图层就绪"
         case engineOpened = "播放器打开"
         case framePresented = "首帧呈现"
         case seekSubmitted = "请求跳转"
@@ -17,21 +25,35 @@ final class DiagnosticsRecorder: NSObject, MXMetricManagerSubscriber {
         case memoryWarning = "系统内存提醒"
         case playbackFailed = "播放出错"
     }
+    private var timeline: [(TimeInterval, Event)] = []
 
+    init(started: TimeInterval? = nil) {
+        if let started { timeline.append((started, .preparing)) }
+    }
+
+    mutating func record(_ event: Event) {
+        timeline.append((ProcessInfo.processInfo.systemUptime, event))
+        if timeline.count > 64 { timeline.remove(at: 6) }
+    }
+
+    var summary: String {
+        guard let base = timeline.first?.0 else { return "" }
+        return timeline.map { time, event in
+            String(format: "+%.3f s", time - base) + " · " + event.rawValue
+        }.joined(separator: "\n")
+    }
+}
+
+@MainActor
+final class DiagnosticsRecorder: NSObject, MXMetricManagerSubscriber {
     static let shared = DiagnosticsRecorder()
     private let archive = Archive()
-    private var timeline: [(TimeInterval, Event)] = []
     private var crashReports = 0
     private var hangReports = 0
 
     private override init() {
         super.init()
         MXMetricManager.shared.add(self)
-    }
-
-    func record(_ event: Event) {
-        timeline.append((ProcessInfo.processInfo.systemUptime, event))
-        if timeline.count > 64 { timeline.removeFirst() }
     }
 
     // This accepts the controller's fixed-label diagnostics, never URLs, raw mpv lines or server text.
@@ -41,11 +63,7 @@ final class DiagnosticsRecorder: NSObject, MXMetricManagerSubscriber {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
         let revision = bundle.object(forInfoDictionaryKey: "ViewArcGitCommit") as? String ?? "未知"
         let device = UIDevice.current
-        let base = timeline.first?.0 ?? 0
-        let events = timeline.map { time, event in
-            String(format: "+%.2f s", time - base) + " · " + event.rawValue
-        }.joined(separator: "\n")
-        let content = "ViewArc \(version) (\(build)) · \(revision)\n\(device.model) · iOS \(device.systemVersion)\n系统报告 · 崩溃 \(crashReports) · 卡顿 \(hangReports)\n\n\(playbackDiagnostic)\n\n\(events)"
+        let content = "ViewArc \(version) (\(build)) · \(revision)\n\(device.model) · iOS \(device.systemVersion)\n系统报告 · 崩溃 \(crashReports) · 卡顿 \(hangReports)\n\n\(playbackDiagnostic)"
         return try await archive.store(content)
     }
 

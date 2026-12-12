@@ -12,6 +12,10 @@ final class DirectVRViewport: @unchecked Sendable {
         case rotate(Double, Double)
         case recenter
         case calibrate
+        case moveSubtitle
+        case level
+        case hold(Bool)
+        case restore(SpatialView)
     }
 
     struct Frame {
@@ -28,6 +32,10 @@ final class DirectVRViewport: @unchecked Sendable {
     private var subtitleAnchorYaw: Float = 0
 
     func submit(_ input: Input) { pending.withLock { $0.append(input) } }
+
+    func snapshot(base: Double) -> SpatialView {
+        renderLock.withLock { viewport.snapshot(subtitleYaw: subtitleAnchorYaw, base: base) }
+    }
 
     func stop() {
         renderLock.withLock {
@@ -63,8 +71,17 @@ final class DirectVRViewport: @unchecked Sendable {
                 motion.reset()
                 usedDeviceMotion = false
                 subtitleAnchorYaw = 0
-            case .calibrate:
-                subtitleAnchorYaw = Float(viewport.previousView.x)
+            case let .hold(value):
+                viewport.stopInertia()
+                motion.hold(value)
+            case let .restore(view):
+                viewport.restore(view, base: fov, tilt: tilt)
+                subtitleAnchorYaw = view.subtitleYaw
+                motion.reset(zeroRoll: true)
+                usedDeviceMotion = false
+            case .moveSubtitle: subtitleAnchorYaw = Float(viewport.previousView.x)
+            case .level, .calibrate:
+                if case .calibrate = input { subtitleAnchorYaw = Float(viewport.previousView.x) }
                 viewport.resetDeviceInput(tilt: tilt)
                 motion.reset(zeroRoll: true)
                 usedDeviceMotion = false

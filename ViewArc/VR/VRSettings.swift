@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ViewArcCore
 import ViewArcVRCore
 import simd
 
@@ -216,9 +217,13 @@ struct VRSettings: Codable, Hashable, Sendable {
         cubePadding = try fields.decodeIfPresent(UInt32.self, forKey: .cubePadding)
     }
 
-    var usesMetal: Bool {
-        projection != .flat || stereo != .mono || display == .headset || horizontalFlip || verticalFlip || flatFill != .fit
+    var requiresProjection: Bool {
+        projection != .flat || stereo != .mono || display == .headset || horizontalFlip || verticalFlip
+            || (flatFill != .fit && flatFill != .fill && flatFill != .stretch)
     }
+
+    // mpv 的画幅调整由着色器处理，系统图层可以直接完成普通缩放。
+    var usesMetal: Bool { requiresProjection || flatFill != .fit }
     var effectiveEye: VREye { eyeSwap ? (eye == .left ? .right : .left) : eye }
     var renderFlags: UInt32 {
         (display == .headset ? 1 : 0) | (eyeSwap ? 2 : 0) | (horizontalFlip ? 4 : 0) | (verticalFlip ? 8 : 0)
@@ -322,6 +327,10 @@ struct GlobalVRPreferences: Codable, Hashable, Sendable {
     var distortionK1: Double = 0.22
     var distortionK2: Double = 0.24
     var libraryProjection: [String: VRProjection] = [:]
+
+    static func libraryKey(_ profile: AccountProfile, library: String) -> String {
+        ThumbnailCacheKey.digest(["library", profile.id, library])
+    }
 
     private static let key = "vr.global.v1"
 

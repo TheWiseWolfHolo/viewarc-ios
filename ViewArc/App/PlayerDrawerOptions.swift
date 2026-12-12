@@ -226,13 +226,18 @@ struct PlayerPictureOptions: View {
                     Label("回正", systemImage: "scope").frame(maxWidth: .infinity, minHeight: 32)
                 }
                 Button {
-                    controller.vrSettings.tiltOffset = 0
-                    controller.resetView()
+                    VRStateController.shared.levelKeepingView()
                 } label: {
-                    Label("设为水平", systemImage: "level").frame(maxWidth: .infinity, minHeight: 32)
+                    Label("校平", systemImage: "level").frame(maxWidth: .infinity, minHeight: 44)
                 }
             }
             .buttonStyle(.bordered)
+            Button("字幕移到当前方向") { VRStateController.shared.moveSubtitle() }
+                .frame(minHeight: 44)
+            Button("恢复默认方向") {
+                controller.vrSettings.tiltOffset = 0
+                controller.resetView()
+            }.frame(minHeight: 44)
         }
     }
 
@@ -345,6 +350,14 @@ struct PlayerSubtitleOptions: View {
                     Text("双目分屏暂不支持图形字幕，请切换文本字幕或手持模式。")
                         .font(.footnote).foregroundStyle(ArcTheme.textSecondary)
                 }
+                Menu("记住音轨和字幕", systemImage: "checkmark.circle") {
+                    Button("记住此版本") { controller.rememberTracks(forSeries: false) }
+                    Button("清除此版本的选择") { controller.forgetTracks(forSeries: false) }
+                    if controller.canRememberSeries {
+                        Button("应用到整部剧") { controller.rememberTracks(forSeries: true) }
+                        Button("清除整部剧的选择") { controller.forgetTracks(forSeries: true) }
+                    }
+                }.frame(minHeight: 44)
                 Button("导入本机字幕…", systemImage: "doc.badge.plus", action: importSubtitle)
                     .frame(minHeight: 44)
             }

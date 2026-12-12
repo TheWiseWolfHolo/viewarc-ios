@@ -10,6 +10,7 @@ struct MediaDetailsView: View {
     var siblingEpisodes: [MediaItem] = []
     var autoplay = false
     var autoplayFromBeginning = false
+    var dialogueAttempt: PlaybackAttempt?
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -33,7 +34,7 @@ struct MediaDetailsView: View {
     @State private var playOperation: Task<Void, Never>?
     @State private var playing: PlayerPresentation?
     @State private var loadedParts: (itemID: String, items: [MediaItem])?
-    @State private var discoveredEpisodes: [MediaItem] = []
+    @State private var episodeQueue: [PlaybackQueueItem] = []
     @State private var related: [MediaItem] = []
     @State private var specials: [MediaItem] = []
     @State private var overviewExpanded = false
@@ -58,7 +59,13 @@ struct MediaDetailsView: View {
     private var item: MediaItem { detail ?? initial }
     private var sourceOptions: [MediaSourceInfo] { loadedSourceOptions ?? item.mediaSources ?? [] }
     private var source: MediaSourceInfo? {
-        sourceOptions.first { $0.id == sourceID } ?? sourceOptions.first
+        let sources = sourceOptions
+        if let sourceID { return sources.first { $0.id == sourceID } ?? sources.first }
+        if sources.count > 1, position(for: item) > 0 {
+            let key = AppModel.preferenceID(account.profile.id + "/" + item.id)
+            if let id = ViewingChoices.previousVersion(media: key, in: sources) { return sources.first { $0.id == id } }
+        }
+        return sources.first
     }
     private var vrDetectionKey: VRDetectionKey {
         let video = source?.videoStream
@@ -97,8 +104,7 @@ struct MediaDetailsView: View {
     }
 
     private var queueItems: [PlaybackQueueItem] {
-        let episodes = discoveredEpisodes.isEmpty ? siblingEpisodes : discoveredEpisodes
-        var queue = PlaybackQueueItem.episodes(episodes)
+        var queue = episodeQueue.isEmpty ? PlaybackQueueItem.episodes(siblingEpisodes) : episodeQueue
         let parts = partEntries
         guard !parts.isEmpty else { return queue }
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return parts }
@@ -176,8 +182,18 @@ struct MediaDetailsView: View {
                 if !autoplay { await loadSourceOptions() }
             }
             .task(id: initial.id) {
-                guard waitingForAutoplay else { return }
-                await reload()
+                guard waitingForAutoplay, model.isCurrent(account) else { return }
+                if let dialogueAttempt {
+                    detail = initial
+                    sourceID = dialogueAttempt.sourceID
+                    didAutoplay = true
+                    beginPlayback(dialogueAttempt)
+                    return
+                }
+                // 已知单文件可以直接请求播放信息。分段和信息不全的条目仍先解析片段续播。
+                let immediate = initial.isPlayable && initial.partCount == 1 && partsItemID == nil
+                    && (autoplayFromBeginning || initial.userData != nil)
+                if !immediate { await reload() }
                 guard !Task.isCancelled, model.isCurrent(account) else { return }
                 if let targetPartsID = partsItemID {
                     await loadAdditionalParts(for: targetPartsID)
@@ -186,6 +202,7 @@ struct MediaDetailsView: View {
                 didAutoplay = true
                 if autoplayFromBeginning { startFromBeginning() }
                 else { startFromResume() }
+                if immediate { await reload() }
             }
             .task(id: detail?.id) { if detail != nil { await loadSupplemental() } }
             .task(id: partsItemID) {
@@ -230,7 +247,7 @@ struct MediaDetailsView: View {
     var body: some View {
         loadedDetailPage
             .fullScreenCover(item: $playing, onDismiss: retryAfterClosing) { presentation in
-                PlayerScreen(model: model, account: account, initialPresentation: presentation, queueItems: queueItems, onRetry: { active, position, tracks in
+                PlayerScreen(model: model, account: account, initialPresentation: presentation, queueItems: queueItems, detail: detail, onRetry: { active, position, tracks in
                     pendingRetryItem = active.item
                     pendingRetryPart = active.partContext
                     pendingRetry = active.attempt.retry(mode: active.input.route.mode, position: position, tracks: tracks)
@@ -669,7 +686,11 @@ struct MediaDetailsView: View {
         let subject = item
         async let episodes = supplement {
             guard let series = subject.seriesID else { return [] }
-            return try await model.client.episodes(for: account, seriesID: series, seasonID: nil)
+            let list = CatalogSnapshotCache.SeriesList.episodes(seasonID: nil)
+            if let cached = model.catalogCache.seriesList(list, for: account.profile, seriesID: series), cached.isFresh {
+                return cached.value
+            }
+            return try await model.catalogCache.refreshSeriesList(list, for: account, seriesID: series, client: model.client)
         }
         async let similar = supplement {
             try await model.client.similar(for: account, itemID: subject.id, limit: 14)
@@ -680,7 +701,7 @@ struct MediaDetailsView: View {
         }
         let (newEpisodes, neighbors, extras) = await (episodes, similar, features)
         guard !Task.isCancelled, model.isCurrent(account) else { return }
-        discoveredEpisodes = newEpisodes
+        if !newEpisodes.isEmpty { episodeQueue = PlaybackQueueItem.episodes(newEpisodes) }
         related = neighbors
         specials = extras
     }
@@ -705,8 +726,9 @@ struct MediaDetailsView: View {
     }
 
     private func initialAttempt(at position: Double) -> PlaybackAttempt {
-        PlaybackAttempt(sourceID: sourceID, audioIndex: audioIndex, subtitleIndex: subtitleIndex,
-                        position: position, mode: nil)
+        let pinned = audioIndex != nil || (subtitleIndex ?? -1) >= 0
+        return PlaybackAttempt(sourceID: sourceID ?? (pinned ? source?.id : nil), audioIndex: audioIndex,
+                               subtitleIndex: subtitleIndex, position: position, mode: nil)
     }
 
     private func retryAfterClosing() {
@@ -752,7 +774,6 @@ struct MediaDetailsView: View {
             let prepared = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
                 media, attempt: attempt, queueItems: queue, partContext: part, knownSources: knownSources
             )
-            model.clearReportIssue()
             compatibilityAttempt = nil
             compatibilityItem = nil
             compatibilityPart = nil
@@ -810,11 +831,12 @@ struct PlaybackAttempt {
     let subtitleIndex: Int?
     let position: Double
     let mode: PlaybackMode?
+    var preciseStart = false
 
     func retry(mode: PlaybackMode?, position: Double? = nil, tracks: PlaybackTrackSelection? = nil) -> Self {
         Self(sourceID: sourceID, audioIndex: tracks?.audioStreamIndex ?? audioIndex,
              subtitleIndex: tracks?.subtitleStreamIndex ?? subtitleIndex,
-             position: position ?? self.position, mode: mode)
+             position: position ?? self.position, mode: mode, preciseStart: preciseStart)
     }
 
     static func ticks(_ seconds: Double) -> Int64 {
@@ -827,9 +849,9 @@ struct PlayerPresentation: Identifiable {
     let title: String
     let mediaKey: String
     let formatKey: String
-    let input: PlaybackInput
+    var input: PlaybackInput
     let attempt: PlaybackAttempt
-    let item: MediaItem
+    var item: MediaItem
     let queueItems: [PlaybackQueueItem]
     let partContext: PlaybackQueueItem.PartContext?
     let mediaSources: [MediaSourceInfo]

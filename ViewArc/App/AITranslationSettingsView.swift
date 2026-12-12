@@ -31,14 +31,17 @@ struct AITranslationSettingsView: View {
             if editor.preferences.mode == .live {
                 dubbingSection.listRowBackground(ArcTheme.surfaceCard)
             }
-            Section("接口") {
-                ForEach(editor.preferences.slots) { slot in
+            Section {
+                let slots = editor.preferences.slots
+                ForEach(slots.contains(.textTranslation) ? slots : slots + [.textTranslation]) { slot in
                     NavigationLink {
                         AITranslationEndpointSettingsView(slot: slot) { keyRevision += 1 }
                     } label: {
                         AITranslationEndpointRow(slot: slot, endpoint: editor.preferences[slot], keyRevision: keyRevision)
                     }
                 }
+            } header: { Text("接口") } footer: {
+                Text("翻译外挂字幕只使用翻译接口。只有在播放页确认后才发送字幕文本。")
             }
             .listRowBackground(ArcTheme.surfaceCard)
             .disabled(editingVoice || editingTargetLanguage || editor.saveIssue != nil)
@@ -265,11 +268,13 @@ private struct AITranslationEndpointSettingsView: View {
     }
 
     private var connectionSection: some View {
-        let twoStage = slot == .speechRecognition || slot == .textTranslation
+        let twoStage = slot == .speechRecognition
         return Section {
             HStack {
-                Button(twoStage ? "测试转写与翻译连接" : "测试连接", action: testConnection)
-                    .disabled(connectionTask != nil || editor.saveIssue != nil || !editor.preferences.slots.contains(slot))
+                let title = slot == .textTranslation ? "测试文字翻译" : (twoStage ? "测试转写与翻译连接" : "测试连接")
+                Button(title, action: testConnection)
+                    .disabled(connectionTask != nil || editor.saveIssue != nil ||
+                              (slot != .textTranslation && !editor.preferences.slots.contains(slot)))
                 Spacer()
                 if connectionTask != nil {
                     ProgressView().accessibilityLabel("正在测试连接")
@@ -305,7 +310,12 @@ private struct AITranslationEndpointSettingsView: View {
                 }
             }
             do {
-                try await unchanged.testConnection()
+                if slot == .textTranslation {
+                    let translator = try await unchanged.subtitleTranslator()
+                    _ = try await translator.translate("连接", targetLanguage: "en", context: [], vocabulary: [])
+                } else {
+                    try await unchanged.testConnection()
+                }
                 try Task.checkCancellation()
                 connectionStatus = .success
             } catch is CancellationError {

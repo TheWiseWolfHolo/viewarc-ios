@@ -152,6 +152,16 @@ final class MotionOrientation: @unchecked Sendable {
         private var reversesAttitude: Bool?
         private var anchor = SIMD3<Double>.zero
         private var zeroRoll = false
+        private var holding = false
+
+        // 换握姿时保留最后一次显示角度，松手后的第一帧只建立设备参考姿态。
+        func hold(_ value: Bool) {
+            guard value != holding else { return }
+            holding = value
+            anchor = filtered ?? anchor
+            zeroRoll = true
+            clearSampleHistory()
+        }
 
         deinit { setActive(false) }
 
@@ -169,6 +179,7 @@ final class MotionOrientation: @unchecked Sendable {
         }
 
         func reset(zeroRoll: Bool = false) {
+            holding = false
             anchor = .zero
             self.zeroRoll = zeroRoll
             clearSampleHistory()
@@ -182,7 +193,7 @@ final class MotionOrientation: @unchecked Sendable {
         }
 
         func angles(for interfaceOrientation: UIInterfaceOrientation, targetTimestamp: TimeInterval) -> SIMD3<Double> {
-            guard let motion = MotionOrientation.shared.currentSample,
+            guard !holding, let motion = MotionOrientation.shared.currentSample,
                   targetTimestamp.isFinite, motion.timestamp.isFinite else { return anchor }
             let interface = interfaceOrientation == .unknown ? priorInterfaceOrientation ?? .portrait : interfaceOrientation
             if renderTimestamp == targetTimestamp, priorInterfaceOrientation == interface, let filtered { return filtered }

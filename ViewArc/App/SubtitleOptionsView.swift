@@ -7,6 +7,7 @@ struct SubtitleOptionsView: View {
     var showsPreview = true
     var compactDrawer = false
     var headset = false
+    var sample = ""
 
     private var showsVRStyles: Bool { isVR || !compactDrawer }
 
@@ -55,12 +56,12 @@ struct SubtitleOptionsView: View {
         }
     }
 
-    private var preview: some View {
+    var preview: some View {
         ZStack {
             LinearGradient(colors: [Color(hex: 0x161B26), Color(hex: 0x0C0F17)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             SubtitleCaptionLabel(
-                text: "字幕预览 · Subtitle Preview",
+                text: sample.isEmpty ? "字幕预览 · Subtitle Preview" : sample,
                 fontSize: 17 * preferences.textScale,
                 color: subtitleUIColor(for: preferences.color),
                 outline: max(0, preferences.outline),

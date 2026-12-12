@@ -13,6 +13,7 @@ struct PersonDetailView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var person: MediaItem?
     @State private var works: [MediaItem] = []
+    @State private var workIDs = CatalogPageIDs()
     @State private var profileIssue: String?
     @State private var worksIssue: String?
     @State private var filters = CatalogVideoFilter()
@@ -171,7 +172,7 @@ struct PersonDetailView: View {
     private func reloadWorks() async {
         generation = UUID()
         replaceWorksOnSuccess = loadedContext == context && !works.isEmpty
-        if !replaceWorksOnSuccess { works = [] }
+        if !replaceWorksOnSuccess { works = []; workIDs.reset() }
         loadedContext = context
         worksIssue = nil
         let base = MediaFilter(includeItemTypes: CatalogSearchMatching.browseKinds, personIDs: [personID], recursive: true)
@@ -198,14 +199,17 @@ struct PersonDetailView: View {
             return false
         }) {
             works = []
+            workIDs.reset()
             replaceWorksOnSuccess = false
         }
-        var seen = Set(works.map(\.id))
+        var additions: [MediaItem] = []
         for response in results {
             switch response.result {
             case .success(let page):
                 model.userData.reconcile(page.items, account: account, since: revision)
-                works += page.items.filter { seen.insert($0.id).inserted }
+                additions += page.items.filter {
+                    (!context.filters.vr || CatalogSearchMatching.isVR($0)) && workIDs.insert($0.id)
+                }
                 offsets[response.index] = page.nextOffset
             case .failure(let error):
                 if error is CancellationError { continue }
@@ -213,7 +217,7 @@ struct PersonDetailView: View {
                 worksIssue = arcMessage(error)
             }
         }
-        if requests.count > 1 { works = sortedMedia(works, by: context.sort) }
+        appendMedia(additions, to: &works, by: requests.count > 1 ? context.sort : .serverDefault)
     }
 
     private struct Context: Equatable {
@@ -229,6 +233,7 @@ struct FavoritesView: View {
     let account: JellyfinAccount
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var entries: [MediaItem] = []
+    @State private var entryIDs = CatalogPageIDs()
     @State private var scope = Scope.all
     @State private var offset: Int? = 0
     @State private var loading = false
@@ -284,7 +289,7 @@ struct FavoritesView: View {
         .onChange(of: model.favoritesRevision) { _, _ in
             guard let change = model.latestFavoriteChange, scope.accepts(change.item) else { return }
             let hasEntry = entries.contains { $0.id == change.item.id }
-            if change.value, !hasEntry { entries.insert(change.item, at: 0) }
+            if change.value, !hasEntry { _ = entryIDs.insert(change.item.id); entries.insert(change.item, at: 0) }
             if !change.value, hasEntry, let offset, offset > 0 {
                 generation = UUID()
                 loading = false
@@ -306,7 +311,7 @@ struct FavoritesView: View {
 
     private func reload(clear: Bool) async {
         generation = UUID()
-        if clear { entries = [] }
+        if clear { entries = []; entryIDs.reset() }
         offset = 0
         loading = false
         await load()
@@ -325,9 +330,8 @@ struct FavoritesView: View {
             let page = try await model.client.items(for: account, filter: filter, offset: offset, limit: 72)
             guard request == generation, !Task.isCancelled, model.isCurrent(account), self.scope == scope else { return }
             model.userData.reconcile(page.items, account: account, since: revision)
-            if offset == 0 { entries = [] }
-            var seen = Set(entries.map(\.id))
-            entries += page.items.filter { seen.insert($0.id).inserted }
+            if offset == 0 { entries = []; entryIDs.reset() }
+            entries.append(contentsOf: page.items.filter { entryIDs.insert($0.id) })
             self.offset = page.nextOffset
         } catch is CancellationError {
             return

@@ -231,8 +231,12 @@ public actor AITranslationSessionCoordinator {
             let next = segments.removeFirst()
             let range = AITranslationTimeRange(start: next.startTime, end: next.endTime)
             if snapshot.uncovered(range).isEmpty { continue }
-            let context = snapshot.cues.filter { cue in cue.endTime <= next.startTime + 0.25 }
-                .suffix(4).map { LiveTranslationResult(source: $0.source, translated: $0.translated) }
+            var context: [LiveTranslationResult] = []
+            for cue in snapshot.cues.reversed() where cue.endTime <= next.startTime + 0.25 {
+                context.append(LiveTranslationResult(source: cue.source, translated: cue.translated))
+                if context.count == 4 { break }
+            }
+            context.reverse()
             let id = UUID()
             let request = LiveTranslationRequest(wav: next.wav, targetLanguage: options.targetLanguage,
                                                  context: context, vocabulary: options.vocabulary)

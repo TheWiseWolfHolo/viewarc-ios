@@ -158,15 +158,39 @@ public struct TwoStageTranslationProvider: LiveTranslationProvider {
 
     private func translateText(_ source: String, targetLanguage: String, context: [LiveTranslationResult], vocabulary: [String],
                                retries: Int) async throws -> String {
+        try await SubtitleTextTranslator(endpoint: translator, options: translationOptions)
+            .translate(source, targetLanguage: targetLanguage, context: context, vocabulary: vocabulary, retries: retries)
+    }
+
+    private struct Transcription: Decodable { let text: String }
+}
+
+public struct SubtitleTextTranslator: Sendable {
+    private let endpoint: LiveTranslationEndpoint
+    private let options: TranslationRequestOptions
+
+    public init(endpoint: LiveTranslationEndpoint, options: TranslationRequestOptions) {
+        self.endpoint = endpoint
+        self.options = options
+    }
+
+    public func translate(_ source: String, targetLanguage: String, context: [LiveTranslationResult],
+                          vocabulary: [String]) async throws -> String {
+        guard source.utf8.count <= 32_768 else { throw LiveTranslationError.outputLimit }
+        return try await translate(source, targetLanguage: targetLanguage, context: context, vocabulary: vocabulary, retries: 0)
+    }
+
+    fileprivate func translate(_ source: String, targetLanguage: String, context: [LiveTranslationResult],
+                               vocabulary: [String], retries: Int) async throws -> String {
+
         let prompt = try TranslationPrompt.contextualInstruction(targetLanguage: targetLanguage, context: context,
-                                                                   vocabulary: vocabulary, hasAudio: false)
-        let text = try await OpenAITranslationChat.request(endpoint: translator, prompt: prompt, content: source,
-                                                           audioInput: false, options: translationOptions, retries: retries)
+                                                                 vocabulary: vocabulary, hasAudio: false)
+        let text = try await OpenAITranslationChat.request(endpoint: endpoint, prompt: prompt, content: source,
+                                                          audioInput: false, options: options, retries: retries)
         let result: TranslatedText = try TranslationOutput.decode(text)
         return result.translated.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private struct Transcription: Decodable { let text: String }
     private struct TranslatedText: Decodable { let translated: String }
 }
 

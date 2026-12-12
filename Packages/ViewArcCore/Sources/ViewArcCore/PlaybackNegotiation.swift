@@ -31,15 +31,17 @@ extension JellyfinClient {
 
     public func playbackRoute(for account: JellyfinAccount, itemID: String, info: PlaybackInfo, sourceID: String? = nil,
                               audioStreamIndex: Int? = nil, subtitleStreamIndex: Int? = nil,
-                              allowTranscode: Bool = false, excludingModes: Set<PlaybackMode> = []) throws -> PlaybackRoute {
+                              allowTranscode: Bool = false, excludingModes: Set<PlaybackMode> = [],
+                              tracksBySource: [String: PlaybackTrackSelection] = [:]) throws -> PlaybackRoute {
         let candidates = info.mediaSources.filter { source in
             !source.requiresOpening && (sourceID == nil || source.id == sourceID)
         }
         let server = account.profile.server
         for mode in PlaybackMode.allCases where !excludingModes.contains(mode) {
             for source in candidates {
-                let audio = audioStreamIndex ?? source.defaultAudioStreamIndex
-                let subtitle = subtitleStreamIndex ?? source.defaultSubtitleStreamIndex
+                let tracks = tracksBySource[source.id]
+                let audio = tracks?.audioStreamIndex ?? audioStreamIndex ?? source.defaultAudioStreamIndex
+                let subtitle = tracks?.subtitleStreamIndex ?? subtitleStreamIndex ?? source.defaultSubtitleStreamIndex
                 let url: URL
                 switch mode {
                 case .directPlay:
@@ -98,15 +100,19 @@ extension JellyfinClient {
                                event: PlaybackEvent, positionTicks: Int64, isPaused: Bool,
                                actualTracks: PlaybackTrackSelection? = nil,
                                failed: Bool = false) async throws {
+        let body = PlaybackReport(itemId: itemID, route: route, positionTicks: positionTicks,
+                                  isPaused: isPaused, actualTracks: actualTracks, failed: failed)
+        try await reportPlayback(for: account, event: event, report: body)
+    }
+
+    public func reportPlayback(for account: JellyfinAccount, event: PlaybackEvent, report: PlaybackReport) async throws {
         let path: [String]
         switch event {
         case .start: path = ["Sessions", "Playing"]
         case .progress: path = ["Sessions", "Playing", "Progress"]
         case .stop: path = ["Sessions", "Playing", "Stopped"]
         }
-        let body = PlaybackReport(itemId: itemID, route: route, positionTicks: positionTicks,
-                                  isPaused: isPaused, actualTracks: actualTracks, failed: failed)
-        try await perform(path, account: account, method: "POST", body: body)
+        try await perform(path, account: account, method: "POST", body: report)
     }
 
     private static func canCopy(_ source: MediaSourceInfo, audioStreamIndex: Int?) -> Bool {
@@ -403,20 +409,22 @@ private struct SubtitleProfile: Encodable {
     enum CodingKeys: String, CodingKey { case format = "Format", method = "Method" }
 }
 
-struct PlaybackReport: Encodable {
-    let itemId: String
+/// 上报只包含播放标识、位置和轨道，不含媒体地址及请求凭据。
+public struct PlaybackReport: Codable, Sendable {
+    public let itemId: String
     let mediaSourceId: String
     let playSessionId: String?
-    let positionTicks: Int64
+    public let positionTicks: Int64
     let isPaused: Bool
-    let canSeek = true
+    let canSeek: Bool
     let playMethod: String
     let audioStreamIndex: Int?
     let subtitleStreamIndex: Int?
     let failed: Bool
 
-    init(itemId: String, route: PlaybackRoute, positionTicks: Int64, isPaused: Bool,
-         actualTracks: PlaybackTrackSelection?, failed: Bool) {
+    public init(itemId: String, route: PlaybackRoute, positionTicks: Int64, isPaused: Bool,
+                actualTracks: PlaybackTrackSelection?, failed: Bool, canSeek: Bool = true) {
+        self.canSeek = canSeek
         let tracks = actualTracks ?? PlaybackTrackSelection(audioStreamIndex: route.audioStreamIndex,
                                                             subtitleStreamIndex: route.subtitleStreamIndex)
         self.itemId = itemId

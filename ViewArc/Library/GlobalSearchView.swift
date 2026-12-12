@@ -14,6 +14,9 @@ struct GlobalSearchView: View {
     @State private var recentSearches: [String] = []
     @State private var vocabulary: LibraryFilters?
     @State private var media: [MediaItem] = []
+    @State private var mediaIDs = CatalogPageIDs()
+    @State private var personIDs = CatalogPageIDs()
+    @State private var suggestions: [MediaItem] = []
     @State private var people: [MediaItem] = []
     @State private var storedRequest: Context?
     @State private var generation = UUID()
@@ -90,6 +93,11 @@ struct GlobalSearchView: View {
     }
 
     @ViewBuilder private var discovery: some View {
+        NavigationLink {
+            DialogueSearchView(model: model, account: account)
+        } label: {
+            Label("搜索本机对白库", systemImage: "text.quote").frame(minHeight: 44)
+        }
         if !recentSearches.isEmpty {
             HStack {
                 ArcSectionHeader(title: "最近搜索")
@@ -138,7 +146,16 @@ struct GlobalSearchView: View {
     }
 
     @ViewBuilder private var results: some View {
-        if storedRequest != context || (busy && !hasContent) {
+        if storedRequest == context, !hasContent, !suggestions.isEmpty {
+            posterGrid("这台设备上最近浏览的内容", entries: suggestions)
+            if busy { ProgressView("正在搜索服务器…") }
+            if let issue {
+                Text(issue).font(.footnote).foregroundStyle(.secondary)
+                Button("重试此页") { Task { await loadMore(retryingFailures: true) } }.disabled(busy)
+            } else if !busy, hasMore {
+                Button("载入更多结果") { Task { await loadMore() } }
+            }
+        } else if storedRequest != context || (busy && !hasContent) {
             ArcSkeletonGrid(regularWidth: regularWidth)
         } else {
             posterGrid("影片与视频", entries: videos)
@@ -208,8 +225,12 @@ struct GlobalSearchView: View {
         let id = UUID()
         generation = id
         storedRequest = context
+        let previous = self.media
         media = []
         people = []
+        mediaIDs.reset()
+        personIDs.reset()
+        suggestions = []
         mediaIssues = [:]
         peopleIssue = nil
         requests = []
@@ -218,8 +239,27 @@ struct GlobalSearchView: View {
         busy = !context.intent.term.isEmpty
         guard busy else { return }
         defer { if id == generation { busy = false } }
-        if case .keyword = context.intent {
-            do { try await Task.sleep(for: .milliseconds(240)) }
+        if case .keyword(let term) = context.intent {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .milliseconds(240))
+            if context.scope != .people, context.filters == CatalogVideoFilter(), context.sort == .serverDefault {
+                let groups = [previous] + model.catalogCache.searchCandidates(for: account.profile)
+                let kinds = context.scope.kinds
+                let search = Task.detached(priority: .userInitiated) {
+                    var found: [MediaItem] = []
+                    var seen = Set<String>()
+                    for item in groups.joined() {
+                        if Task.isCancelled || found.count == 16 { break }
+                        if kinds.contains(item.kind), seen.insert(item.id).inserted,
+                           item.name.localizedCaseInsensitiveContains(term) { found.append(item) }
+                    }
+                    return found
+                }
+                let found = await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
+                guard isCurrent(id, context) else { return }
+                suggestions = found
+            }
+            do { try await clock.sleep(until: deadline) }
             catch { return }
         }
         guard isCurrent(id, context) else { return }
@@ -229,16 +269,17 @@ struct GlobalSearchView: View {
         if case .keyword = context.intent, context.scope == .all || context.scope == .people {
             peopleOffset = 0
         }
-        async let media: Void = loadMedia(id: id, context: context)
-        async let people: Void = loadPeople(id: id, context: context)
+        async let mediaPage: Void = loadMedia(id: id, context: context)
+        async let peoplePage: Void = loadPeople(id: id, context: context)
         async let aliases = vocabularyRequests(context)
-        _ = await (media, people)
+        _ = await (mediaPage, peoplePage)
         let aliasRequests = await aliases
         guard isCurrent(id, context) else { return }
         var knownRequests = Set(requests)
         let additional = aliasRequests.filter { knownRequests.insert($0).inserted }
         guard !additional.isEmpty else { return }
         let firstAlias = requests.count
+        if firstAlias == 1 { media = sortedMedia(media, by: context.sort) }
         requests += additional
         offsets += additional.map { _ in 0 }
         await loadMedia(id: id, context: context, startAt: firstAlias)
@@ -267,15 +308,15 @@ struct GlobalSearchView: View {
         let pages = await fetchCatalogPages(client: model.client, account: account, requests: currentRequests,
                                             offsets: currentOffsets, limit: 36)
         guard isCurrent(id, context) else { return }
-        var seen = Set(media.map(\.id))
+        var additions: [MediaItem] = []
         for page in pages {
             switch page.result {
             case .success(let value):
                 mediaIssues[page.index] = nil
                 model.userData.reconcile(value.items, account: account, since: revision)
-                media += value.items.filter { item in
+                additions += value.items.filter { item in
                     context.scope.accepts(item.kind) &&
-                        (!context.filters.vr || CatalogSearchMatching.isVR(item)) && seen.insert(item.id).inserted
+                        (!context.filters.vr || CatalogSearchMatching.isVR(item)) && mediaIDs.insert(item.id)
                 }
                 offsets[page.index] = value.nextOffset
             case .failure(let error):
@@ -284,7 +325,8 @@ struct GlobalSearchView: View {
                 mediaIssues[page.index] = arcMessage(error)
             }
         }
-        if currentRequests.count > 1 { media = sortedMedia(media, by: context.sort) }
+        appendMedia(additions, to: &media, by: currentRequests.count > 1 ? context.sort : .serverDefault)
+        if !media.isEmpty || mediaIssues.isEmpty { suggestions = [] }
     }
 
     private func loadPeople(id: UUID, context: Context, retryingFailures: Bool = false) async {
@@ -296,8 +338,7 @@ struct GlobalSearchView: View {
                                                          offset: start, limit: 24, supportsScopedPaging: paging)
             guard isCurrent(id, context) else { return }
             model.userData.reconcile(page.items, account: account, since: revision)
-            var seen = Set(people.map(\.id))
-            people += page.items.filter { $0.kind == "Person" && seen.insert($0.id).inserted }
+            people.append(contentsOf: page.items.filter { $0.kind == "Person" && personIDs.insert($0.id) })
             peopleOffset = page.nextOffset
             peopleIssue = nil
         } catch is CancellationError {

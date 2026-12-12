@@ -78,9 +78,9 @@ enum PlaybackEngineSelection {
            !local || video.codec?.lowercased() != "hevc" || video.codecTag?.lowercased() == "hvc1",
            supportsNativeDirect(container: source.container, videoCodec: video.codec, videoTag: video.codecTag,
                                audioCodec: audio.map { $0.codec ?? "" }, requiresSubtitleRendering: false,
-                               projectionEnabled: settings.usesMetal) { return .avPlayer }
-        if local { return settings.usesMetal ? .directMetal : .mpv }
-        return source.videoStream == nil && !settings.usesMetal ? .mpv : .directMetal
+                               projectionEnabled: settings.requiresProjection) { return .avPlayer }
+        if local { return settings.requiresProjection ? .directMetal : .mpv }
+        return source.videoStream == nil && !settings.requiresProjection ? .mpv : .directMetal
     }
 
     static func supportsNativeDirect(container: String?, videoCodec: String?, videoTag: String?, audioCodec: String?,

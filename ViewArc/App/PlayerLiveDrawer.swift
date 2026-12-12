@@ -14,11 +14,12 @@ enum PlayerDrawerTab: String, CaseIterable, Identifiable {
     }
 }
 
-struct PlayerLiveDrawer<Picture: View, Subtitles: View, Translation: View, Playback: View>: View {
+struct PlayerLiveDrawer<Preview: View, Picture: View, Subtitles: View, Translation: View, Playback: View>: View {
     @Binding var selection: PlayerDrawerTab
     let horizontal: Bool
     let bottomInset: CGFloat
     let onClose: () -> Void
+    @ViewBuilder let preview: () -> Preview
     @ViewBuilder let picture: () -> Picture
     @ViewBuilder let subtitles: () -> Subtitles
     @ViewBuilder let translation: () -> Translation
@@ -69,7 +70,7 @@ struct PlayerLiveDrawer<Picture: View, Subtitles: View, Translation: View, Playb
                         .padding(3)
                         .background(.white.opacity(0.08), in: Capsule())
                         .overlay { Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 0.5).allowsHitTesting(false) }
-                        ArcGlassCircleButton(title: "关闭播放选项", symbol: "xmark", size: 30, action: onClose)
+                        ArcGlassCircleButton(title: "关闭播放选项", symbol: "xmark", size: 40, action: onClose)
                     }
                     .padding(.top, horizontal ? 12 : 2)
                 }
@@ -83,6 +84,7 @@ struct PlayerLiveDrawer<Picture: View, Subtitles: View, Translation: View, Playb
                         onClose()
                     }
                 })
+                if selection == .subtitles { preview() }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         switch selection {

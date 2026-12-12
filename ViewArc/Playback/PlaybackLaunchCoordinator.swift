@@ -10,8 +10,14 @@ struct PlaybackLaunchCoordinator {
                  inheritedTracks: (source: MediaSourceInfo, selection: PlaybackTrackSelection)? = nil,
                  displayTitle: String? = nil, queueItems: [PlaybackQueueItem] = [], partContext: PlaybackQueueItem.PartContext? = nil,
                  knownSources: [MediaSourceInfo] = []) async throws -> PlayerPresentation {
+        let account = self.account
+        let model = self.model
+        let startedAt = ProcessInfo.processInfo.systemUptime
         let compatibility = attempt.mode == .transcode
         let client = model.client
+        let preferencesVR = GlobalVRPreferences.load()
+        let owner = partContext?.parent ?? item
+        async let projectionKey = libraryProjection(for: owner, preferences: preferencesVR, needed: inheritedSettings == nil)
         let info = try await client.playbackInfo(
             for: account, itemID: item.id, sourceID: attempt.sourceID,
             audioStreamIndex: attempt.audioIndex, subtitleStreamIndex: attempt.subtitleIndex,
@@ -23,25 +29,27 @@ struct PlaybackLaunchCoordinator {
         guard model.isCurrent(account) else { throw CancellationError() }
         let excluded = attempt.mode.map { mode in Set(PlaybackMode.allCases.filter { $0 != mode }) } ?? []
         let preferences = SubtitlePreferences.load()
-        let defaultSource = info.mediaSources.first { $0.id == attempt.sourceID } ?? info.mediaSources.first
-        let audioStreams = defaultSource?.audioStreams ?? []
-        let subtitleStreams = defaultSource?.subtitleStreams ?? []
-        let oldAudio = inheritedTracks?.source.audioStreams.first { $0.index == inheritedTracks?.selection.audioStreamIndex }
-        let oldSubtitle = inheritedTracks?.source.subtitleStreams.first { $0.index == inheritedTracks?.selection.subtitleStreamIndex }
-        let inheritedSubtitle = inheritedTracks?.selection.subtitleStreamIndex == -1 ? -1 : matchingTrack(oldSubtitle, in: subtitleStreams)
-        let audio = attempt.audioIndex ?? matchingTrack(oldAudio, in: audioStreams)
-            ?? SubtitleController.preferredIndex(language: preferences.preferredAudioLanguage, streams: audioStreams)
-        let subtitle = attempt.subtitleIndex ?? inheritedSubtitle
-            ?? SubtitleController.preferredIndex(language: preferences.preferredSubtitleLanguage, streams: subtitleStreams)
-        let route = try client.playbackRoute(for: account, itemID: item.id, info: info, sourceID: attempt.sourceID,
-                                             audioStreamIndex: audio, subtitleStreamIndex: subtitle,
-                                             allowTranscode: compatibility, excludingModes: excluded)
+        let mediaKey = AppModel.preferenceID(account.profile.id + "/" + item.id)
+        let seriesKey = item.seriesID.map { AppModel.preferenceID(account.profile.id + "/series/" + $0) }
+        let resumeVersion = attempt.position > 0 ? ViewingChoices.previousVersion(media: mediaKey, in: info.mediaSources) : nil
+        let selectedSource = attempt.sourceID ?? resumeVersion
+        var tracksBySource: [String: PlaybackTrackSelection] = [:]
+        for source in info.mediaSources where selectedSource == nil || selectedSource == source.id {
+            let choices = ViewingChoices(key: AppModel.preferenceID(mediaKey + "/" + source.id), series: seriesKey)
+            let preferred = choices.selection(in: source, inherited: inheritedTracks, defaults: preferences)
+            tracksBySource[source.id] = PlaybackTrackSelection(
+                audioStreamIndex: attempt.audioIndex ?? preferred.audioStreamIndex,
+                subtitleStreamIndex: attempt.subtitleIndex ?? preferred.subtitleStreamIndex)
+        }
+        let route = try client.playbackRoute(for: account, itemID: item.id, info: info, sourceID: selectedSource,
+                                             allowTranscode: compatibility, excludingModes: excluded, tracksBySource: tracksBySource)
+        let audio = tracksBySource[route.source.id]?.audioStreamIndex
+        let subtitle = tracksBySource[route.source.id]?.subtitleStreamIndex
         let preparedQueue = await resolveQueue(for: item, sourceID: route.source.id, queue: queueItems, context: partContext)
         try Task.checkCancellation()
         guard model.isCurrent(account) else { throw CancellationError() }
         let part = preparedQueue.context
         let title = displayTitle ?? part?.parent.name ?? item.name
-        let mediaKey = AppModel.preferenceID(account.profile.id + "/" + item.id)
         let formatKey = AppModel.preferenceID(mediaKey + "/" + route.source.id)
         let video = route.source.videoStream
         let format = video?.video3DFormat ?? route.source.video3DFormat ?? item.video3DFormat ?? part?.parent.video3DFormat
@@ -50,8 +58,10 @@ struct PlaybackLaunchCoordinator {
                                             tags: part?.tags(for: item) ?? item.tags ?? [], sourcePath: route.source.path,
                                             contextNames: part?.contextNames(for: item, displayTitle: title)
                                                 ?? ([item.subtitle].compactMap { $0 } + item.genres))
-        let libraryID = item.parentID ?? part?.parent.parentID
-        let defaults = GlobalVRPreferences.load().applying(to: detection.settings, libraryKey: libraryID.map(AppModel.preferenceID),
+        let libraryKey = await projectionKey
+        try Task.checkCancellation()
+        guard model.isCurrent(account) else { throw CancellationError() }
+        let defaults = preferencesVR.applying(to: detection.settings, libraryKey: libraryKey,
                                                          width: video?.width, height: video?.height)
         let inferred = VRVideoFormat(settings: defaults)
         let manual = VRVideoFormatPreferences.load(for: formatKey)
@@ -74,15 +84,14 @@ struct PlaybackLaunchCoordinator {
                 }
             }
         }
-        let account = account
         let itemID = item.id
         let parentID = part?.parent.id == itemID ? nil : part?.parent.id
-        let model = model
         let subject = part?.parent ?? item
         let vocabulary = [subject.name] + subject.genres + subject.people.prefix(8).map(\.name)
+        let session = ViewingSession(model: model, account: account, item: item, parentID: parentID, route: route)
         let input = PlaybackInput(
             route: route, authorization: client.playbackAuthorization(for: account),
-            resumeSeconds: attempt.position, settings: settings,
+            resumeSeconds: attempt.position, preciseStart: attempt.preciseStart, settings: settings,
             waitForRequestedNativeTracks: route.mode == .directPlay && (audio != nil || subtitle != nil),
             allowsExternalMediaRedirects: model.allowsExternalMediaRedirects(for: account.profile.server),
             manualVRFormat: manual,
@@ -91,19 +100,33 @@ struct PlaybackLaunchCoordinator {
                 try client.externalSubtitleURL(for: account, itemID: itemID, sourceID: route.source.id, stream: stream)
             },
             translationMedia: AITranslationMedia(serverID: AppModel.preferenceID(account.profile.id),
-                                                  itemID: AppModel.preferenceID(itemID),
-                                                  sourceID: AppModel.preferenceID(route.source.id), words: vocabulary)
-        ) { event in
-            await model.sendPlaybackReport(event, account: account, itemID: itemID, parentID: parentID, route: route)
-        }
+                                                 itemID: AppModel.preferenceID(itemID),
+                                                 sourceID: AppModel.preferenceID(route.source.id), words: vocabulary),
+            choices: ViewingChoices(key: formatKey, series: seriesKey),
+            explicitTracks: attempt.audioIndex != nil || attempt.subtitleIndex != nil,
+            preparationStarted: startedAt,
+            checkpoint: { event, seekable in session.capture(event, seekable: seekable) },
+            reportLane: model.history.lane,
+            report: { event in await session.send(event) }
+        )
         let started = PlaybackAttempt(sourceID: route.source.id, audioIndex: audio, subtitleIndex: subtitle,
-                                      position: attempt.position, mode: route.mode)
+                                      position: attempt.position, mode: route.mode, preciseStart: attempt.preciseStart)
         var seenSources = Set<String>()
         let sources = (info.mediaSources + knownSources + (item.mediaSources ?? []))
             .filter { seenSources.insert($0.id).inserted }
         return PlayerPresentation(title: title, mediaKey: mediaKey, formatKey: formatKey, input: input,
                                   attempt: started, item: item, queueItems: preparedQueue.items, partContext: part,
                                   mediaSources: sources)
+    }
+
+    private func libraryProjection(for item: MediaItem, preferences: GlobalVRPreferences, needed: Bool) async -> String? {
+        guard needed else { return nil }
+        do {
+            return try await model.catalogCache.projectionKey(for: item, preferences: preferences, account: account, client: model.client)
+        } catch {
+            if !Task.isCancelled { model.handle(error, account: account) }
+            return nil
+        }
     }
 
     private func resolveQueue(for item: MediaItem, sourceID: String, queue: [PlaybackQueueItem],
@@ -146,44 +169,5 @@ struct PlaybackLaunchCoordinator {
         if let rate = entry.bitrate, rate > 0 { labels.append(String(format: "%.1f Mbps", Double(rate) / 1e6)) }
         if labels.isEmpty { return entry.container?.uppercased() ?? "影片片源" }
         return labels.joined(separator: " · ")
-    }
-
-    private func matchingTrack(_ previous: MediaStreamInfo?, in streams: [MediaStreamInfo]) -> Int? {
-        guard let previous else { return nil }
-        if let title = previous.title, !title.isEmpty,
-           let match = streams.first(where: { $0.title == title && $0.language == previous.language }) {
-            return match.index
-        }
-        guard let language = previous.language else { return nil }
-        return SubtitleController.preferredIndex(language: language, streams: streams)
-    }
-}
-
-extension AppModel {
-    func sendPlaybackReport(_ event: PlaybackEvent, account: JellyfinAccount, itemID: String, parentID: String? = nil,
-                            route: PlaybackRoute, updateLocalProgress: Bool = true) async {
-        let kind: ViewArcCore.PlaybackEvent
-        let seconds: Double
-        let paused: Bool
-        let tracks: PlaybackTrackSelection
-        switch event {
-        case .started(let position, let isPaused, let actual): (kind, seconds, paused, tracks) = (.start, position, isPaused, actual)
-        case .progress(let position, let isPaused, let actual, _): (kind, seconds, paused, tracks) = (.progress, position, isPaused, actual)
-        case .stopped(let position, let actual, _, _): (kind, seconds, paused, tracks) = (.stop, position, true, actual)
-        }
-        let ticks = PlaybackAttempt.ticks(seconds)
-        if kind == .stop, updateLocalProgress { refreshAfterPlayback(account: account, itemID: itemID, parentID: parentID, positionTicks: ticks) }
-        do {
-            try await client.reportPlayback(for: account, itemID: itemID, route: route, event: kind,
-                                            positionTicks: ticks, isPaused: paused, actualTracks: tracks)
-            if kind == .stop { confirmPlaybackReport(account: account, itemID: itemID, parentID: parentID) }
-        } catch {
-            recordReportFailure(error as? JellyfinError, account: account) { [weak self] in
-                guard let self, self.isCurrent(account) else { return }
-                self.clearReportIssue()
-                await self.sendPlaybackReport(event, account: account, itemID: itemID, parentID: parentID,
-                                              route: route, updateLocalProgress: false)
-            }
-        }
     }
 }

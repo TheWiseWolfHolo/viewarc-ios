@@ -15,6 +15,7 @@ final class LocalLibrary {
     private struct Bookmark: Codable, Sendable {
         let id: String
         var data: Data
+        var name: String?
     }
 
     private nonisolated static let key = "local.bookmarks.v1"
@@ -22,34 +23,88 @@ final class LocalLibrary {
         "mp4", "m4v", "mov", "mkv", "webm", "avi", "ts", "m2ts", "mts", "flv", "wmv", "mpg", "mpeg", "3gp",
     ]
 
+    struct MissingSource: Identifiable, Sendable {
+        let id: String
+        let name: String?
+    }
+
     private(set) var sources: [Source] = []
+    private(set) var missing: [MissingSource] = []
+    private struct Scan: Sendable {
+        var sources: [Source] = []
+        var missing: [MissingSource] = []
+        var roots: [String: URL] = [:]
+    }
+    @ObservationIgnored private var scanTask: Task<Scan, Never>?
+    @ObservationIgnored private var roots: [String: URL] = [:]
+    @ObservationIgnored private var revision = UUID()
     private(set) var loaded = false
     var issue: String?
-    @ObservationIgnored private let thumbnails = NSCache<NSString, UIImage>()
+    @ObservationIgnored private let thumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
 
     var isEmpty: Bool { sources.allSatisfy { $0.videos.isEmpty && !$0.isFolder } }
 
     func reload() async {
-        let bookmarks = Self.bookmarks()
-        sources = await Task.detached(priority: .userInitiated) { Self.scan(bookmarks) }.value
+        scanTask?.cancel()
+        let id = UUID()
+        revision = id
+        let bookmarks = readBookmarks() ?? []
+        let task = Task.detached(priority: .userInitiated) { Self.scan(bookmarks) }
+        scanTask = task
+        let result = await task.value
+        guard id == revision else { return }
+        scanTask = nil
+        roots = result.roots
+        sources = result.sources
+        missing = result.missing
         loaded = true
+    }
+
+    private func readBookmarks() -> [Bookmark]? {
+        guard let data = UserDefaults.standard.data(forKey: Self.key) else { return [] }
+        do { return try JSONDecoder().decode([Bookmark].self, from: data) }
+        catch {
+            issue = "无法读取本机文件授权，原记录已保留。"
+            return nil
+        }
+    }
+
+    func reconnect(_ source: MissingSource, to url: URL) async {
+        guard var all = readBookmarks(), let index = all.firstIndex(where: { $0.id == source.id }) else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let name = source.name, url.lastPathComponent != name {
+            issue = "所选名称与原记录不同，请选择原来的文件或文件夹。"
+            return
+        }
+        do {
+            all[index].data = try url.bookmarkData()
+            all[index].name = url.lastPathComponent
+            try Self.save(all)
+            await reload()
+        } catch { issue = "无法重新取得访问权限，原记录已保留。" }
     }
 
     /// 记住选中的文件或文件夹。只存访问书签，不复制内容。
     func add(_ urls: [URL]) async {
-        var bookmarks = Self.bookmarks()
+        guard var bookmarks = readBookmarks() else { return }
         var known = Set(bookmarks.compactMap { Self.resolve($0)?.resolvingSymlinksInPath().path })
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard known.insert(url.resolvingSymlinksInPath().path).inserted else { continue }
             do {
-                bookmarks.append(Bookmark(id: "bookmark/\(UUID().uuidString)", data: try url.bookmarkData()))
+                bookmarks.append(Bookmark(id: "bookmark/\(UUID().uuidString)", data: try url.bookmarkData(), name: url.lastPathComponent))
             } catch {
                 issue = "无法记住所选内容，请重新选择。"
             }
         }
-        Self.save(bookmarks)
+        do { try Self.save(bookmarks) }
+        catch { issue = "无法保存文件授权。"; return }
         await reload()
     }
 
@@ -68,29 +123,34 @@ final class LocalLibrary {
 
     func remove(_ video: LocalVideo) async {
         if video.id.hasPrefix("file/") {
-            do { try FileManager.default.removeItem(at: video.url) }
-            catch { issue = "无法删除这个文件。"; return }
+            do {
+                let current = try video.verified(at: video.url)
+                try FileManager.default.removeItem(at: current.url)
+                LocalPlaybackLoader.forget(current)
+            } catch {
+                issue = (error as? LocalPlaybackError)?.errorDescription ?? "无法删除这个文件。"
+                return
+            }
         } else {
-            Self.save(Self.bookmarks().filter { $0.id != video.id })
+            await removeFolder(video.id)
+            return
         }
-        LocalPlaybackLoader.forget(video.id)
         await reload()
     }
 
     func removeFolder(_ id: String) async {
-        for video in sources.first(where: { $0.id == id })?.videos ?? [] { LocalPlaybackLoader.forget(video.id) }
-        Self.save(Self.bookmarks().filter { $0.id != id })
+        guard let bookmarks = readBookmarks() else { return }
+        do { try Self.save(bookmarks.filter { $0.id != id }) }
+        catch { issue = "无法更新文件列表。"; return }
         await reload()
     }
 
     /// 取得读取权限。播放结束后调用 `release`。
-    func access(_ video: LocalVideo) -> (url: URL, release: () -> Void) {
+    func access(_ video: LocalVideo) -> (url: URL, release: () -> Void)? {
         let parts = video.id.split(separator: "/")
         guard parts.first == "bookmark", parts.count >= 2 else { return (video.url, {}) }
         let id = "bookmark/\(parts[1])"
-        guard let bookmark = Self.bookmarks().first(where: { $0.id == id }), let root = Self.resolve(bookmark) else {
-            return (video.url, {})
-        }
+        guard let root = roots[id] else { return nil }
         let scoped = root.startAccessingSecurityScopedResource()
         let url = parts.count == 2 ? root : root.appendingPathComponent(parts.dropFirst(2).joined(separator: "/"))
         return (url, { if scoped { root.stopAccessingSecurityScopedResource() } })
@@ -99,9 +159,9 @@ final class LocalLibrary {
     /// 只给系统能直接解码的容器生成缩略图。
     func thumbnail(for video: LocalVideo) async -> UIImage? {
         guard ["mp4", "m4v", "mov"].contains(video.url.pathExtension.lowercased()) else { return nil }
-        let key = "\(video.id)|\(video.bytes)" as NSString
+        let key = video.fingerprint as NSString
         if let cached = thumbnails.object(forKey: key) { return cached }
-        let access = access(video)
+        guard let access = access(video) else { return nil }
         defer { access.release() }
         // 和播放时一样，不跟随文件里指向别处的引用轨道。
         let asset = AVURLAsset(url: access.url, options: [
@@ -110,9 +170,10 @@ final class LocalLibrary {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 384, height: 384)
-        guard let frame = try? await generator.image(at: CMTime(seconds: 8, preferredTimescale: 600)) else { return nil }
+        guard let frame = try? await generator.image(at: CMTime(seconds: 8, preferredTimescale: 600)),
+              !Task.isCancelled else { return nil }
         let image = UIImage(cgImage: frame.image)
-        thumbnails.setObject(image, forKey: key)
+        thumbnails.setObject(image, forKey: key, cost: frame.image.bytesPerRow * frame.image.height)
         return image
     }
 
@@ -120,13 +181,8 @@ final class LocalLibrary {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
     }
 
-    private nonisolated static func bookmarks() -> [Bookmark] {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
-        return (try? JSONDecoder().decode([Bookmark].self, from: data)) ?? []
-    }
-
-    private nonisolated static func save(_ bookmarks: [Bookmark]) {
-        guard let data = try? JSONEncoder().encode(bookmarks) else { return }
+    private nonisolated static func save(_ bookmarks: [Bookmark]) throws {
+        let data = try JSONEncoder().encode(bookmarks)
         UserDefaults.standard.set(data, forKey: key)
     }
 
@@ -135,38 +191,46 @@ final class LocalLibrary {
         return try? URL(resolvingBookmarkData: bookmark.data, bookmarkDataIsStale: &stale)
     }
 
-    private nonisolated static func scan(_ bookmarks: [Bookmark]) -> [Source] {
-        var result: [Source] = []
+    private nonisolated static func scan(_ bookmarks: [Bookmark]) -> Scan {
+        var scan = Scan()
         if let documents {
-            result.append(Source(id: "documents", title: "ViewArc 文件夹", isFolder: false,
-                                 videos: videos(in: documents, prefix: "file")))
+            scan.sources.append(Source(id: "documents", title: "ViewArc 文件夹", isFolder: false,
+                                 videos: videos(in: documents, prefix: "file") ?? []))
         }
         var files: [LocalVideo] = []
         for bookmark in bookmarks {
-            guard let url = resolve(bookmark) else { continue }
+            if Task.isCancelled { break }
+            let unavailable = MissingSource(id: bookmark.id, name: bookmark.name)
+            guard let url = resolve(bookmark) else { scan.missing.append(unavailable); continue }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                result.append(Source(id: bookmark.id, title: url.lastPathComponent, isFolder: true,
-                                     videos: videos(in: url, prefix: bookmark.id)))
+            guard let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .isReadableKey]), info.isReadable != false else {
+                scan.missing.append(unavailable)
+                continue
+            }
+            scan.roots[bookmark.id] = url
+            if info.isDirectory == true {
+                guard let children = videos(in: url, prefix: bookmark.id) else { scan.missing.append(unavailable); continue }
+                scan.sources.append(Source(id: bookmark.id, title: url.lastPathComponent, isFolder: true, videos: children))
             } else if let video = video(at: url, id: bookmark.id) {
                 files.append(video)
-            }
+            } else { scan.missing.append(unavailable) }
         }
         if !files.isEmpty {
-            result.append(Source(id: "files", title: "添加的文件", isFolder: false, videos: sorted(files)))
+            scan.sources.append(Source(id: "files", title: "添加的文件", isFolder: false, videos: sorted(files)))
         }
-        return result
+        return scan
     }
 
-    private nonisolated static func videos(in folder: URL, prefix: String) -> [LocalVideo] {
+    private nonisolated static func videos(in folder: URL, prefix: String) -> [LocalVideo]? {
         guard let walker = FileManager.default.enumerator(
-            at: folder, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            at: folder, includingPropertiesForKeys: Array(LocalVideo.metadata),
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return [] }
+        ) else { return nil }
         let root = folder.resolvingSymlinksInPath().path
         var result: [LocalVideo] = []
         for case let url as URL in walker {
+            if Task.isCancelled { break }
             let path = url.resolvingSymlinksInPath().path
             guard path.hasPrefix(root + "/") else { continue }
             if let video = video(at: url, id: "\(prefix)/\(path.dropFirst(root.count + 1))") { result.append(video) }
@@ -175,11 +239,8 @@ final class LocalLibrary {
     }
 
     private nonisolated static func video(at url: URL, id: String) -> LocalVideo? {
-        guard extensions.contains(url.pathExtension.lowercased()),
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-              values.isRegularFile == true else { return nil }
-        return LocalVideo(id: id, url: url, name: url.deletingPathExtension().lastPathComponent,
-                          bytes: Int64(values.fileSize ?? 0), modifiedAt: values.contentModificationDate ?? .distantPast)
+        guard extensions.contains(url.pathExtension.lowercased()) else { return nil }
+        return LocalVideo(url: url, id: id)
     }
 
     private nonisolated static func sorted(_ videos: [LocalVideo]) -> [LocalVideo] {

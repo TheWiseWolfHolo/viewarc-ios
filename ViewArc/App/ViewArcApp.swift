@@ -139,10 +139,12 @@ private struct AppRoot: View {
         .onOpenURL { url in
             guard url.isFileURL, model.openedVideo == nil else { return }
             Task {
-                if let video = await model.local.video(opening: url) { model.openedVideo = LocalPlayRequest(video: video) }
+                if let video = await model.local.video(opening: url) {
+                    if model.openedVideo == nil { model.openedVideo = LocalPlayRequest(video: video) }
+                } else { model.accountIssue = model.local.issue ?? "无法打开本机视频，请检查文件格式和访问权限。" }
             }
         }
-        .alert("账号", isPresented: .init(
+        .alert("ViewArc", isPresented: .init(
             get: { model.accountIssue != nil },
             set: { if !$0 { model.accountIssue = nil } }
         )) {
@@ -158,15 +160,15 @@ private struct AppRoot: View {
                 HStack(spacing: 8) {
                     Text(issue).font(.footnote)
                     Spacer(minLength: 4)
-                    if model.playbackReportRetry != nil {
+                    if model.history.hasPending {
                         Button("重试") { Task { await model.retryPlaybackReport() } }
                             .frame(minHeight: 44)
                     }
-                    Button { model.clearReportIssue() } label: {
+                    Button { model.history.dismissIssue() } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.body)
                             .foregroundStyle(ArcTheme.textSecondary)
-                            .frame(minWidth: 40, minHeight: 40)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -309,10 +311,10 @@ private struct AppRoot: View {
             if cache.isFresh, !force { return }
         }
         do {
-            let entries = try await model.client.libraries(for: account)
+            let entries = try await model.catalogCache.refreshLibraries(for: account, client: model.client)
             guard !Task.isCancelled, model.isCurrent(account) else { return }
             libraryTabs = entries
-            model.catalogCache.storeShelf(entries, .libraries, for: account.profile)
+
             if selectedTab.hasPrefix("library/"), !entries.contains(where: { "library/\($0.id)" == selectedTab }) {
                 selectedTab = "libraries"
             }
@@ -343,8 +345,8 @@ final class AppModel {
     private(set) var selectedProfile: AccountProfile?
     var accountIssue: String?
     var latestPlaybackDiagnostic: String?
-    var playbackReportIssue: String?
-    @ObservationIgnored var playbackReportRetry: (@MainActor () async -> Void)?
+    let history = ViewingHistory()
+    var playbackReportIssue: String? { history.issue }
     var libraryRevision = 0
     var requestedTab: String?
     private(set) var searchRequest: SearchRequest?
@@ -353,7 +355,6 @@ final class AppModel {
     private(set) var favoritesRevision = 0
     private(set) var latestFavoriteChange: (item: MediaItem, value: Bool)?
     private(set) var playbackUpdates: PlaybackCatalogUpdate?
-    @ObservationIgnored private var retryingPlaybackReport = false
     @ObservationIgnored private var peoplePaging: [String: Bool] = [:]
     @ObservationIgnored private var vocabularies: [String: (expires: ContinuousClock.Instant, value: LibraryFilters)] = [:]
     private(set) var networkUnavailable = false
@@ -400,9 +401,10 @@ final class AppModel {
         playbackUpdates = nil
         active = nil
         latestPlaybackDiagnostic = nil
-        clearReportIssue()
+        history.deactivate()
         do {
             active = try vault.account(for: profile)
+            if let active { history.restore(active, userData: userData) }
             UserDefaults.standard.set(Self.preferenceID(profile.id), forKey: Self.activeAccountKey)
         } catch {
             accountIssue = "此账号需要重新登录。"
@@ -413,9 +415,10 @@ final class AppModel {
         try vault.save(account)
         profiles = try vault.profiles()
         if active?.profile.id == account.profile.id {
+            catalogCache.cancelRequests(for: account.profile)
             active = account
             reauthenticationProfile = nil
-            clearReportIssue()
+            history.restore(account, userData: userData)
             libraryRevision += 1
         } else {
             catalogCache.remove(for: account.profile)
@@ -496,6 +499,12 @@ final class AppModel {
     func forget(_ profile: AccountProfile) {
         do {
             try vault.remove(profile)
+            history.forget(profile)
+            Task {
+                do { try await DialogueLibrary.shared.forget(account: Self.preferenceID(profile.id)) }
+                catch { accountIssue = "账号已移除，未能清理这个账号的本机对白库。" }
+            }
+            UserDefaults.standard.removeObject(forKey: "catalog.searchHistory." + Self.preferenceID(profile.id))
             catalogCache.remove(for: profile)
             userData.remove(account: profile.id)
             let cacheKey = Self.preferenceID(profile.id)
@@ -514,7 +523,7 @@ final class AppModel {
                 searchRequest = nil
                 latestFavoriteChange = nil
                 playbackUpdates = nil
-                clearReportIssue()
+                history.deactivate()
                 latestPlaybackDiagnostic = nil
                 UserDefaults.standard.removeObject(forKey: Self.activeAccountKey)
                 if let next = profiles.first { select(next) }
@@ -530,23 +539,8 @@ final class AppModel {
         if reauthenticationProfile == nil { reauthenticationProfile = account.profile }
     }
 
-    func recordReportFailure(_ error: JellyfinError?, account: JellyfinAccount, retry: (@MainActor () async -> Void)? = nil) {
-        guard isCurrent(account) else { return }
-        playbackReportRetry = retry
-        playbackReportIssue = error.map(arcMessage) ?? "观看进度同步失败。"
-        if let error { handle(error, account: account) }
-    }
-
     func retryPlaybackReport() async {
-        guard !retryingPlaybackReport, let retry = playbackReportRetry else { return }
-        retryingPlaybackReport = true
-        defer { retryingPlaybackReport = false }
-        await retry()
-    }
-
-    func clearReportIssue() {
-        playbackReportIssue = nil
-        playbackReportRetry = nil
+        if let active { await history.retry(for: active, model: self) }
     }
 
     func updateUserData(_ field: UserDataStore.Field, value: Bool, item: MediaItem, account: JellyfinAccount) async throws {
@@ -557,16 +551,24 @@ final class AppModel {
             let state: UserItemData
             switch field {
             case .favorite: state = try await client.setFavorite(for: account, itemID: item.id, isFavorite: value)
-            case .watched: state = try await client.setPlayed(for: account, itemID: item.id, isPlayed: value)
+            case .watched:
+                await history.lane.previous?.value
+                guard isCurrent(account) else { throw CancellationError() }
+                state = try await client.setPlayed(for: account, itemID: item.id, isPlayed: value)
             }
             confirmed = (field == .favorite ? state.isFavorite : state.played) ?? value
             userData.finish(change, value: confirmed)
+            if field == .watched, isCurrent(account) {
+                history.discard(item.id)
+                if !confirmed { userData.recordPlaybackPosition(state.positionTicks ?? 0, itemID: item.id, account: account) }
+                confirmPlaybackReport(account: account, itemID: item.id)
+            }
         } catch {
             userData.finish(change, value: nil)
             handle(error, account: account)
             throw error
         }
-        if profiles.contains(where: { $0.id == account.profile.id }) {
+        if (field != .watched || !isCurrent(account)) && profiles.contains(where: { $0.id == account.profile.id }) {
             catalogCache.invalidatePlayback(for: account.profile, itemID: item.id)
         }
         if isCurrent(account), field == .favorite {

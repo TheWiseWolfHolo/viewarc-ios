@@ -106,6 +106,11 @@ public struct JellyfinClient: Sendable {
         return try MediaPage(raw, offset: offset, limit: limit, paginating: sort != .random)
     }
 
+    public func ancestorIDs(for account: JellyfinAccount, itemID: String) async throws -> [String] {
+        let parents: [ItemEntry] = try await groupedCall(["Items", itemID, "Ancestors"], account: account)
+        return parents.compactMap { $0.item?.id }
+    }
+
     public func item(for account: JellyfinAccount, id: String) async throws -> MediaItem {
         try await groupedCall(["Items", id], account: account,
                               query: [.init(name: "fields", value: Self.detailFieldNames), .init(name: "enableUserData", value: "true")],

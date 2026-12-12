@@ -1,10 +1,18 @@
 import UIKit
 import simd
 
+struct SpatialView: Codable, Sendable, Equatable {
+    let yaw: Double
+    let pitch: Double
+    let fieldOfView: Double
+    let subtitleYaw: Float
+}
+
 struct VRViewportMotion {
     private var pendingRotations: [SIMD2<Double>] = []
     private var previousInput = SIMD2<Double>.zero
     private(set) var previousView = SIMD2<Double>.zero
+    private(set) var hasView = false
     private var previousRoll = 0.0
     private var velocity = SIMD2<Double>.zero
     private var baseFieldOfView: Double?
@@ -74,7 +82,22 @@ struct VRViewportMotion {
         previousInput = input
         previousRoll = roll
         previousView = view
+        hasView = true
         return view
+    }
+
+    func snapshot(subtitleYaw: Float, base: Double) -> SpatialView {
+        SpatialView(yaw: previousView.x, pitch: previousView.y,
+                    fieldOfView: zoomFieldOfView ?? base, subtitleYaw: subtitleYaw)
+    }
+
+    mutating func restore(_ view: SpatialView, base: Double, tilt: Double) {
+        recenter()
+        previousView = SIMD2(view.yaw, view.pitch)
+        hasView = true
+        baseFieldOfView = base
+        zoomFieldOfView = min(115, max(35, view.fieldOfView))
+        resetDeviceInput(tilt: tilt)
     }
 
     mutating func resetDeviceInput(tilt: Double) {
@@ -85,6 +108,7 @@ struct VRViewportMotion {
         pendingRotations.removeAll(keepingCapacity: true)
         previousInput = .zero
         previousView = .zero
+        hasView = false
         previousRoll = 0
         stopInertia()
     }
@@ -242,6 +266,40 @@ final class VRStateController {
         motion.reset()
         subtitleAnchorYaw = 0
         publish(Frame(rotation: ProjectionMath.orientation(yaw: 0, pitch: 0), fieldOfView: current.fieldOfView, subtitleAnchorYaw: 0))
+    }
+
+    func holdView(_ holding: Bool) {
+        stopInertia()
+        if let directViewport { directViewport.submit(.hold(holding)) }
+        else { motion.hold(holding) }
+    }
+
+    func levelKeepingView() {
+        stopInertia()
+        if let directViewport { directViewport.submit(.level); return }
+        viewport.resetDeviceInput(tilt: lastTilt)
+        motion.reset(zeroRoll: true)
+        usedDeviceMotion = false
+    }
+
+    var hasView: Bool { viewport.hasView }
+
+    func currentView(settings: VRSettings) -> SpatialView {
+        let base = settings.constrainedFieldOfView
+        return directViewport?.snapshot(base: base) ?? viewport.snapshot(subtitleYaw: subtitleAnchorYaw, base: base)
+    }
+
+    func restore(_ view: SpatialView, settings: VRSettings) {
+        if let directViewport { directViewport.submit(.restore(view)); return }
+        viewport.restore(view, base: settings.constrainedFieldOfView, tilt: settings.constrainedTiltOffset * .pi / 180)
+        subtitleAnchorYaw = view.subtitleYaw
+        motion.reset(zeroRoll: true)
+        usedDeviceMotion = false
+    }
+
+    func moveSubtitle() {
+        if let directViewport { directViewport.submit(.moveSubtitle); return }
+        subtitleAnchorYaw = Float(viewport.previousView.x)
     }
 
     func calibrateLevel() {

@@ -181,6 +181,11 @@ struct AITranslationPreferences: Codable, Equatable, Sendable {
         }
     }
 
+    func subtitleTranslator() async throws -> SubtitleTextTranslator {
+        let endpoint = try await resolved(.textTranslation)
+        return SubtitleTextTranslator(endpoint: endpoint, options: requestOptions(for: .textTranslation))
+    }
+
     func testConnection() async throws {
         _ = try languageCode()
         switch try await makeEngine() {

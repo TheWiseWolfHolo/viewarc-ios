@@ -27,6 +27,7 @@ struct PlaybackSurface: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 NativePlaybackView(player: controller.allowsNativeVideoSurface ? controller.player : nil,
+                                   fill: controller.vrSettings.flatFill,
                                    generation: controller.transportGeneration, onLayer: nativeLayer) { [weak controller] ready, generation in
                     controller?.nativeVideoLayerReady(ready, generation: generation)
                 }
@@ -57,6 +58,14 @@ struct PlaybackSurface: View {
 
 private struct NativePlaybackView: UIViewRepresentable {
     let player: AVPlayer?
+    let fill: VRFlatFill
+    private var gravity: AVLayerVideoGravity {
+        switch fill {
+        case .fill: .resizeAspectFill
+        case .stretch: .resize
+        default: .resizeAspect
+        }
+    }
     let generation: Int
     let onLayer: (@MainActor (AVPlayerLayer?) -> Void)?
     let onReady: @MainActor (Bool, Int) -> Void
@@ -66,11 +75,12 @@ private struct NativePlaybackView: UIViewRepresentable {
     func makeUIView(context: Context) -> NativeVideoView {
         let view = NativeVideoView()
         view.videoLayer.player = player
-        view.videoLayer.videoGravity = .resizeAspect
+        view.videoLayer.videoGravity = gravity
         return view
     }
 
     func updateUIView(_ view: NativeVideoView, context: Context) {
+        if view.videoLayer.videoGravity != gravity { view.videoLayer.videoGravity = gravity }
         if view.videoLayer.player !== player { view.videoLayer.player = player }
         context.coordinator.observe(view.videoLayer, generation: generation)
         context.coordinator.onLayer?(view.videoLayer)

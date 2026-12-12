@@ -616,7 +616,7 @@ struct ArcScrubber: View {
     let editing: Bool
     let enabled: Bool
     let onChange: (Double, CGFloat) -> Void
-    let onCommit: (Double) -> Void
+    let onCommit: (Double, Bool) -> Void
     let onCancel: () -> Void
     var onAdjust: ((Double) -> Void)? = nil
     var adjustStep: Double = 10
@@ -672,7 +672,8 @@ struct ArcScrubber: View {
                         if hadAnchor { onFineChange?(false) }
                     }
                     if enabled, width > 0, hasDuration || value.translation.width != 0 {
-                        onCommit(dragTarget(value, width: width))
+                        let target = dragTarget(value, width: width)
+                        onCommit(target, dragAnchor?.fine == true)
                     } else {
                         onCancel()
                     }
@@ -690,6 +691,7 @@ struct ArcScrubber: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
         .accessibilityValue(arcTime(position))
+        .accessibilityHint(enabled ? "上下轻扫调整进度。按住滑块向上拖动可精细定位。" : "当前片源暂时不能跳转")
         .accessibilityAdjustableAction { direction in
             guard enabled else { return }
             let step = adjustStep.isFinite && adjustStep > 0 ? adjustStep : 10
@@ -728,7 +730,8 @@ struct ArcScrubber: View {
             }
         }
         let span = hasDuration ? duration : 300
-        let target = max(0, anchor.position + Double((x - anchor.x) / width) * span * (fine ? 0.25 : 1))
+        let window = fine ? min(60, span * 0.25) : span
+        let target = max(0, anchor.position + Double((x - anchor.x) / width) * window)
         return hasDuration ? min(duration, target) : target
     }
 }

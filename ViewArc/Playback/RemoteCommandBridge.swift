@@ -17,7 +17,7 @@ final class RemoteCommandBridge {
     private var registrations: [(MPRemoteCommand, Any)] = []
     private var actions: Actions?
 
-    func activate(_ actions: Actions, skipInterval: Double = 10) {
+    func activate(_ actions: Actions, skipInterval: Double = 10, canSeek: Bool) {
         deactivate()
         self.actions = actions
         let center = MPRemoteCommandCenter.shared()
@@ -26,12 +26,17 @@ final class RemoteCommandBridge {
         bind(center.playCommand) { $0.setPlaying(true) }
         bind(center.pauseCommand) { $0.setPlaying(false) }
         bind(center.togglePlayPauseCommand) { $0.toggle() }
-        bind(center.skipForwardCommand) { $0.skip(skipInterval) }
-        bind(center.skipBackwardCommand) { $0.skip(-skipInterval) }
+        center.skipForwardCommand.isEnabled = canSeek
+        center.skipBackwardCommand.isEnabled = canSeek
+        if canSeek {
+            bind(center.skipForwardCommand) { $0.skip(skipInterval) }
+            bind(center.skipBackwardCommand) { $0.skip(-skipInterval) }
+        }
         if actions.previous != nil { bind(center.previousTrackCommand) { $0.previous?() } }
         if actions.next != nil { bind(center.nextTrackCommand) { $0.next?() } }
         let seek = center.changePlaybackPositionCommand
-        seek.isEnabled = true
+        seek.isEnabled = canSeek
+        guard canSeek else { return }
         let target = seek.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position = event.positionTime
@@ -91,6 +96,7 @@ final class PlayerPictureInPicture: NSObject, AVPictureInPictureControllerDelega
     private var possibilityObservation: NSKeyValueObservation?
     var isPossible: Bool { controller?.isPictureInPicturePossible == true }
     var isActive: Bool { controller?.isPictureInPictureActive == true }
+    var onFailure: (() -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
     var onPossibleChanged: ((Bool) -> Void)?
 
@@ -133,6 +139,9 @@ final class PlayerPictureInPicture: NSObject, AVPictureInPictureControllerDelega
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: any Error) {
-        if self.controller === controller { onActiveChanged?(false) }
+        if self.controller === controller {
+            onActiveChanged?(false)
+            onFailure?()
+        }
     }
 }

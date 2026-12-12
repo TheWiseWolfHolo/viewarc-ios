@@ -36,6 +36,12 @@ public struct AppRelease: Identifiable, Equatable, Sendable {
     public let page: URL
     public let package: Package?
 
+    public var verifiablePackage: Package? {
+        guard let package, let digest = package.sha256, digest.utf8.count == 64,
+              digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return package
+    }
+
     public var id: String { tag }
 
     private struct Payload: Decodable {

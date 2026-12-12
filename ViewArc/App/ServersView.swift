@@ -45,6 +45,16 @@ struct ServerLoginView: View {
                         .font(.largeTitle.bold())
                 }
 
+                if showAccounts {
+                    NavigationLink {
+                        LocalLibraryView(model: model)
+                    } label: {
+                        Label("播放本机视频", systemImage: "folder")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityHint("无需登录，可以打开文件或添加文件夹")
+                }
                 if showAccounts, !model.profiles.isEmpty {
                     savedAccounts
                 }
@@ -110,10 +120,7 @@ struct ServerLoginView: View {
                         Button("使用 Quick Connect") { start(quick: true) }
                             .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    if showAccounts {
-                        NavigationLink("不登录，播放本机视频") { LocalLibraryView(model: model) }
-                            .font(.subheadline).frame(minHeight: 44)
-                    }
+
                 }
             }
             .frame(maxWidth: 450)
@@ -143,7 +150,7 @@ struct ServerLoginView: View {
                 removingProfile = nil
             }
         } message: { profile in
-            Text("将从本机移除 \(profile.username)（\(profile.server.url.absoluteString)）及其登录凭据。")
+            Text("将从本机移除 \(profile.username)（\(profile.server.url.absoluteString)）、登录凭据及本机对白库中的相关副本。")
         }
         .toolbar {
             if !showAccounts {
@@ -536,11 +543,17 @@ struct SettingsView: View {
                        let libraries = model.catalogCache.shelf(.libraries, for: profile)?.value, !libraries.isEmpty {
                         Section("每个媒体库的默认投影") {
                             ForEach(libraries, id: \.id) { library in
-                                let key = AppModel.preferenceID(library.id)
+                                let key = GlobalVRPreferences.libraryKey(profile, library: library.id)
                                 Picker(library.name, selection: Binding(get: { vrDefaults.libraryProjection[key] },
                                                                       set: { vrPreferences.wrappedValue.libraryProjection[key] = $0 })) {
                                     Text("自动识别").tag(nil as VRProjection?)
                                     ForEach(VRProjection.allCases) { Text($0.title).tag(Optional($0)) }
+                                }
+                                if vrDefaults.libraryProjection[key] == nil,
+                                   let legacy = vrDefaults.libraryProjection[AppModel.preferenceID(library.id)] {
+                                    Button("为「\(library.name)」沿用原有设置（\(legacy.title)）") {
+                                        vrPreferences.wrappedValue.libraryProjection[key] = legacy
+                                    }
                                 }
                             }
                         }.listRowBackground(ArcTheme.surfaceCard)

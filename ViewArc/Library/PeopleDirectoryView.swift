@@ -16,6 +16,8 @@ struct PeopleDirectoryView: View {
     @State private var sort: MediaSort = .nameAscending
     @State private var fromLetter: String?
     @State private var entries: [PersonEntry] = []
+    @State private var seen = CatalogPageIDs()
+    @State private var knownIDs: [KnownScope: CatalogPageIDs] = [:]
     @State private var displayedEntries: [PersonEntry] = []
     @State private var knownEntries: [KnownScope: [PersonEntry]] = [:]
     @State private var knownFavorites: [String: MediaItem] = [:]
@@ -150,6 +152,7 @@ struct PeopleDirectoryView: View {
         .refreshable {
             let scope = KnownScope(libraryID: context.libraryID, mode: context.mode)
             knownEntries.removeValue(forKey: scope)
+            knownIDs.removeValue(forKey: scope)
             await reload(debounce: false)
         }
     }
@@ -302,6 +305,7 @@ struct PeopleDirectoryView: View {
         loading = true
         error = nil
         entries = []
+        seen.reset()
         displayedEntries = []
         offset = 0
         consecutiveEmptyPages = 0
@@ -347,19 +351,18 @@ struct PeopleDirectoryView: View {
             }
             guard request == generation, !Task.isCancelled, model.isCurrent(account) else { return }
             model.userData.reconcile(response.entries.compactMap(\.item), account: account, since: revision)
-            var seen = Set(entries.map(\.id))
-            let additions = response.entries.filter { seen.insert($0.id).inserted }
-            entries += additions
+            let additions = response.entries.filter { seen.insert($0.id) }
+            entries.append(contentsOf: additions)
             if !supportsPaging, requested.libraryID != nil {
                 consecutiveEmptyPages = additions.isEmpty ? consecutiveEmptyPages + 1 : 0
             }
             let scope = KnownScope(libraryID: requested.libraryID, mode: requested.mode)
-            let known = knownEntries[scope] ?? []
             if requested.term.isEmpty && requested.fromLetter == nil {
-                var knownIDs = Set(known.map(\.id))
-                knownEntries[scope] = known + response.entries.filter { knownIDs.insert($0.id).inserted }
-            } else if !requested.term.isEmpty {
-                entries += known.filter { CatalogSearchMatching.matches($0.name, query: requested.term) && seen.insert($0.id).inserted }
+                let ids = knownIDs[scope] ?? CatalogPageIDs()
+                knownIDs[scope] = ids
+                knownEntries[scope, default: []].append(contentsOf: response.entries.filter { ids.insert($0.id) })
+            } else if !requested.term.isEmpty, offset == 0, let known = knownEntries[scope] {
+                entries += known.filter { CatalogSearchMatching.matches($0.name, query: requested.term) && seen.insert($0.id) }
             }
             self.offset = response.next
             refreshDisplayedEntries()
@@ -395,7 +398,7 @@ struct PeopleDirectoryView: View {
             if cached.isFresh { return }
         }
         do {
-            let list = try await model.client.libraries(for: account)
+            let list = try await model.catalogCache.refreshLibraries(for: account, client: model.client)
             guard !Task.isCancelled, model.isCurrent(account) else { return }
             libraries = list
         } catch { model.handle(error, account: account) }

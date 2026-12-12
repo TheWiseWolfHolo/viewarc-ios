@@ -3,6 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 import ViewArcCore
+import ViewArcPlaybackCore
 
 @MainActor
 struct PlayerScreen: View {
@@ -11,6 +12,7 @@ struct PlayerScreen: View {
     let account: JellyfinAccount?
     let initialPresentation: PlayerPresentation
     let queueItems: [PlaybackQueueItem]
+    var detail: MediaItem? = nil
     let onRetry: (PlayerPresentation, Double, PlaybackTrackSelection) -> Void
     let onCompatibility: (PlayerPresentation, Double, PlaybackTrackSelection) -> Void
 
@@ -28,6 +30,7 @@ struct PlayerScreen: View {
     @State private var detectedProjectionTitle: String?
     @State private var translationConfiguration: PlayerTranslationConfiguration?
     @State private var showingDiagnostics = false
+    @State private var reading = false
     @State private var showingStats = false
     @State private var screenLocked = false
     @State private var showUnlock = false
@@ -43,6 +46,23 @@ struct PlayerScreen: View {
     @State private var transitionTask: Task<Bool, Never>?
     @State private var autoAdvanceCancelled = false
     @State private var preserveViewport = false
+    @State private var holdingView = false
+    @State private var preservePlayIntent = false
+    @State private var preparingAutomatic = false
+    @State private var pendingSkip: (id: UUID, segment: MediaSegment)?
+    @State private var attemptedSkip: String?
+    @State private var undoSeek: ReturnPoint?
+    @State private var pendingReturn: (id: UUID, origin: Double)?
+    @State private var pendingMark: ViewingMark?
+    @State private var ownsIdleTimer = false
+    @State private var originalBrightness: CGFloat?
+    @State private var adjustedBrightness: CGFloat?
+    @State private var versionChoice: MediaSourceInfo?
+
+    private struct ReturnPoint: Identifiable {
+        let id = UUID()
+        let position: Double
+    }
     @State private var transportHeight: CGFloat = 0
     @State private var viewportHeight: CGFloat = 0
     @State private var segments: [MediaSegment] = []
@@ -77,7 +97,11 @@ struct PlayerScreen: View {
     @AppStorage("playback.backgroundAudio") private var backgroundAudio = false
     @FocusState private var keyboardControls: Bool
 
-    private var presentation: PlayerPresentation { currentPresentation ?? initialPresentation }
+    private var presentation: PlayerPresentation {
+        var active = currentPresentation ?? initialPresentation
+        if let detail, detail.id == active.item.id { active.item = detail }
+        return active
+    }
     private var isVR: Bool { controller.vrSettings.projection != .flat }
     private var automaticProjectionTitle: String? {
         guard controller.manualVRFormat == nil, controller.status != .idle else { return nil }
@@ -88,14 +112,14 @@ struct PlayerScreen: View {
         return PlayerProjectionOptions(controller: controller, detectedTitle: title)
     }
     private var flatNative: Bool {
-        !controller.isExternalPlayback && !controller.hasDirectMetalPlayback && !controller.vrSettings.usesMetal
+        !controller.isExternalPlayback && !controller.hasDirectMetalPlayback && !controller.vrSettings.requiresProjection
     }
     private var nativeWorldSubtitle: Bool {
         !controller.isExternalPlayback && (controller.hasDirectMetalPlayback || controller.showsPanoramaSurface)
             && controller.vrSettings.projection != .flat
             && controller.vrSettings.display != .headset && controller.subtitles.preferences.presentation == .world
     }
-    private var showsControls: Bool { !options && !screenLocked && (controls || controller.status == .failed || voiceOver) }
+    private var showsControls: Bool { !reading && !options && !screenLocked && (controls || controller.status == .failed || voiceOver) }
     private var visibleControlsHeight: CGFloat { showsControls ? transportHeight : 0 }
 
     private struct SubtitleLayout: Equatable {
@@ -191,7 +215,7 @@ struct PlayerScreen: View {
                     if jumpFeedback < 0 { Spacer() }
                 }.padding(44).allowsHitTesting(false)
             }
-            if !options, draggedPosition == nil { cornerActions }
+            if !options, !reading, draggedPosition == nil { cornerActions }
             liveDrawer
             if let queueIssue { queueIssueOverlay(queueIssue) }
             if screenLocked, showUnlock || voiceOver {
@@ -219,12 +243,13 @@ struct PlayerScreen: View {
             .focused($keyboardControls)
             .focusEffectDisabled()
             .onKeyPress(.space, phases: .down) { _ in
-                guard !options, !voiceOver, !screenLocked else { return .ignored }
+                guard !options, !reading, !voiceOver, !screenLocked else { return .ignored }
                 togglePlayback()
                 return .handled
             }
             .onKeyPress(.escape, phases: .down) { _ in
                 guard !screenLocked else { return .ignored }
+                if reading { reading = false; return .handled }
                 if options { closeDrawer(); return .handled }
                 dismiss()
                 return .handled
@@ -245,9 +270,34 @@ struct PlayerScreen: View {
             .task(id: presentation.id) { await openCurrentPresentation() }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 controller.setScenePhase(phase)
-                if phase != .active { clearScrubbing() }
-                if phase == .background { queue?.cancelAutoAdvance() }
-                else { scheduleAutoAdvance() }
+                if phase != .active {
+                    holdingView = false
+                    clearScrubbing()
+                    cancelAutomaticTransition()
+                    restoreBrightness()
+                } else { scheduleAutoAdvance() }
+            }
+            .onChange(of: controller.advancingRate) { _, rate in
+                publishNowPlaying()
+                if rate > 0 { refreshActiveSegment(at: controller.position) }
+            }
+            .onChange(of: controller.seekIssue) { _, error in
+                if error != nil { pendingSkip = nil; pendingReturn = nil }
+            }
+            .onChange(of: controller.completedSeek) { _, id in
+                guard let id else { return }
+                if let skip = pendingSkip, skip.id == id {
+                    if PlaybackAttempt.ticks(controller.position) >= skip.segment.endTicks {
+                        skippedSegments.insert(skip.segment.id)
+                        activeSegment = nil
+                    }
+                    pendingSkip = nil
+                }
+                if let back = pendingReturn, back.id == id {
+                    if abs(controller.position - back.origin) > 1 { undoSeek = ReturnPoint(position: back.origin) }
+                    pendingReturn = nil
+                }
+                publishNowPlaying()
             }
             .onChange(of: flatNative, initial: true) { _, flat in
                 controller.player.allowsExternalPlayback = flat && account != nil
@@ -270,25 +320,25 @@ struct PlayerScreen: View {
                     refreshActiveSegment(at: position)
                 }
             }
-            .onChange(of: controller.isPlaying) { _, _ in publishNowPlaying() }
-            .onChange(of: controller.rate) { _, _ in publishNowPlaying() }
             .onChange(of: controller.duration) { _, _ in publishNowPlaying() }
             .onChange(of: queueItems) { _, items in upgradeQueue(with: items) }
             .onChange(of: seekStep) { _, _ in configureRemoteControls() }
             .onChange(of: options) { _, open in
-                if open { queue?.cancelAutoAdvance() }
+                if open { holdingView = false; cancelAutomaticTransition() }
                 else { scheduleAutoAdvance() }
             }
             .onChange(of: controller.status) { _, _ in scheduleAutoAdvance() }
             .onChange(of: controller.canSeek) { _, canSeek in
-                if !canSeek { clearScrubbing() }
+                configureRemoteControls()
+                if canSeek { refreshActiveSegment(at: controller.position) }
+                else { clearScrubbing() }
             }
             .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
-            .onChange(of: controller.aiTranslation.caption != nil) { _, _ in controller.refreshSubtitleAppearance() }
+            .background { DialogueObserver(controller: controller) }
             .onChange(of: subtitleLayout, initial: true) { _, layout in
                 controller.setSubtitleLayout(height: Double(layout.height), bottomInset: Double(layout.obstruction))
             }
-            .task(id: presentation.item.id) { await loadSegments() }
+            .task(id: presentation.id) { await loadSegments() }
             .task(id: previewRequest?.key) { await loadPreviewSheet(previewRequest?.key) }
             .task(id: previewRequest) { await cropPreview(previewRequest) }
             .task(id: controller.subtitles.preferences.encoding) { await controller.reloadSubtitleEncoding() }
@@ -298,7 +348,16 @@ struct PlayerScreen: View {
         playbackUpdates
             .task(id: adjustmentRevision) { await hideAdjustment() }
             .task(id: jumpFeedback) { await hideJumpFeedback() }
-            .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled }
+            .task(id: undoSeek?.id) {
+                guard let point = undoSeek, !voiceOver else { return }
+                do { try await Task.sleep(for: .seconds(7)) } catch { return }
+                if undoSeek?.id == point.id { undoSeek = nil }
+            }
+            .onChange(of: holdingView) { _, value in
+                VRStateController.shared.holdView(value)
+                controlsRevision += 1
+            }
+            .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled && !reading }
             .task(id: ControlsTimer(revision: controlsRevision, playing: controller.isPlaying)) { await hideControlsIfPlaying() }
             .task(id: controller.status == .ready ? presentation.id : nil) { await suggestPanorama() }
             .task(id: controller.status) { await updateBufferingOverlay() }
@@ -306,9 +365,64 @@ struct PlayerScreen: View {
             .task(id: queueIssue) { await hideQueueIssue() }
     }
 
+    private var canRestoreMark: Bool {
+        controller.status != .ended && controller.canSeek && !controller.isAwaitingSeek
+    }
+
+    private func recall(_ mark: ViewingMark) {
+        pendingMark = mark
+        if controller.status == .ended {
+            autoAdvanceCancelled = true
+            replay(from: mark.seconds)
+        } else { finishRecall() }
+    }
+
+    private func finishRecall() {
+        guard canRestoreMark, let mark = pendingMark else { return }
+        controller.restoreView(mark)
+        guard canRestoreMark else { return }
+        pendingMark = nil
+        if abs(controller.position - mark.seconds) > 0.05 { seek(to: mark.seconds, precise: true) }
+    }
+
+    private var readingPanel: some View {
+        DialoguePanel(controller: controller, presentation: presentation,
+                      seek: { seek(to: $0, precise: true) },
+                      recall: recall, toggle: togglePlayback, close: { reading = false })
+            .id(presentation.id)
+    }
+
+    private var playerAndDialogue: some View {
+        GeometryReader { size in
+            let beside = size.size.width >= 820 || (size.size.width > size.size.height && size.size.width >= 600)
+            let layout = beside ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                timedOverlays.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if reading {
+                    readingPanel
+                        .frame(width: beside ? min(440, max(300, size.size.width * 0.4)) : nil,
+                               height: beside ? nil : min(520, size.size.height * 0.60))
+                }
+            }
+        }
+        .onChange(of: reading) { _, value in
+            keyboardControls = !value && !voiceOver
+            if value { holdingView = false; cancelAutomaticTransition(); clearScrubbing() }
+            else { setControls(true); scheduleAutoAdvance() }
+        }
+        .onChange(of: controller.status) { _, value in
+            if value == .failed { reading = false; pendingMark = nil }
+            if value != .ended { queue?.cancelAutoAdvance() }
+        }
+        .onChange(of: canRestoreMark) { _, ready in if ready { finishRecall() } }
+        .onChange(of: controller.isPlaying && scenePhase == .active && !controller.isPictureInPictureActive, initial: true) {
+            _, playing in keepScreenAwake(playing)
+        }
+    }
+
     var body: some View {
-        timedOverlays
-            .task { translationConfiguration = await PlayerTranslationConfiguration.load() }
+        playerAndDialogue
+            .task { if account != nil { translationConfiguration = await PlayerTranslationConfiguration.load() } }
             .onChange(of: automaticProjectionTitle, initial: true) { _, title in
                 if let title { detectedProjectionTitle = title }
             }
@@ -327,22 +441,39 @@ struct PlayerScreen: View {
             .fileImporter(isPresented: $showingSubtitlePicker, allowedContentTypes: Self.subtitleTypes) { result in
                 Task { await importSubtitle(result) }
             }
+            .confirmationDialog("这个版本的时长不同或未知", isPresented: Binding(
+                get: { versionChoice != nil }, set: { if !$0 { versionChoice = nil } }
+            ), titleVisibility: .visible, presenting: versionChoice) { source in
+                Button("从当前时间继续") { requestTransition(.version(source.id, fromStart: false)) }
+                Button("从头播放") { requestTransition(.version(source.id, fromStart: true)) }
+                Button("保留原版本", role: .cancel) {}
+            } message: { _ in Text("不同剪辑的同一时间可能是不同场景。") }
             .alert("当前窗口无法旋转", isPresented: $showOrientationIssue) {
                 Button("好", role: .cancel) {}
             }
     }
 
     private func openCurrentPresentation() async {
-        keyboardControls = !voiceOver
+        keyboardControls = !voiceOver && !reading
         if queue == nil { upgradeQueue(with: presentation.queueItems.isEmpty ? queueItems : presentation.queueItems) }
         autoAdvanceCancelled = false
         controller.backgroundAudioEnabled = backgroundAudio
         pictureInPicture.onActiveChanged = { [weak controller] in controller?.isPictureInPictureActive = $0 }
+        let issue = $queueIssue
+        let retry = $queueRetry
+        pictureInPicture.onFailure = {
+            retry.wrappedValue = nil
+            issue.wrappedValue = "系统未能启动画中画，影片仍在当前窗口播放。"
+        }
         let possible = $pictureInPicturePossible
         pictureInPicture.onPossibleChanged = { possible.wrappedValue = $0 }
         pictureInPicturePossible = pictureInPicture.isPossible
         configureRemoteControls()
-        await controller.open(presentation.input, preserveViewport: preserveViewport)
+        undoSeek = nil
+        pendingReturn = nil
+        pendingSkip = nil
+        attemptedSkip = nil
+        await controller.open(presentation.input, preserveViewport: preserveViewport, preservingIntent: preservePlayIntent)
     }
 
     private func hideAdjustment() async {
@@ -391,7 +522,26 @@ struct PlayerScreen: View {
         if controller.status != .idle, presentation.formatKey == formatKey { VRPreferences.save(settings, for: formatKey) }
     }
 
+    private func restoreBrightness() {
+        defer { originalBrightness = nil; adjustedBrightness = nil }
+        if let screen = windowScene?.screen, let originalBrightness, let adjustedBrightness,
+           abs(screen.brightness - adjustedBrightness) < 0.005 { screen.brightness = originalBrightness }
+    }
+
+    private func keepScreenAwake(_ active: Bool) {
+        if active && !UIApplication.shared.isIdleTimerDisabled {
+            UIApplication.shared.isIdleTimerDisabled = true
+            ownsIdleTimer = true
+        } else if !active && ownsIdleTimer {
+            UIApplication.shared.isIdleTimerDisabled = false
+            ownsIdleTimer = false
+        }
+    }
+
     private func closePlayback() {
+        keepScreenAwake(false)
+        restoreBrightness()
+        VRStateController.shared.holdView(false)
         if controller.status != .idle {
             VRPreferences.save(controller.vrSettings, for: presentation.formatKey)
             VRVideoFormatPreferences.save(controller.manualVRFormat, for: presentation.formatKey)
@@ -434,7 +584,7 @@ struct PlayerScreen: View {
                     Button { showPanoramaSuggestion = false } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.8))
-                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 4)
@@ -499,6 +649,7 @@ struct PlayerScreen: View {
                         headerIcon("锁定屏幕", symbol: "lock")
                     }.buttonStyle(ArcSpringPressStyle())
                     Menu {
+                        Button("对白与书签", systemImage: "text.quote") { reading = true }
                         Button(showingStats ? "隐藏实时统计" : "显示实时统计", systemImage: "waveform.path.ecg") { showingStats.toggle() }
                         Button("播放诊断", systemImage: "doc.text.magnifyingglass") { showingDiagnostics = true }
                         if account != nil, presentation.input.route.mode != .transcode {
@@ -565,8 +716,8 @@ struct PlayerScreen: View {
                 onChange: { position, finger in
                     draggedPosition = position
                     previewFraction = finger
-                }, onCommit: { target in
-                    seek(to: target)
+                }, onCommit: { target, precise in
+                    seek(to: target, precise: precise)
                     clearScrubbing()
                     setControls(true)
                 }, onCancel: {
@@ -595,10 +746,7 @@ struct PlayerScreen: View {
                     projectionMenu(includesGyroscope: compact && isVR)
                     if isVR {
                         if !compact { gyroscopeControl }
-                        quickButton("回正", symbol: "scope") {
-                            controller.resetView()
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        }
+                        RecenterControl(holding: $holdingView, recenter: controller.resetView)
                     }
                 }
                 .padding(.horizontal, compact ? 1 : 4)
@@ -607,7 +755,7 @@ struct PlayerScreen: View {
                 Spacer(minLength: compact ? 8 : 12)
                 HStack(spacing: 0) {
                     trackMenu
-                    translationQuickControl
+                    if account != nil { translationQuickControl }
                     speedMenu
                     quickButton("播放选项", symbol: "slider.horizontal.3") { openDrawer(drawerTab) }
                 }
@@ -643,6 +791,8 @@ struct PlayerScreen: View {
             }
             Divider()
             Button("导入本机字幕…", systemImage: "doc.badge.plus") { showingSubtitlePicker = true }
+            Button("对白与书签", systemImage: "text.quote") { reading = true }
+            SavedSubtitleMenu(controller: controller)
             Button("字幕设置…", systemImage: "slider.horizontal.3") { openDrawer(.subtitles) }
         } label: {
             quickIcon("字幕与音轨", symbol: "captions.bubble", active: controller.selectedSubtitleID != nil)
@@ -682,9 +832,15 @@ struct PlayerScreen: View {
 
     private var centerControls: some View {
         let queued = (queue?.items.count ?? 0) > 1
-        let regular = ArcLayout.isRegularWidth(horizontalSizeClass)
-        // 多出两个换段按钮时收紧间距，窄屏竖放也排得下。
-        return HStack(spacing: regular ? (queued ? 52 : 68) : (queued ? 22 : 44)) {
+        return ViewThatFits(in: .horizontal) {
+            centerButtons(queued: queued, spacing: horizontalSizeClass == .regular ? 52 : 22)
+            centerButtons(queued: queued, spacing: 6)
+            centerButtons(queued: false, spacing: 8)
+        }
+    }
+
+    private func centerButtons(queued: Bool, spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
             if queued { queueButton(queue?.previous, forward: false) }
             jumpButton("后退 \(seekStep) 秒", symbol: jumpSymbol("gobackward"), delta: -Double(seekStep))
             ArcGlassCircleButton(title: controller.isPlaying ? "暂停" : "播放",
@@ -731,6 +887,8 @@ struct PlayerScreen: View {
                 .font(.system(size: 19, weight: .semibold))
                 .frame(width: 48, height: 48).contentShape(Rectangle())
         }.buttonStyle(PlayerJumpPressStyle())
+        .disabled(!controller.canSeek)
+        .opacity(controller.canSeek ? 1 : 0.4)
     }
 
     private func quickIcon(_ title: String, symbol: String, active: Bool = false) -> some View {
@@ -762,7 +920,7 @@ struct PlayerScreen: View {
                 Text("启用翻译").tag(true)
             }
             .pickerStyle(.inline)
-            .disabled(!enabled && translationConfiguration?.canEnable != true)
+            .disabled(!enabled && (account == nil || translationConfiguration?.canEnable != true))
             if enabled {
                 Picker("字幕显示", selection: Binding(get: { playback.bilingual }, set: { bilingual in
                     playback.setBilingual(bilingual)
@@ -774,6 +932,8 @@ struct PlayerScreen: View {
                 .pickerStyle(.inline)
             }
             Divider()
+            SavedSubtitleMenu(controller: controller)
+            Button("对白与字幕翻译", systemImage: "text.quote") { reading = true }
             Button("翻译设置…", systemImage: "slider.horizontal.3") { openDrawer(.translation) }
         } label: {
             quickIcon("AI 翻译", symbol: "waveform.badge.mic", active: enabled)
@@ -790,18 +950,29 @@ struct PlayerScreen: View {
     }
 
     private func setTranslationEnabled(_ enabled: Bool) {
-        guard !enabled || translationConfiguration?.canEnable == true else { return }
+        guard !enabled || (account != nil && translationConfiguration?.canEnable == true) else { return }
         controller.setAITranslationEnabled(enabled)
         controlsRevision += 1
     }
 
     private var cornerActions: some View {
         VStack(alignment: .trailing, spacing: 8) {
-            if let segment = activeSegment, !screenLocked, !autoSkipSegments {
+            if let point = undoSeek, !screenLocked, !options, !reading, controller.canSeek, queue?.secondsRemaining == nil {
+                Button {
+                    undoSeek = nil
+                    seek(to: point.position, precise: true, allowReturn: false)
+                } label: {
+                    Label("回到 \(arcTime(point.position))", systemImage: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.semibold)).padding(.horizontal, 14).frame(minHeight: 44)
+                        .arcGlass(in: Capsule(), interactive: true)
+                }.buttonStyle(.plain)
+            }
+            if let segment = activeSegment, !screenLocked, controller.canSeek, !controller.isAwaitingSeek,
+               !autoSkipSegments || attemptedSkip == segment.id {
                 Button(segment.kind.lowercased() == "intro" ? "跳过片头" : "跳过片尾") {
                     skipSegment(segment)
                 }
-                .buttonStyle(ArcPrimaryButtonStyle(width: 104, height: 36, onDarkMedia: true))
+                .buttonStyle(ArcPrimaryButtonStyle(width: 104, height: 44, onDarkMedia: true))
             }
             if let seconds = queue?.secondsRemaining, let next = queue?.next {
                 nextUpCard(next, seconds: seconds)
@@ -840,8 +1011,8 @@ struct PlayerScreen: View {
                     Text("取消").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Button("立即播放") { openQueueItem(next, automatic: true) }
-                    .buttonStyle(ArcPrimaryButtonStyle(width: 92, height: 36, onDarkMedia: true))
+                Button("立即播放") { openQueueItem(next) }
+                    .buttonStyle(ArcPrimaryButtonStyle(width: 92, height: 44, onDarkMedia: true))
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -887,19 +1058,33 @@ struct PlayerScreen: View {
                         .transition(.opacity)
                     PlayerLiveDrawer(selection: $drawerTab, horizontal: sidePanel, bottomInset: proxy.safeAreaInsets.bottom,
                                      onClose: closeDrawer) {
+                        if panelHeight > 240 {
+                            SubtitleOptionsView(preferences: .constant(controller.subtitles.preferences),
+                                                compactDrawer: true, sample: controller.displayedSubtitleText)
+                                .preview.frame(height: 64).accessibilityHidden(true)
+                        }
+                    } picture: {
                         PlayerPictureOptions(projection: projectionOptions)
                     } subtitles: {
                         PlayerSubtitleOptions(controller: controller, importSubtitle: { showingSubtitlePicker = true })
                     } translation: {
-                        AITranslationOptionsView(playback: controller.aiTranslation, configuration: translationConfiguration,
-                                                 setEnabled: setTranslationEnabled)
-                            .padding(.vertical, 4)
+                        Button("打开对白与书签", systemImage: "text.quote") {
+                            reading = true
+                            closeDrawer()
+                        }.frame(minHeight: 44)
+                        if account == nil {
+                            Text("本机影片可翻译文字外挂字幕，暂不支持音频同传。").font(.footnote)
+                        } else {
+                            AITranslationOptionsView(playback: controller.aiTranslation, configuration: translationConfiguration,
+                                                     setEnabled: setTranslationEnabled)
+                                .padding(.vertical, 4)
+                        }
                     } playback: {
                         PlayerPlaybackOptions(
                             controller: controller, presentation: presentation, model: model, account: account,
                             queue: queue, switchingPresentation: switchingPresentation, allowsAirPlay: flatNative && account != nil,
                             showingStats: $showingStats, switchVersion: switchVersion,
-                            openQueueItem: { openQueueItem($0) }, seek: seek,
+                            openQueueItem: { openQueueItem($0) }, seek: { seek(to: $0, precise: true) },
                             showDiagnostics: { showingDiagnostics = true }
                         )
                     }
@@ -922,7 +1107,7 @@ struct PlayerScreen: View {
 
     private func closeDrawer() {
         withAnimation(ArcTheme.drawerAnimation) { options = false }
-        keyboardControls = !voiceOver
+        keyboardControls = !voiceOver && !reading
         setControls(true)
     }
 
@@ -936,7 +1121,7 @@ struct PlayerScreen: View {
     private func replay(from position: Double) {
         if account == nil {
             controller.replay(from: position)
-            publishNowPlaying(at: position)
+            publishNowPlaying()
             setControls(true)
         } else {
             requestTransition(.replay(position))
@@ -956,14 +1141,18 @@ struct PlayerScreen: View {
         seek(to: max(0, controller.sliderPosition + delta))
     }
 
-    private func seek(to position: Double) {
+    @discardableResult
+    private func seek(to position: Double, precise: Bool = false, allowReturn: Bool = true) -> UUID? {
+        guard position.isFinite, controller.canSeek else { return nil }
         if controller.status == .ended {
-            guard position < controller.duration else { return }
-            replay(from: position)
-        } else {
-            controller.seek(to: position)
-            publishNowPlaying(at: position)
+            if controller.duration <= 0 || position < controller.duration { replay(from: position) }
+            return nil
         }
+        let origin = controller.isAwaitingSeek ? pendingReturn?.origin ?? controller.position : controller.position
+        guard let id = controller.seek(to: position, precise: precise) else { return nil }
+        pendingReturn = allowReturn && abs(position - origin) >= 5 ? (id, origin) : nil
+        publishNowPlaying()
+        return id
     }
 
     private func retry(from position: Double) {
@@ -987,7 +1176,8 @@ struct PlayerScreen: View {
                              seekStep: Double(seekStep), volume: controller.volume,
                              doubleTapEnabled: doubleTapEnabled, actions: .init(tap: {
             keyboardControls = !voiceOver
-            if options { closeDrawer() }
+            if reading { reading = false }
+            else if options { closeDrawer() }
             else if screenLocked { showUnlock = true }
             else { setControls(!controls) }
         }, centerDoubleTap: {
@@ -996,6 +1186,7 @@ struct PlayerScreen: View {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } else { togglePlayback() }
         }, skip: { delta in
+            guard controller.canSeek else { return }
             skip(delta)
             let amount = Int(delta)
             jumpFeedback = (jumpFeedback ?? 0).signum() == amount.signum() ? (jumpFeedback ?? 0) + amount : amount
@@ -1009,7 +1200,11 @@ struct PlayerScreen: View {
         }, stopInertia: {
             VRStateController.shared.stopInertia()
         }, pinch: { scale in
-            VRStateController.shared.pinch(scale: Double(scale), settings: controller.vrSettings)
+            if isVR {
+                VRStateController.shared.pinch(scale: Double(scale), settings: controller.vrSettings)
+            } else {
+                controller.vrSettings.flatFill = scale > 1 ? .fill : .fit
+            }
         }, temporaryRate: { speed in
             if let speed {
                 if previousRate == nil { previousRate = controller.rate }
@@ -1036,6 +1231,13 @@ struct PlayerScreen: View {
             setControls(true)
         }, adjustment: { change in
             if case .volume(let volume) = change { controller.volume = volume }
+            if case let .brightness(value) = change, let screen = windowScene?.screen, scenePhase == .active {
+                if originalBrightness == nil || abs(screen.brightness - (adjustedBrightness ?? screen.brightness)) > 0.005 {
+                    originalBrightness = screen.brightness
+                }
+                screen.brightness = CGFloat(value)
+                adjustedBrightness = screen.brightness
+            }
             adjustment = change
             adjustmentRevision += 1
         }))
@@ -1070,7 +1272,7 @@ struct PlayerScreen: View {
     private enum QueueAction {
         case item(PlaybackQueueItem, automatic: Bool)
         case replay(Double)
-        case version(String)
+        case version(String, fromStart: Bool)
     }
 
     private func openQueueItem(_ entry: PlaybackQueueItem, automatic: Bool = false) {
@@ -1078,8 +1280,13 @@ struct PlayerScreen: View {
     }
 
     private func switchVersion(_ sourceID: String) {
-        guard sourceID != presentation.input.route.source.id else { return }
-        requestTransition(.version(sourceID))
+        guard sourceID != presentation.input.route.source.id,
+              let source = presentation.mediaSources.first(where: { $0.id == sourceID }) else { return }
+        if controller.position > 0, !ViewingChoices.sameCut(presentation.input.route.source, source) {
+            versionChoice = source
+        } else {
+            requestTransition(.version(sourceID, fromStart: false))
+        }
     }
 
     private func requestTransition(_ action: QueueAction) {
@@ -1092,8 +1299,13 @@ struct PlayerScreen: View {
         }
     }
 
+    private func cancelAutomaticTransition() {
+        queue?.cancelAutoAdvance()
+        if preparingAutomatic { transitionTask?.cancel() }
+    }
+
     private func scheduleAutoAdvance() {
-        guard controller.status == .ended, autoAdvance, !autoAdvanceCancelled, !options, !switchingPresentation, scenePhase != .background,
+        guard controller.status == .ended, autoAdvance, !autoAdvanceCancelled, !options, !reading, !switchingPresentation, scenePhase == .active,
               let queue, queue.secondsRemaining == nil, !queue.isSwitching else { return }
         queue.scheduleAutoAdvance(partDelay: partDelay) { await transition(to: .item($0, automatic: true)) }
     }
@@ -1113,11 +1325,12 @@ struct PlayerScreen: View {
     }
 
     private func transition(to action: QueueAction) async -> Bool {
-        guard !switchingPresentation, let account, model.isCurrent(account) else { return false }
+        guard !switchingPresentation, !controller.isAwaitingSeek, let account, model.isCurrent(account) else { return false }
         switchingPresentation = true
+        if case let .item(_, automatic) = action { preparingAutomatic = automatic }
         let operation = Task { await prepareTransition(to: action) }
         transitionTask = operation
-        defer { transitionTask = nil; switchingPresentation = false }
+        defer { transitionTask = nil; switchingPresentation = false; preparingAutomatic = false }
         return await withTaskCancellationHandler {
             await operation.value
         } onCancel: {
@@ -1136,10 +1349,10 @@ struct PlayerScreen: View {
         let sources: [MediaSourceInfo]
         switch action {
         case let .item(entry, automatic):
-            guard !automatic || scenePhase != .background else { return false }
+            guard !automatic || (scenePhase == .active && !reading && !options && !autoAdvanceCancelled) else { return false }
             item = entry.item
             let ticks = model.userData.positionTicks(for: item, account: account) ?? item.positionTicks ?? 0
-            let seconds = automatic ? 0 : Double(max(0, ticks)) / 10_000_000
+            let seconds = model.userData.value(.watched, item: item, account: account) ? 0 : Double(max(0, ticks)) / 10_000_000
             attempt = PlaybackAttempt(sourceID: entry.sourceID, audioIndex: nil, subtitleIndex: nil, position: seconds, mode: nil)
             context = entry.partContext
             title = entry.title
@@ -1152,25 +1365,35 @@ struct PlayerScreen: View {
             title = old.title
             inheritSettings = true
             sources = old.mediaSources
-        case let .version(sourceID):
+        case let .version(sourceID, fromStart):
             item = old.item
-            attempt = PlaybackAttempt(sourceID: sourceID, audioIndex: nil, subtitleIndex: nil, position: controller.position, mode: nil)
+            attempt = PlaybackAttempt(sourceID: sourceID, audioIndex: nil, subtitleIndex: nil, position: fromStart ? 0 : controller.position, mode: nil)
             context = old.partContext
             title = old.title
             inheritSettings = false
             sources = old.mediaSources
         }
         do {
-            let next = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
+            var next = try await PlaybackLaunchCoordinator(model: model, account: account).prepare(
                 item, attempt: attempt, inheritedSettings: inheritSettings ? controller.vrSettings : nil,
                 inheritedFormatKey: inheritSettings ? old.formatKey : nil,
                 inheritedTracks: (old.input.route.source, controller.currentTrackSelection()), displayTitle: title,
                 queueItems: queue?.items ?? old.queueItems, partContext: context, knownSources: sources
             )
             guard !Task.isCancelled, model.isCurrent(account), presentation.id == old.id else { return false }
+            if case let .item(entry, automatic) = action, automatic {
+                guard scenePhase == .active, !options, !reading, autoAdvance, !autoAdvanceCancelled,
+                      controller.status == .ended, queue?.next?.id == entry.id else { return false }
+            }
+            if case .replay = action, pendingMark != nil || reading { next.input.preciseStart = true }
+            if case let .version(_, fromStart) = action {
+                preservePlayIntent = true
+                if !fromStart, !controller.isAwaitingSeek, next.input.route.mode == .directPlay { next.input.resumeSeconds = controller.position }
+            } else { preservePlayIntent = false }
             VRPreferences.save(controller.vrSettings, for: old.formatKey)
             preserveViewport = inheritSettings
             detectedProjectionTitle = nil
+            if old.formatKey != next.formatKey { pendingMark = nil }
             currentPresentation = next
             queue?.cancelAutoAdvance()
             if next.queueItems.contains(where: { $0.id == next.item.id }) {
@@ -1188,9 +1411,11 @@ struct PlayerScreen: View {
             return true
         } catch is CancellationError { return false }
         catch {
+            guard !Task.isCancelled, model.isCurrent(account), presentation.id == old.id else { return false }
             model.handle(error, account: account)
             queueIssue = arcMessage(error)
-            queueRetry = action
+            if case let .item(entry, _) = action { queueRetry = .item(entry, automatic: false) }
+            else { queueRetry = action }
             autoAdvanceCancelled = true
             return false
         }
@@ -1205,9 +1430,9 @@ struct PlayerScreen: View {
                     Button("重试") {
                         dismissQueueIssue()
                         requestTransition(queueRetry)
-                    }.frame(minHeight: 36)
+                    }.frame(minWidth: 44, minHeight: 44)
                 }
-                ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 28, hitSize: 36, action: dismissQueueIssue)
+                ArcGlassCircleButton(title: "关闭提示", symbol: "xmark", size: 28, action: dismissQueueIssue)
             }
             .padding(.leading, 14).padding(.trailing, 4)
             .arcGlass(in: Capsule(), interactive: true)
@@ -1230,16 +1455,16 @@ struct PlayerScreen: View {
     private func configureRemoteControls() {
         remoteBridge.activate(.init(setPlaying: { target in
             if target != controller.isPlaying { togglePlayback() }
-        }, toggle: togglePlayback, seek: seek, skip: skip,
-        previous: queue?.items.isEmpty == false ? { if let previous = queue?.previous { openQueueItem(previous) } } : nil,
-        next: queue?.items.isEmpty == false ? { if let next = queue?.next { openQueueItem(next) } } : nil),
-        skipInterval: Double(seekStep))
+        }, toggle: togglePlayback, seek: { seek(to: $0) }, skip: skip,
+           previous: queue?.previous != nil ? { if let previous = queue?.previous { openQueueItem(previous) } } : nil,
+           next: queue?.next != nil ? { if let next = queue?.next { openQueueItem(next) } } : nil),
+           skipInterval: Double(seekStep), canSeek: controller.canSeek)
         publishNowPlaying()
     }
 
-    private func publishNowPlaying(at position: Double? = nil) {
+    private func publishNowPlaying() {
         remoteBridge.publish(title: presentation.title, subtitle: queue?.current?.subtitle,
-                             duration: controller.duration, position: position ?? controller.position, rate: controller.isPlaying ? controller.rate : 0)
+                             duration: controller.duration, position: controller.position, rate: controller.advancingRate)
     }
 
     private func refreshActiveSegment(at position: Double) {
@@ -1249,17 +1474,19 @@ struct PlayerScreen: View {
             return segment.startTicks <= ticks && ticks < segment.endTicks
         }
         if segment?.id != activeSegment?.id { activeSegment = segment }
-        if autoSkipSegments, let segment { skipSegment(segment) }
+        if autoSkipSegments, let segment, attemptedSkip != segment.id, !controller.isAwaitingSeek, controller.status == .ready,
+           !reading, !options, controller.isPlaying, !switchingPresentation, scenePhase == .active { skipSegment(segment) }
     }
 
     private func loadSegments() async {
         let itemID = presentation.item.id
+        let sessionID = presentation.id
         segments = []
         activeSegment = nil
         guard let account else { return }
         do {
             let available = try await model.client.mediaSegments(for: account, itemID: itemID)
-            if !Task.isCancelled, presentation.item.id == itemID {
+            if !Task.isCancelled, model.isCurrent(account), presentation.id == sessionID {
                 segments = available
                 refreshActiveSegment(at: controller.position)
             }
@@ -1268,9 +1495,8 @@ struct PlayerScreen: View {
 
     private func skipSegment(_ segment: MediaSegment) {
         guard controller.canSeek else { return }
-        skippedSegments.insert(segment.id)
-        activeSegment = nil
-        seek(to: Double(segment.endTicks) / 1e7)
+        attemptedSkip = segment.id
+        if let id = seek(to: Double(segment.endTicks) / 1e7, precise: true) { pendingSkip = (id, segment) }
     }
 
     private struct PreviewRequest: Hashable {
@@ -1326,7 +1552,7 @@ struct PlayerScreen: View {
     }
 
     private func handleShortcut(_ key: KeyEquivalent) -> KeyPress.Result {
-        guard !screenLocked, !options, !voiceOver else { return .ignored }
+        guard !screenLocked, !options, !reading, !voiceOver else { return .ignored }
         switch key {
         case "j": skip(-Double(seekStep))
         case "l": skip(Double(seekStep))
@@ -1344,9 +1570,10 @@ struct PlayerScreen: View {
     }
 
     private func handleArrow(_ key: KeyEquivalent, fast: Bool, rotate: Bool) -> KeyPress.Result {
-        guard !options, !voiceOver, !screenLocked, draggedPosition == nil else { return .ignored }
+        guard !options, !reading, !voiceOver, !screenLocked, draggedPosition == nil else { return .ignored }
         let horizontal = key == .leftArrow || key == .rightArrow
         if horizontal && (!isVR || !rotate) {
+            guard controller.canSeek else { return .ignored }
             let step = Double(seekStep) * (fast ? 3 : 1)
             skip(key == .leftArrow ? -step : step)
         } else if isVR {
@@ -1369,7 +1596,7 @@ struct PlayerScreen: View {
     private func hideControlsIfPlaying() async {
         guard controls, !voiceOver, !screenLocked, controller.isPlaying, !options, draggedPosition == nil else { return }
         do { try await Task.sleep(for: .seconds(4)) } catch { return }
-        guard controller.isPlaying, !options, draggedPosition == nil else { return }
+        guard controller.isPlaying, !options, !holdingView, draggedPosition == nil else { return }
         setControls(false)
     }
 
@@ -1379,6 +1606,26 @@ struct PlayerScreen: View {
     }
 }
 
+@MainActor
+private struct DialogueObserver: View {
+    let controller: PlaybackController
+
+    var body: some View {
+        Color.clear
+            .onChange(of: controller.translatedCaption != nil) { _, _ in controller.refreshSubtitleAppearance() }
+            .onChange(of: controller.aiTranslation.timeline) { _, cues in
+                controller.dialogue.updateAudio(cues, key: controller.aiTranslation.timelineKey)
+            }
+            .task(id: controller.dialogueSource) {
+                guard let source = controller.dialogueSource else { return }
+                await controller.dialogue.load(source, useSavedChoice: !controller.aiTranslation.enabled)
+                guard !Task.isCancelled else { return }
+                controller.dialogue.updateAudio(controller.aiTranslation.timeline, key: controller.aiTranslation.timelineKey)
+            }
+    }
+}
+
+@MainActor
 private struct PlayerStatsHost: View {
     let controller: PlaybackController
 
@@ -1430,7 +1677,7 @@ private struct PlayerProgressControls: View {
     let preview: UIImage?
     let fineScrubbing: Bool
     let onChange: (Double, CGFloat) -> Void
-    let onCommit: (Double) -> Void
+    let onCommit: (Double, Bool) -> Void
     let onCancel: () -> Void
     let onAdjust: (Double) -> Void
     let onFineChange: (Bool) -> Void
@@ -1495,7 +1742,7 @@ private struct PlayerProgressControls: View {
                 HStack(spacing: 6) {
                     Text(arcTime(time)).font(ArcTheme.timecode)
                     if fineScrubbing {
-                        Text("0.25× 精细")
+                        Text("精细定位")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(ArcTheme.accent)
                             .padding(.horizontal, 6).padding(.vertical, 2)

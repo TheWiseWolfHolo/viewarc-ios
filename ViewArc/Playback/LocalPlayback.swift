@@ -5,7 +5,7 @@ import ViewArcCore
 
 /// 本机上的一个视频文件。
 struct LocalVideo: Identifiable, Hashable, Sendable {
-    /// 稳定键：续播进度、投影偏好都按它保存，移动沙盒路径后保持不变。
+    /// 列表位置和访问书签。续播使用文件身份，避免同名替换时串片。
     let id: String
     /// 应用文件夹内的文件，或已取得安全作用域访问权的外部文件。
     let url: URL
@@ -13,6 +13,31 @@ struct LocalVideo: Identifiable, Hashable, Sendable {
     let name: String
     let bytes: Int64
     let modifiedAt: Date
+    let fingerprint: String
+
+    nonisolated static let metadata: Set<URLResourceKey> = [
+        .isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey
+    ]
+
+    nonisolated init?(url: URL, id: String) {
+        guard let values = try? url.resourceValues(forKeys: Self.metadata), values.isRegularFile == true else { return nil }
+        self.id = id
+        self.url = url
+        name = url.deletingPathExtension().lastPathComponent
+        bytes = Int64(values.fileSize ?? 0)
+        modifiedAt = values.contentModificationDate ?? .distantPast
+        // 部分文件提供方不返回稳定标识，只能靠位置和版本信息辨认。
+        let identity = (values.fileResourceIdentifier as? NSData)?.base64EncodedString() ?? id
+        fingerprint = ThumbnailCacheKey.digest(["localFile", identity, String(bytes), String(modifiedAt.timeIntervalSince1970)])
+    }
+
+    nonisolated func verified(at url: URL) throws -> LocalVideo {
+        guard let current = LocalVideo(url: URL(fileURLWithPath: url.path), id: id),
+              current.fingerprint == fingerprint else {
+            throw LocalPlaybackError(errorDescription: "文件已变化或无法访问，请刷新列表后重新选择。")
+        }
+        return current
+    }
 }
 
 /// 交给播放界面的全部内容。
@@ -39,12 +64,16 @@ enum LocalPlaybackLoader {
     private static let progress = LocalPlaybackResumeStore()
 
     /// 探测文件并组装播放输入。全程不访问网络。
-    static func load(_ video: LocalVideo) async throws -> LocalPlayback {
-        guard video.url.isFileURL, ["", "localhost"].contains(video.url.host?.lowercased() ?? "") else {
+    static func load(_ original: LocalVideo, url: URL, retryTracks: PlaybackTrackSelection? = nil) async throws -> LocalPlayback {
+        guard url.isFileURL, ["", "localhost"].contains(url.host?.lowercased() ?? "") else {
             throw LocalPlaybackError(errorDescription: "请选择本机上的视频文件。")
         }
-        let probeTask = Task.detached(priority: .userInitiated) { try Self.probe(video) }
-        let probe = try await withTaskCancellationHandler {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let probeTask = Task.detached(priority: .userInitiated) {
+            let video = try original.verified(at: url)
+            return (video, try Self.probe(video))
+        }
+        let (video, probe) = try await withTaskCancellationHandler {
             try await probeTask.value
         } onCancel: {
             probeTask.cancel()
@@ -52,14 +81,12 @@ enum LocalPlaybackLoader {
         try Task.checkCancellation()
 
         let source = probe.source
-        let preferences = SubtitlePreferences.load()
-        let audio = SubtitleController.preferredIndex(language: preferences.preferredAudioLanguage, streams: source.audioStreams)
-            ?? source.defaultAudioStreamIndex
-        let subtitle = SubtitleController.preferredIndex(language: preferences.preferredSubtitleLanguage, streams: source.subtitleStreams)
-            ?? source.defaultSubtitleStreamIndex ?? -1
-        let route = PlaybackRoute(localFileURL: video.url, source: source, audioStreamIndex: audio, subtitleStreamIndex: subtitle)
-
-        let formatKey = key(for: video.id)
+        let formatKey = progress.mediaKey(for: video, legacy: key(for: video.id), bind: true)
+        let choices = ViewingChoices(key: formatKey, series: nil)
+        let tracks = choices.selection(in: source, inherited: nil, defaults: .load())
+        let route = PlaybackRoute(localFileURL: video.url, source: source,
+                                  audioStreamIndex: retryTracks?.audioStreamIndex ?? tracks.audioStreamIndex ?? source.defaultAudioStreamIndex,
+                                  subtitleStreamIndex: retryTracks?.subtitleStreamIndex ?? tracks.subtitleStreamIndex ?? source.defaultSubtitleStreamIndex ?? -1)
         let width = source.videoStream?.width
         let height = source.videoStream?.height
         let detection = VRSettings.detected(name: video.name, sourceName: video.url.lastPathComponent, width: width, height: height)
@@ -90,7 +117,7 @@ enum LocalPlaybackLoader {
                                   externalSubtitleURL: { stream in
                                       guard let url = sidecars[stream.index] else { throw URLError(.fileDoesNotExist) }
                                       return url
-                                  }) { event in
+        }, choices: choices, preparationStarted: startedAt, checkpoint: { event, _ in
             switch event {
             case .started: break
             case .progress(let position, _, _, let measuredDuration):
@@ -100,19 +127,21 @@ enum LocalPlaybackLoader {
                 Self.progress.record(position: position, duration: measuredDuration ?? duration, completed: completed,
                                      key: formatKey, session: session)
             }
-        }
+        })
         let item = MediaItem(localSource: source, name: video.name, positionTicks: resume.flatMap(LocalMediaProgress.ticks(for:)))
         return LocalPlayback(input: input, item: item, source: source, formatKey: formatKey)
     }
 
-    /// 上次看到的位置（秒）；没看过返回 nil。
-    static func resumeSeconds(for id: String) -> Double? {
-        progress.seconds(for: key(for: id))
+    static func mediaKey(for video: LocalVideo) -> String {
+        progress.mediaKey(for: video, legacy: key(for: video.id))
     }
 
-    /// 删除文件时清掉它的进度。
-    static func forget(_ id: String) {
-        progress.forget(key(for: id))
+    static func resumeSeconds(for video: LocalVideo) -> Double? {
+        progress.seconds(for: mediaKey(for: video))
+    }
+
+    static func forget(_ video: LocalVideo) {
+        progress.forget(mediaKey(for: video))
     }
 
     private static func key(for id: String) -> String {
@@ -215,6 +244,21 @@ private final class LocalPlaybackResumeStore: @unchecked Sendable {
     private let lock = NSLock()
     private let sessions = NSMapTable<NSString, Session>.strongToWeakObjects()
     private let defaults = UserDefaults.standard
+
+    func mediaKey(for video: LocalVideo, legacy: String, bind: Bool = false) -> String {
+        lock.withLock {
+            let byFile = "viewarc.local.identity." + video.fingerprint
+            let originalFile = "viewarc.local.original." + legacy
+            let original = defaults.string(forKey: originalFile)
+            let result = defaults.string(forKey: byFile)
+                ?? (original == nil || original == video.fingerprint ? legacy : video.fingerprint)
+            if bind {
+                if original == nil { defaults.set(video.fingerprint, forKey: originalFile) }
+                defaults.set(result, forKey: byFile)
+            }
+            return result
+        }
+    }
 
     func open(_ key: String) -> (Session, Double?) {
         lock.withLock {

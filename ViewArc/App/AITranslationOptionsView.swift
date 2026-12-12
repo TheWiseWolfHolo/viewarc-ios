@@ -6,10 +6,14 @@ import ViewArcPlaybackCore
 struct TranslationSRT: Transferable {
     let key: AITranslationTimelineKey
     let bilingual: Bool
+    var timeScale: Double = 1
+    var delay: Double = 0
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: UTType(filenameExtension: "srt") ?? .plainText) { item in
-            let url = try await AITranslationStorage.store.exportSRT(for: item.key, bilingual: item.bilingual)
+            let url = try await AITranslationStorage.store.exportSRT(
+                for: item.key, bilingual: item.bilingual, timeScale: item.timeScale, delay: item.delay
+            )
             return SentTransferredFile(url)
         }
     }
@@ -64,6 +68,7 @@ struct AITranslationOptionsView: View {
             }
             .disabled(!playback.enabled && configuration?.canEnable != true)
             if playback.enabled {
+                Text(playback.networkDescription).font(.footnote).foregroundStyle(.secondary)
                 ArcLabeledPicker("模式", selection: Binding(get: { playback.mode }, set: playback.selectMode)) {
                     ForEach(AITranslationPreferences.Mode.allCases.filter {
                         $0 == playback.mode || configuration?.availableModes.contains($0) == true

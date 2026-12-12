@@ -18,6 +18,7 @@ struct DirectoryView: View {
     @State private var filterIssue: String?
     @State private var totalCount: Int?
     @State private var items: [MediaItem] = []
+    @State private var seen = CatalogPageIDs()
     @State private var offsets: [Int?] = []
     @State private var invalidItemCount = 0
     @State private var issue: String?
@@ -283,6 +284,7 @@ struct DirectoryView: View {
         generation = id
         if folder == nil && requested.query.isEmpty {
             items = []
+            seen.reset()
             offsets = []
             totalCount = nil
             invalidItemCount = 0
@@ -296,6 +298,7 @@ struct DirectoryView: View {
         )
         if loadedContext != requested {
             items = cached?.value.items ?? []
+            seen.reset(to: items)
             totalCount = cached?.value.totalCount
             invalidItemCount = cached?.value.invalidItemCount ?? 0
         }
@@ -304,6 +307,7 @@ struct DirectoryView: View {
         loading = false
         if !force, let cached, cached.isFresh {
             items = cached.value.items
+            seen.reset(to: items)
             offsets = [cached.value.offset]
             totalCount = cached.value.totalCount
             invalidItemCount = cached.value.invalidItemCount
@@ -332,17 +336,17 @@ struct DirectoryView: View {
         defer { if generation == id { loading = false } }
         let results = await fetchCatalogPages(client: model.client, account: account, requests: requests, offsets: offsets, limit: 100)
         guard generation == id, context == requested, !Task.isCancelled, model.isCurrent(account) else { return }
-        var collected = freshPage ? [] : items
+        var additions: [MediaItem] = []
         var invalidCount = freshPage ? 0 : invalidItemCount
-        var seen = Set(collected.map(\.id))
         var received = false
         for result in results {
             switch result.result {
             case .success(let page):
+                if freshPage && !received { seen.reset() }
                 received = true
                 model.userData.reconcile(page.items, account: account, since: stateRevision)
-                collected += page.items.filter { item in
-                    (!requested.vrOnly || CatalogSearchMatching.isVR(item)) && seen.insert(item.id).inserted
+                additions += page.items.filter { item in
+                    (!requested.vrOnly || CatalogSearchMatching.isVR(item)) && seen.insert(item.id)
                 }
                 offsets[result.index] = page.nextOffset
                 invalidCount += page.invalidItemCount
@@ -355,13 +359,14 @@ struct DirectoryView: View {
         }
         if received {
             invalidItemCount = invalidCount
-            items = requests.count == 1 ? collected : sortedMedia(collected, by: requested.sort)
+            if freshPage { items = [] }
+            appendMedia(additions, to: &items, by: requests.count == 1 ? .serverDefault : requested.sort)
             if !requested.vrOnly, requests.count == 1 {
                 model.catalogCache.storeDirectory(.init(items: items, offset: offsets.first ?? nil, totalCount: totalCount, invalidItemCount: invalidCount),
                                                   for: account.profile, parentID: folder?.id, query: requested.query,
-                                                  sort: requested.sort, filter: requested.filter)
+                                                  sort: requested.sort, filter: requested.filter, additions: additions)
             } else {
-                totalCount = hasMore ? nil : collected.count
+                totalCount = hasMore ? nil : items.count
             }
         }
     }

@@ -218,7 +218,7 @@ final class MPVPlayback {
 
     init(localURL: URL, resume: Double, rate: Float, stream: MediaStreamInfo?, layer: MPVMetalLayer,
          shader: URL, projection: MPVProjection, startingDisplayFPS: Int,
-         extendedDisplay: Bool = true, wideDisplay: Bool = true) throws {
+         extendedDisplay: Bool = true, wideDisplay: Bool = true, preciseStart: Bool = false) throws {
         guard let handle = mpv_create() else { throw Failure(code: -1) }
         client = Client(handle: handle, layer: layer, wakeSignal: WakeSignal())
         sourceWidth = stream?.width.map { Int64($0) }
@@ -259,7 +259,8 @@ final class MPVPlayback {
                 ("target-trc", extendedDisplay ? "auto" : "srgb"),
                 ("gpu-shader-cache-dir", shaderCache.path),
                 ("pause", "yes"), ("speed", String(rate)), ("start", String(resume)),
-                ("hr-seek", MPVSeekState.usesKeyframes(width: sourceWidth, height: sourceHeight) ? "no" : "default"),
+                ("hr-seek", preciseStart ? "yes" :
+                    (MPVSeekState.usesKeyframes(width: sourceWidth, height: sourceHeight) ? "no" : "default")),
                 ("cache", "yes"), ("cache-secs", largerMemory ? "30" : "20"),
                 ("demuxer-max-bytes", largerMemory ? "256MiB" : "128MiB"),
                 ("demuxer-max-back-bytes", largerMemory ? "64MiB" : "32MiB"),
@@ -470,9 +471,9 @@ final class MPVPlayback {
         else { command(["af", "remove", "@viewarc-speech"]) }
     }
 
-    func seek(to seconds: Double) -> (id: UInt64, code: Int32) {
+    func seek(to seconds: Double, precise: Bool = false) -> (id: UInt64, code: Int32) {
         commandID += 1
-        let flags = MPVSeekState.flags(width: state.decodedWidth ?? sourceWidth, height: state.decodedHeight ?? sourceHeight)
+        let flags = precise ? "absolute+exact" : MPVSeekState.flags(width: state.decodedWidth ?? sourceWidth, height: state.decodedHeight ?? sourceHeight)
         let result = command(["seek", String(seconds), flags], reply: commandID)
         if result >= 0 { seekState.begin(commandID) }
         return (commandID, result)

@@ -15,6 +15,8 @@ struct HomeView: View {
     @State private var shelfRequests: [CatalogSnapshotCache.Shelf: UUID] = [:]
     @State private var pendingServerChange: AccountProfile?
     @State private var perLibrary: [String: [MediaItem]] = [:]
+    @State private var recentRevision = UUID()
+    @State private var loadedRecent: [String: UUID] = [:]
     @State private var viewportHeight: CGFloat = 844
     @State private var topSafeArea: CGFloat = 0
     @State private var serverHeadingHeight: CGFloat = 44
@@ -24,11 +26,19 @@ struct HomeView: View {
     private var heroHeight: CGFloat {
         ArcLayout.heroHeight(regularWidth: regularWidth, compactHeight: verticalSizeClass == .compact, viewportHeight: viewportHeight)
     }
-    private var heroItems: [MediaItem] {
-        var seen: Set<String> = []
-        return Array((home.recent.items ?? []).prefix(4)).filter {
-            seen.insert($0.id).inserted
+    private var continuing: [MediaItem] {
+        var seen = Set<String>()
+        guard model.isCurrent(account) else { return [] }
+        return (model.history.unfinished + (home.resume.items ?? [])).filter {
+            $0.isPlayable && seen.insert($0.id).inserted && !model.history.completed($0)
+                && !model.userData.value(.watched, item: $0, account: account)
+                && (model.userData.positionTicks(for: $0, account: account) ?? 0) > 0
         }
+    }
+    private var heroItems: [MediaItem] {
+        var seen = Set<String>()
+        let items = Array(continuing.prefix(1)) + (home.recent.items ?? [])
+        return Array(items.prefix(5).filter { seen.insert($0.id).inserted }.prefix(4))
     }
 
     init(model: AppModel, account: JellyfinAccount) {
@@ -54,19 +64,25 @@ struct HomeView: View {
                 Color.clear.frame(height: regularWidth ? 24 : topSafeArea + serverHeadingHeight)
             }
             LazyVStack(alignment: .leading, spacing: 28) {
-                shelf("继续观看", content: Shelf(items: home.resume.items?.filter {
-                    $0.isPlayable && !model.userData.value(.watched, item: $0, account: account)
-                }, issue: home.resume.issue), ratio: 16 / 9, showProgress: true)
+                let unfinished = continuing
+                let continuingIDs = Set(unfinished.map(\.id))
+                shelf("继续观看", content: Shelf(items: home.resume.items == nil && unfinished.isEmpty ? nil : unfinished,
+                                             issue: home.resume.issue), ratio: 16 / 9, showProgress: true)
                 if !regularWidth {
                     shelf("媒体库", content: home.libraries, ratio: 16 / 9)
                 }
-                shelf("接下来观看", content: home.nextUp, ratio: 16 / 9)
-                if !(home.libraries.items ?? []).contains(where: { perLibrary[$0.id]?.isEmpty == false }) {
+                shelf("接下来观看", content: Shelf(items: home.nextUp.items?.filter {
+                    !continuingIDs.contains($0.id) && !model.userData.value(.watched, item: $0, account: account)
+                }, issue: home.nextUp.issue), ratio: 16 / 9)
+                let libraries = Array((home.libraries.items ?? []).prefix(6))
+                if libraries.isEmpty || libraries.allSatisfy({ perLibrary[$0.id]?.isEmpty == true }) {
                     shelf("最近添加", content: home.recent, ratio: 2 / 3)
                 }
-                ForEach(home.libraries.items ?? [], id: \.id) { library in
-                    if let entries = perLibrary[library.id], !entries.isEmpty {
-                        shelf("\(library.name) · 最近添加", content: Shelf(items: entries), ratio: 2 / 3, destination: library)
+                ForEach(libraries, id: \.id) { library in
+                    if perLibrary[library.id]?.isEmpty != true || loadedRecent[library.id] != recentRevision {
+                        shelf("\(library.name) · 最近添加", content: Shelf(items: perLibrary[library.id]),
+                              ratio: 2 / 3, destination: library)
+                            .task(id: recentRevision) { await loadRecent(for: library.id, revision: recentRevision) }
                     }
                 }
                 shelf("我的收藏", content: Shelf(items: home.favorites.items?.filter {
@@ -246,7 +262,6 @@ struct HomeView: View {
         if home[shelf].items == nil, let cache { home[shelf].items = cache.value }
         if !force, home[shelf].issue == nil, let cache, cache.isFresh {
             home[shelf] = Shelf(items: cache.value)
-            if shelf == .libraries { await loadRecentPerLibrary(cache.value, request: request, force: false) }
             return
         }
         let stateRevision = model.userData.revision
@@ -255,8 +270,13 @@ struct HomeView: View {
             guard !Task.isCancelled, model.isCurrent(account), shelfRequests[shelf] == request else { return }
             model.userData.reconcile(entries, account: account, since: stateRevision)
             home[shelf] = Shelf(items: entries)
-            model.catalogCache.storeShelf(entries, shelf, for: account.profile)
-            if shelf == .libraries { await loadRecentPerLibrary(entries, request: request, force: force) }
+            if shelf != .libraries { model.catalogCache.storeShelf(entries, shelf, for: account.profile) }
+            if shelf == .libraries, force {
+                let current = Set(entries.prefix(6).map(\.id))
+                perLibrary = perLibrary.filter { current.contains($0.key) && !$0.value.isEmpty }
+                loadedRecent = [:]
+                recentRevision = UUID()
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -268,7 +288,7 @@ struct HomeView: View {
 
     private func requestShelf(_ shelf: CatalogSnapshotCache.Shelf) async throws -> [MediaItem] {
         switch shelf {
-        case .libraries: return try await model.client.libraries(for: account)
+        case .libraries: return try await model.catalogCache.refreshLibraries(for: account, client: model.client)
         case .resume: return try await model.client.resume(for: account)
         case .recent: return try await model.client.recent(for: account)
         case .nextUp: return try await model.client.nextUp(for: account, limit: 16)
@@ -279,38 +299,23 @@ struct HomeView: View {
         }
     }
 
-    private struct LibraryRecent: Sendable {
-        let id: String
-        let result: Result<[MediaItem], any Error>
-    }
-
-    private func loadRecentPerLibrary(_ libraries: [MediaItem], request: UUID, force: Bool) async {
-        let pending = libraries.prefix(6).filter { force || perLibrary[$0.id] == nil }
-        let client = model.client
+    // 书架进入 LazyVStack 的可见区域时才请求，避免首页与多份最近添加同时争用连接。
+    private func loadRecent(for id: String, revision: UUID) async {
+        guard loadedRecent[id] != revision, model.isCurrent(account), !Task.isCancelled else { return }
         let stateRevision = model.userData.revision
-        await withTaskGroup(of: LibraryRecent.self) { group in
-            for library in pending {
-                group.addTask {
-                    do {
-                        let entries = try await client.recent(for: account, parentID: library.id, limit: 12)
-                        return LibraryRecent(id: library.id, result: .success(entries))
-                    } catch { return LibraryRecent(id: library.id, result: .failure(error)) }
-                }
-            }
-            for await response in group {
-                guard !Task.isCancelled, model.isCurrent(account), shelfRequests[.libraries] == request else {
-                    group.cancelAll()
-                    return
-                }
-                switch response.result {
-                case .success(let entries):
-                    model.userData.reconcile(entries, account: account, since: stateRevision)
-                    perLibrary[response.id] = entries
-                case .failure(let error):
-                    if !(error is CancellationError) { model.handle(error, account: account) }
-                }
-            }
+        do {
+            let entries = try await model.client.recent(for: account, parentID: id, limit: 12)
+            guard !Task.isCancelled, model.isCurrent(account), revision == recentRevision else { return }
+            model.userData.reconcile(entries, account: account, since: stateRevision)
+            model.catalogCache.rememberLibrary(id, for: entries, account: account.profile)
+            perLibrary[id] = entries
+        } catch is CancellationError { return }
+        catch {
+            guard !Task.isCancelled, model.isCurrent(account), revision == recentRevision else { return }
+            model.handle(error, account: account)
+            if perLibrary[id] == nil { perLibrary[id] = [] }
         }
+        loadedRecent[id] = revision
     }
 
     private func skeleton(ratio: CGFloat) -> some View {
@@ -403,8 +408,10 @@ private struct HomeHeroCarousel: View {
                 .accessibilityHidden(true)
             }
         }
-        .onChange(of: items.map(\.id), initial: true) { _, ids in
-            if !ids.contains(where: { $0 == selection }) { selection = ids.first }
+        .onChange(of: items.map(\.id), initial: true) { previous, ids in
+            if selection == nil || selection == previous.first || !ids.contains(where: { $0 == selection }) {
+                selection = ids.first
+            }
         }
         .task(id: items.map(\.id)) {
             // 提前取好另外几张大图，左右滑动时不再先露出占位。像素宽度要和 MediaArtwork 的取法一致。
@@ -450,8 +457,11 @@ private struct HomeHeroCarousel: View {
     }
 
     private func metadata(for item: MediaItem) -> some View {
-        Text([item.genres.first, item.productionYear.map { String($0) }, item.catalogDuration,
-              item.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
+        let ticks = model.userData.positionTicks(for: item, account: account) ?? 0
+        let progress = ticks > 0 && !model.userData.value(.watched, item: item, account: account)
+            ? "看到 \(arcTime(Double(ticks) / 10_000_000))" : nil
+        return Text([progress, item.genres.first, item.productionYear.map { String($0) }, item.catalogDuration,
+                     item.catalogRating.map { "★ \($0)" }].compactMap { $0 }.joined(separator: " · "))
             .font(.footnote.monospacedDigit()).foregroundStyle(ArcTheme.textSecondary).lineLimit(1)
     }
 
@@ -650,10 +660,10 @@ struct LibrariesView: View {
         }
         issue = nil
         do {
-            let entries = try await model.client.libraries(for: account)
+            let entries = try await model.catalogCache.refreshLibraries(for: account, client: model.client)
             guard !Task.isCancelled, model.isCurrent(account) else { return }
             libraries = entries
-            model.catalogCache.storeShelf(entries, .libraries, for: account.profile)
+
         } catch is CancellationError {
             return
         } catch {

@@ -125,7 +125,6 @@ struct PlayerGestureOverlay: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             if config.locked { return gestureRecognizer is UITapGestureRecognizer && (gestureRecognizer as? UITapGestureRecognizer)?.numberOfTapsRequired == 1 }
-            if gestureRecognizer is UIPinchGestureRecognizer { return config.isVR }
             if let recognizer = gestureRecognizer as? UILongPressGestureRecognizer, let view = recognizer.view {
                 let fraction = recognizer.location(in: view).x / max(view.bounds.width, 1)
                 return fraction > 0.15 && fraction < 0.85
@@ -144,7 +143,13 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         }
 
         @objc private func didPinch(_ gesture: UIPinchGestureRecognizer) {
-            guard !config.locked, config.isVR else { return }
+            guard !config.locked else { return }
+            if !config.isVR {
+                if gesture.state == .ended, gesture.scale > 1.12 || gesture.scale < 0.88 {
+                    config.actions.pinch(gesture.scale)
+                }
+                return
+            }
             if gesture.state == .began { stopInertia() }
             if gesture.state == .changed, gesture.scale.isFinite, gesture.scale > 0 {
                 config.actions.pinch(gesture.scale)
@@ -222,7 +227,6 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             case .scrub: config.actions.scrub(Double(translation.x / max(view.bounds.width, 1)))
             case .brightness:
                 panValue = min(max(panValue - Float(translation.y / max(view.bounds.height, 1)), 0), 1)
-                view.window?.windowScene?.screen.brightness = CGFloat(panValue)
                 config.actions.adjustment(.brightness(panValue))
             case .volume:
                 panValue = min(max(panValue - Float(translation.y / max(view.bounds.height, 1)), 0), 1)

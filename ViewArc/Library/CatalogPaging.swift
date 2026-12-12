@@ -103,19 +103,36 @@ extension MediaItem {
     }
 }
 
-func sortedMedia(_ entries: [MediaItem], by sort: MediaSort) -> [MediaItem] {
-    guard sort != .serverDefault, sort != .random else { return entries }
+/// 每次查询单独维护集合，分页时无需重新遍历全部已加载条目。
+@MainActor
+final class CatalogPageIDs {
+    private var ids = Set<String>()
+    func insert(_ id: String) -> Bool { ids.insert(id).inserted }
+    func reset(to items: [MediaItem] = []) { ids = Set(items.map(\.id)) }
+}
+
+func appendMedia(_ page: [MediaItem], to items: inout [MediaItem], by sort: MediaSort) {
+    guard !page.isEmpty else { return }
+    if sort == .serverDefault || sort == .random {
+        items.append(contentsOf: page)
+    } else {
+        items = sortedMedia(page, by: sort, after: items)
+    }
+}
+
+func sortedMedia(_ entries: [MediaItem], by sort: MediaSort, after existing: [MediaItem] = []) -> [MediaItem] {
+    guard sort != .serverDefault, sort != .random else { return existing + entries }
     var lastPlayed: [String: Date] = [:]
     if sort == .datePlayedDescending {
         let precise = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
         let wholeSeconds = Date.ISO8601FormatStyle()
-        for item in entries {
+        for item in [existing, entries].joined() {
             if let raw = item.userData?.lastPlayedDate {
                 lastPlayed[item.id] = (try? precise.parse(raw)) ?? (try? wholeSeconds.parse(raw))
             }
         }
     }
-    return entries.sorted { lhs, rhs in
+    func earlier(_ lhs: MediaItem, _ rhs: MediaItem) -> Bool {
         switch sort {
         case .releaseDateAscending, .releaseDateDescending:
             let left = lhs.premiereDate ?? ""
@@ -147,4 +164,16 @@ func sortedMedia(_ entries: [MediaItem], by sort: MediaSort) -> [MediaItem] {
         if comparison == .orderedSame { return lhs.id < rhs.id }
         return sort == .nameDescending ? comparison == .orderedDescending : comparison == .orderedAscending
     }
+    let page = entries.sorted(by: earlier)
+    guard !existing.isEmpty else { return page }
+    var merged: [MediaItem] = []
+    merged.reserveCapacity(existing.count + page.count)
+    var i = 0, j = 0
+    while i < existing.count && j < page.count {
+        if earlier(page[j], existing[i]) { merged.append(page[j]); j += 1 }
+        else { merged.append(existing[i]); i += 1 }
+    }
+    merged.append(contentsOf: existing[i...])
+    merged.append(contentsOf: page[j...])
+    return merged
 }

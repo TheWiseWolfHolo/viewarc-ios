@@ -237,12 +237,16 @@ actor ThumbnailDiskCache {
         var futureBytes = bytes - (previous ?? 0) + size
         var futureCount = entries.count + (key != nil && previous == nil ? 1 : 0)
         guard futureBytes > byteLimit || futureCount > Self.entryLimit else { return }
+        // 接近上限时一次多留少量空间，避免每写一张图都对完整目录排序。
+        let batch = key != nil && entries.count >= 512
+        let targetBytes = batch && futureBytes > byteLimit ? max(size, byteLimit - byteLimit / 32) : byteLimit
+        let targetCount = batch && futureCount > Self.entryLimit ? Self.entryLimit - 128 : Self.entryLimit
         for (candidate, entry) in entries.sorted(by: { $0.value.accessed < $1.value.accessed }) where candidate != key {
             if discard(candidate) {
                 futureBytes -= entry.bytes
                 futureCount -= 1
             }
-            if futureBytes <= byteLimit && futureCount <= Self.entryLimit { break }
+            if futureBytes <= targetBytes && futureCount <= targetCount { break }
         }
     }
 

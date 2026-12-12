@@ -81,7 +81,7 @@ struct SubtitlePreferences: Codable, Hashable, Sendable {
     var handheldPresentation: VRSubtitlePresentationMode { presentation == .world ? .world : .hud }
 
     func usesNativePresentation(codec: String?, headset: Bool) -> Bool {
-        !headset && handheldPresentation == .hud && Self.needsMPV(codec)
+        !headset && (Self.isBitmap(codec) || (handheldPresentation == .hud && Self.needsMPV(codec)))
     }
 
     func mpvOptions(reservedBottomFraction: Double) -> [(String, String)] {
@@ -100,10 +100,88 @@ struct SubtitlePreferences: Codable, Hashable, Sendable {
 @MainActor
 @Observable
 final class SubtitleController {
-    var preferences = SubtitlePreferences.load() { didSet { preferences.save() } }
+    private struct Timing: Codable {
+        var delay: Double
+        var encoding: SubtitleEncoding
+        var firstPoint: Double?
+        var scale: Double = 1
+    }
+
+    @ObservationIgnored private var timingKey: String?
+    @ObservationIgnored private var applyingTiming = false
+    private var firstPoint: Double?
+    private(set) var timeScale: Double = 1
+    var preferences = SubtitlePreferences.load() {
+        didSet {
+            guard !applyingTiming else { return }
+            if preferences.delaySeconds != oldValue.delaySeconds || preferences.encoding != oldValue.encoding {
+                if preferences.delaySeconds != oldValue.delaySeconds { firstPoint = nil }
+                saveTiming()
+            }
+            var shared = preferences
+            let defaults = SubtitlePreferences.load()
+            shared.delaySeconds = defaults.delaySeconds
+            shared.encoding = defaults.encoding
+            if shared != defaults { shared.save() }
+        }
+    }
+
+    func selectTiming(media: String?, track: String?) {
+        let key = media.map { "viewarc.subtitle.timing." + ThumbnailCacheKey.digest([$0, track ?? "default"]) }
+        guard key != timingKey else { return }
+        timingKey = key
+        let data = key.flatMap { UserDefaults.standard.data(forKey: $0) }
+        let value = data.flatMap { try? JSONDecoder().decode(Timing.self, from: $0) }
+        let defaults = SubtitlePreferences.load()
+        applyingTiming = true
+        defer { applyingTiming = false }
+        preferences.delaySeconds = value?.delay ?? defaults.delaySeconds
+        preferences.encoding = value?.encoding ?? defaults.encoding
+        firstPoint = value?.firstPoint
+        let scale = value?.scale ?? 1
+        timeScale = (0.9...1.1).contains(scale) ? scale : 1
+    }
+
+    private func saveTiming() {
+        guard let timingKey else { return }
+        let value = Timing(delay: preferences.delaySeconds, encoding: preferences.encoding,
+                           firstPoint: firstPoint, scale: timeScale)
+        if let data = try? JSONEncoder().encode(value) { UserDefaults.standard.set(data, forKey: timingKey) }
+    }
+
+    func resetTiming() {
+        if let timingKey { UserDefaults.standard.removeObject(forKey: timingKey) }
+        applyingTiming = true
+        firstPoint = nil
+        timeScale = 1
+        preferences.delaySeconds = SubtitlePreferences.load().delaySeconds
+        applyingTiming = false
+        saveTiming()
+    }
+
+    var hasAlignmentPoint: Bool { firstPoint != nil }
+
+    func align(cue: Double, to time: Double, second: Bool) -> Bool {
+        guard document != nil, cue.isFinite, time.isFinite, time >= 0 else { return false }
+        var factor = 1.0
+        if second {
+            guard let firstPoint, abs(cue - firstPoint) >= 30 else { return false }
+            factor = (time - (firstPoint + preferences.delaySeconds)) / (cue - firstPoint)
+            guard (0.9...1.1).contains(factor) else { return false }
+        }
+        let delay = time - cue * factor
+        guard abs(delay) <= 10 else { return false }
+        applyingTiming = true
+        preferences.delaySeconds = delay
+        timeScale = factor
+        firstPoint = second ? nil : cue
+        applyingTiming = false
+        saveTiming()
+        return true
+    }
     private(set) var hasSidecar = false
     private(set) var currentCueIsItalic = false
-    @ObservationIgnored private var document: SidecarSubtitleDocument?
+    private(set) var document: SidecarSubtitleDocument?
     @ObservationIgnored private var documentSource: (url: URL, codec: String?, encoding: SubtitleEncoding)?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var nativeGeneration = 0
@@ -120,6 +198,10 @@ final class SubtitleController {
         let loaded = try await SidecarSubtitleStore.load(url, codec: codec, encoding: encoding)
         try Task.checkCancellation()
         guard current == generation else { throw CancellationError() }
+        use(loaded, url: url, codec: codec, encoding: encoding)
+    }
+
+    func use(_ loaded: SidecarSubtitleDocument, url: URL, codec: String?, encoding: SubtitleEncoding) {
         document = loaded
         documentSource = (url, codec, encoding)
         hasSidecar = true
@@ -158,7 +240,7 @@ final class SubtitleController {
 
     func text(at position: Double, engineText: String) -> String {
         guard let document else { return engineText }
-        let cues = document.activeCues(at: position, delay: preferences.delaySeconds)
+        let cues = document.activeCues(at: (position - preferences.delaySeconds) / timeScale)
         currentCueIsItalic = cues.contains(where: \.italic)
         return cues.map(\.text).joined(separator: "\n")
     }
@@ -172,7 +254,10 @@ final class SubtitleController {
 
     nonisolated static func preferredIndex(language: String, streams: [MediaStreamInfo]) -> Int? {
         guard let code = languageCode(language) else { return nil }
-        let matches = streams.filter { $0.language.flatMap(languageCode) == code }
+        let canonical = language.lowercased().replacingOccurrences(of: "_", with: "-")
+        let candidates = streams.filter { $0.language.flatMap(languageCode) == code }
+        let exact = candidates.filter { $0.language?.lowercased().replacingOccurrences(of: "_", with: "-") == canonical }
+        let matches = exact.isEmpty ? candidates : exact
         return (matches.first(where: \.isDefault) ?? matches.first)?.index
     }
 

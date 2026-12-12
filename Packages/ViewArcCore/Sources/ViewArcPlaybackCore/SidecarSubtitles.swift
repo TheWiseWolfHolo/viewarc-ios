@@ -79,6 +79,7 @@ public struct SidecarSubtitleDocument: Sendable {
     public enum InvalidSubtitle: Error, Equatable { case encoding, format, empty, sizeLimit }
     public static let maximumBytes = 8 * 1024 * 1024
     public let cues: [SidecarSubtitleCue]
+    public let contentID: String
     private static let italicMarker = try! NSRegularExpression(pattern: #"(?i)<i>|\\i1"#)
     private static let markup = try! NSRegularExpression(pattern: #"\{[^}]*\}|<[^>]*>"#)
     private let latestEnds: [Double]
@@ -94,6 +95,7 @@ public struct SidecarSubtitleDocument: Sendable {
         }
         guard !cues.isEmpty else { throw InvalidSubtitle.empty }
         self.cues = cues
+        contentID = AITranslationTimelineKey.diskIdentifier(text)
         var maximum: Double = 0
         latestEnds = cues.map { cue in
             maximum = max(maximum, cue.end)

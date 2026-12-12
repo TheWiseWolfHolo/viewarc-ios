@@ -56,8 +56,13 @@ final class AITranslationPlayback {
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var reader: Task<Void, Never>?
     @ObservationIgnored private var cleanup: Task<Void, Never>?
-    @ObservationIgnored private var timelineKey: AITranslationTimelineKey?
-    @ObservationIgnored private var timeline: [AITranslationCue] = []
+    private(set) var timelineKey: AITranslationTimelineKey?
+    var networkDescription: String {
+        if !enabled || status == .unconfigured || status == .unavailable || status == .degraded { return "联网翻译未运行" }
+        if requestsDubbing { return "实时配音会发送音频，包括已有译文的片段" }
+        return "联网翻译已开启，仅补充未缓存的音频片段"
+    }
+    private(set) var timeline: [AITranslationCue] = []
     @ObservationIgnored private var draft: AITranslationCue?
     @ObservationIgnored private var preferences = AITranslationPreferences.load()
     @ObservationIgnored private var position = 0.0

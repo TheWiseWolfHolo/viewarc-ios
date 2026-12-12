@@ -9,6 +9,8 @@ public struct AITranslationTimelineKey: Codable, Hashable, Sendable {
     public let mediaSourceID: String
     public let audioStreamIndex: Int
     public let targetLanguage: String
+    // 音轨编号从零开始，-1 代表未指定音轨。外挂文本沿用字幕原始时间。
+    public static let sidecarTrack = -2
 
     public init(serverID: String, itemID: String, mediaSourceID: String, audioStreamIndex: Int, targetLanguage: String) {
         self.serverID = serverID
@@ -24,7 +26,7 @@ public struct AITranslationTimelineKey: Codable, Hashable, Sendable {
         return Self.diskIdentifier(grouped)
     }
 
-    fileprivate static func diskIdentifier(_ value: String) -> String {
+    static func diskIdentifier(_ value: String) -> String {
         let bytes = Data(value.utf8)
         #if canImport(CryptoKit)
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -67,11 +69,22 @@ public struct AITranslationTimelineSnapshot: Codable, Sendable {
 
     static let empty = AITranslationTimelineSnapshot(cues: [], coverage: [])
 
+    // coverage 已按开始时间排序、合并重叠区间。长片查缺口时直接跳到第一个可能相交的区间。
+    private func firstEndingAfter(_ time: Double) -> Int {
+        var lower = 0, upper = coverage.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if coverage[middle].end <= time { lower = middle + 1 }
+            else { upper = middle }
+        }
+        return lower
+    }
+
     func uncovered(_ requested: AITranslationTimeRange) -> [AITranslationTimeRange] {
         guard requested.isValid else { return [] }
         var output: [AITranslationTimeRange] = []
         var nextStart = requested.start
-        for cached in coverage {
+        for cached in coverage[firstEndingAfter(requested.start)...] {
             if cached.end <= nextStart { continue }
             if cached.start >= requested.end { break }
             if cached.start > nextStart + 0.00025 {
@@ -87,12 +100,24 @@ public struct AITranslationTimelineSnapshot: Codable, Sendable {
     }
 
     func contains(at time: Double) -> Bool {
-        coverage.contains { $0.start <= time && time < $0.end }
+        let index = firstEndingAfter(time)
+        return index < coverage.count && coverage[index].start <= time
     }
 
     func adding(_ cues: [AITranslationCue], coverage newRanges: [AITranslationTimeRange]) -> Self {
-        Self(cues: SubtitleCuePolisher.normalize(self.cues + cues),
-             coverage: AITranslationTimeRange.merge(coverage + newRanges), revision: revision)
+        let output: [AITranslationCue]
+        if cues.isEmpty { output = self.cues }
+        else if let last = self.cues.last, cues.allSatisfy({ $0.startTime >= last.endTime }) {
+            output = self.cues + SubtitleCuePolisher.normalize(cues)
+        } else { output = SubtitleCuePolisher.normalize(self.cues + cues) }
+        var ranges = coverage
+        if newRanges.count == 1, let next = newRanges.first, next.isValid,
+           let last = ranges.last, next.start >= last.start {
+            if next.start <= last.end + 0.00025 {
+                ranges[ranges.count - 1] = AITranslationTimeRange(start: last.start, end: max(last.end, next.end))
+            } else { ranges.append(next) }
+        } else { ranges = AITranslationTimeRange.merge(coverage + newRanges) }
+        return Self(cues: output, coverage: ranges, revision: revision)
     }
 }
 
@@ -152,19 +177,51 @@ public actor AITranslationTimelineStore {
         guard record.key == key else {
             throw Failure.invalidTimeline
         }
-        let snapshot = AITranslationTimelineSnapshot(cues: SubtitleCuePolisher.normalize(record.snapshot.cues),
-                                                     coverage: AITranslationTimeRange.merge(record.snapshot.coverage),
+        let cues: [AITranslationCue]
+        if key.audioStreamIndex == AITranslationTimelineKey.sidecarTrack {
+            cues = record.snapshot.cues.filter { $0.hasValidTime && !$0.translated.isEmpty }.sorted { $0.startTime < $1.startTime }
+        } else { cues = SubtitleCuePolisher.normalize(record.snapshot.cues) }
+        let snapshot = AITranslationTimelineSnapshot(cues: cues, coverage: AITranslationTimeRange.merge(record.snapshot.coverage),
                                                      revision: revision)
         remember(snapshot, for: key)
         return snapshot
     }
 
+    public func appendSubtitle(_ cue: AITranslationCue, for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
+        guard key.audioStreamIndex == AITranslationTimelineKey.sidecarTrack, cue.hasValidTime,
+              !cue.translated.isEmpty else { throw Failure.invalidTimeline }
+        let current = try load(for: key)
+        var lines = current.cues
+        if let last = lines.last, last.startTime >= cue.startTime {
+            guard let index = lines.firstIndex(where: { $0.startTime >= cue.startTime }),
+                  lines[index].startTime != cue.startTime else { return current }
+            lines.insert(cue, at: index)
+        } else { lines.append(cue) }
+        return try stage(.init(cues: lines, coverage: []), count: 1, for: key)
+    }
+
+    public func correct(_ cue: AITranslationCue, translation: String, for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
+        let previous = try load(for: key)
+        var cues = previous.cues
+        guard !translation.isEmpty, translation.utf8.count <= 8192, let index = cues.firstIndex(of: cue) else {
+            throw Failure.invalidTimeline
+        }
+        cues[index] = AITranslationCue(startTime: cue.startTime, endTime: cue.endTime, source: cue.source, translated: translation)
+        try replace(.init(cues: cues, coverage: previous.coverage), for: key)
+        return try load(for: key)
+    }
+
     func append(_ cues: [AITranslationCue], coverage: [AITranslationTimeRange],
                 for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
         let current = try load(for: key)
-        var next = current.adding(cues, coverage: coverage)
+        return try stage(current.adding(cues, coverage: coverage), count: max(1, cues.count), for: key)
+    }
+
+    private func stage(_ snapshot: AITranslationTimelineSnapshot, count: Int,
+                       for key: AITranslationTimelineKey) throws -> AITranslationTimelineSnapshot {
+        var next = snapshot
         next.revision = revision &+ 1
-        let appendCount = (pendingWrites[key]?.appendCount ?? 0) + max(1, cues.count)
+        let appendCount = (pendingWrites[key]?.appendCount ?? 0) + count
         pendingWrites[key, default: PendingWrite()].appendCount = appendCount
         revision = next.revision
         remember(next, for: key)
@@ -241,13 +298,21 @@ public actor AITranslationTimelineStore {
         for file in files where Self.isManaged(file) { try fileManager.removeItem(at: file) }
     }
 
-    public func exportSRT(for key: AITranslationTimelineKey, bilingual: Bool = false) throws -> URL {
+    public func exportSRT(for key: AITranslationTimelineKey, bilingual: Bool = false,
+                          timeScale: Double = 1, delay: Double = 0) throws -> URL {
+        guard (0.9...1.1).contains(timeScale), (-10...10).contains(delay) else { throw Failure.invalidTimeline }
         let snapshot = try load(for: key)
         guard !snapshot.cues.isEmpty else { throw Failure.noSubtitles }
         try flushPending(for: key)
-        let text = snapshot.cues.enumerated().map { index, cue in
-            "\(index + 1)\n\(Self.srtTime(cue.startTime)) --> \(Self.srtTime(cue.endTime))\n\(cue.displayText(bilingual: bilingual))\n"
+        var number = 0
+        let text = snapshot.cues.compactMap { cue -> String? in
+            let start = max(0, cue.startTime * timeScale + delay)
+            let end = cue.endTime * timeScale + delay
+            guard end > start else { return nil }
+            number += 1
+            return "\(number)\n\(Self.srtTime(start)) --> \(Self.srtTime(end))\n\(cue.displayText(bilingual: bilingual))\n"
         }.joined(separator: "\n")
+        guard !text.isEmpty else { throw Failure.noSubtitles }
         let filename = "ViewArc-\(key.diskIdentifier)-\(bilingual ? "bilingual" : "translation").srt"
         let file = exportDirectory.appendingPathComponent(filename)
         try write(Data(text.utf8), to: file)

@@ -5,7 +5,7 @@ enum CatalogSearchMatching {
     static let videoKinds = ["Movie", "Episode", "Video", "MusicVideo", "Trailer"]
     static let collectionKinds = ["Series", "BoxSet", "Playlist"]
     static let browseKinds = videoKinds + collectionKinds
-    static let vrIndexTags = ["VR", "VR180", "VR360", "VR全景"]
+    static let vrIndexTags = ["VR", "VR180", "VR360", "VR全景", "全景", "鱼眼", "魚眼", "Fisheye", "360°", "180°", "EAC", "Cubemap"]
 
     static func compact(_ value: String) -> String {
         String(value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
@@ -50,17 +50,17 @@ enum CatalogSearchMatching {
     }
 
     private static let vrPattern = try! NSRegularExpression(
-        pattern: #"(?<![A-Z0-9])VR(?:180|360)?(?![A-Z0-9])"#,
+        pattern: #"(?<![A-Z0-9])(?:VR(?:180|360)?|(?:dual[-_ ]?)?fisheye|equirectangular|cubemap|EAC|(?:180|360)°)(?![A-Z0-9])|全景(?!声|聲|音)|[鱼魚]眼"#,
         options: [.caseInsensitive]
     )
 
     static func isVR(_ item: MediaItem) -> Bool {
         if let packing = item.video3DFormat, !packing.isEmpty { return true }
-        let corpus = [item.name] + (item.tags ?? []) + item.genres
+        let sources = (item.mediaSources ?? []).flatMap { [$0.name, $0.fileName].compactMap { $0 } }
+        let corpus = [item.name] + (item.tags ?? []) + item.genres + sources
         return corpus.contains { value in
             let range = NSRange(value.startIndex..., in: value)
             return vrPattern.firstMatch(in: value, options: [], range: range) != nil
-                || value.localizedCaseInsensitiveContains("全景")
         }
     }
 

@@ -18,7 +18,7 @@ final class AppUpdater {
     /// 比当前安装版本新的发布。
     private(set) var available: AppRelease?
     private(set) var download = Download.idle
-    /// 启动检查发现新版本时置位，由根视图弹出。
+    /// 显式打开更新详情时使用，自动检查只更新角标。
     var announcement: AppRelease?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     /// 取消后马上重下时，丢掉上一次下载迟到的进度。
@@ -31,9 +31,7 @@ final class AppUpdater {
     func checkOnLaunch() async {
         guard UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true else { return }
         await refresh()
-        if let available, available.tag != UserDefaults.standard.string(forKey: Self.ignoredKey) {
-            announcement = available
-        }
+        if available?.tag == UserDefaults.standard.string(forKey: Self.ignoredKey) { available = nil }
     }
 
     func refresh() async {
@@ -44,7 +42,7 @@ final class AppUpdater {
             let installed = AppVersion(marketing: Self.info("CFBundleShortVersionString"),
                                        build: Self.info("CFBundleVersion"))
             if let latest, let installed, latest.version > installed {
-                if available?.tag != latest.tag { cancelDownload() }
+                if available?.tag != latest.tag || available?.package != latest.package { cancelDownload() }
                 available = latest
                 check = .idle
             } else {
@@ -65,10 +63,11 @@ final class AppUpdater {
 
     func ignore(_ release: AppRelease) {
         UserDefaults.standard.set(release.tag, forKey: Self.ignoredKey)
+        if available?.tag == release.tag { available = nil }
     }
 
     func startDownload(_ release: AppRelease) {
-        guard downloadTask == nil, let package = release.package else { return }
+        guard downloadTask == nil, let package = release.verifiablePackage else { return }
         download = .running(0)
         downloadAttempt += 1
         let attempt = downloadAttempt
@@ -89,6 +88,7 @@ final class AppUpdater {
     }
 
     func cancelDownload() {
+        downloadAttempt += 1
         downloadTask?.cancel()
         downloadTask = nil
         download = .idle
@@ -140,9 +140,11 @@ private enum UpdatePackage {
         if files.fileExists(atPath: destination.path), (try? verify(destination, matches: package)) != nil {
             return destination
         }
-        try? files.removeItem(at: folder)
+        try Task.checkCancellation()
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
-
+        // 每次下载单独暂存。取消、重下或校验失败只清理本次文件。
+        let staging = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("partial")
+        defer { try? files.removeItem(at: staging) }
         let holder = TaskHolder()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -157,8 +159,7 @@ private enum UpdatePackage {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    try? files.removeItem(at: destination)
-                    continuation.resume(with: Result { try files.moveItem(at: location, to: destination) })
+                    continuation.resume(with: Result { try files.moveItem(at: location, to: staging) })
                 }
                 holder.observation = task.progress.observe(\.fractionCompleted) { value, _ in
                     let fraction = value.fractionCompleted
@@ -170,11 +171,15 @@ private enum UpdatePackage {
             holder.cancel()
         }
 
-        do {
-            try verify(destination, matches: package)
-        } catch {
-            try? files.removeItem(at: destination)
-            throw error
+        try Task.checkCancellation()
+        try verify(staging, matches: package)
+        try await MainActor.run {
+            try Task.checkCancellation()
+            if files.fileExists(atPath: destination.path) {
+                _ = try files.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try files.moveItem(at: staging, to: destination)
+            }
         }
         return destination
     }
@@ -186,14 +191,12 @@ private enum UpdatePackage {
         var hash = SHA256()
         var bytes = 0
         while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try Task.checkCancellation()
             hash.update(data: chunk)
             bytes += chunk.count
         }
-        guard bytes == package.bytes else { throw damaged }
-        if let expected = package.sha256,
-           hash.finalize().map({ String(format: "%02x", $0) }).joined() != expected {
-            throw damaged
-        }
+        guard bytes == package.bytes, let expected = package.sha256,
+              hash.finalize().map({ String(format: "%02x", $0) }).joined() == expected else { throw damaged }
     }
 
     private final class TaskHolder: @unchecked Sendable {
@@ -296,7 +299,7 @@ struct UpdateSheet: View {
 
     @ViewBuilder private var actions: some View {
         VStack(spacing: 10) {
-            if let package = release.package {
+            if let package = release.verifiablePackage {
                 switch updater.download {
                 case .idle:
                     Button("下载更新（\(ByteCountFormatter.string(fromByteCount: Int64(package.bytes), countStyle: .file))）") {
@@ -321,6 +324,7 @@ struct UpdateSheet: View {
                         .buttonStyle(ArcPrimaryButtonStyle())
                 }
             } else {
+                Text("没有可校验的安装包，请查看发布页。").font(.footnote)
                 Button("打开发布页") { openURL(release.page) }
                     .buttonStyle(ArcPrimaryButtonStyle())
             }
