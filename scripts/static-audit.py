@@ -249,8 +249,6 @@ def check_ui_layout_invariants() -> None:
             lines = path.read_text(encoding="utf-8").splitlines()
             for idx, line in enumerate(lines, 1):
                 if "userInterfaceIdiom == .pad" in line:
-                    if path.name == "PlayerScreen.swift" and "portraitUpsideDown" in line:
-                        continue
                     fail("pad-idiom-ui", f"{path.relative_to(ROOT)}:{idx}: use horizontalSizeClass/ArcLayout instead of .pad idiom")
 
     for rel, struct_name in (

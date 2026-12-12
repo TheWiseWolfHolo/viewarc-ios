@@ -44,6 +44,14 @@ final class OrientationLockController {
         UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
     }
 
+    var availableModes: [PlaybackScreenOrientation] {
+        let supported = ordinaryOrientations
+        return PlaybackScreenOrientation.allCases.filter { mode in
+            guard let mask = mode.mask else { return true }
+            return supported.contains(mask)
+        }
+    }
+
     func supportedOrientations(for scene: UIWindowScene?) -> UIInterfaceOrientationMask {
         guard let scene else { return ordinaryOrientations }
         return requests.object(forKey: scene)?.mask ?? ordinaryOrientations
