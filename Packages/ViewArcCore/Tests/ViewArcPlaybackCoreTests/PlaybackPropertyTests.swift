@@ -230,6 +230,34 @@ final class PlaybackPropertyTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testPauseReportsWriteFailureAndRetainsUnsavedTranslation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = AITranslationTimelineStore(directory: directory)
+        let key = AITranslationTimelineKey(serverID: "server", itemID: "item", mediaSourceID: "source",
+                                           audioStreamIndex: 1, targetLanguage: "zh")
+        let session = AITranslationSessionCoordinator(store: store, key: key, engine: .rest(UnusedTranslationProvider()),
+                                                       options: .init(targetLanguage: "zh"))
+        let generation = await session.start()
+        let cue = AITranslationCue(startTime: 1, endTime: 2, source: "Hello", translated: "你好")
+        _ = try await store.append([cue], coverage: [], for: key)
+        let blocked = directory.appendingPathComponent("timeline-\(key.diskIdentifier).json")
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        await session.setPaused(true, revision: 1)
+        let pending = try await store.load(for: key)
+        XCTAssertEqual(pending.cues, [cue])
+        try FileManager.default.removeItem(at: blocked)
+        await session.stop()
+        var failed: [UInt64] = []
+        for await event in session.events {
+            if case .cacheWriteFailed = event.payload { failed.append(event.generation) }
+        }
+        XCTAssertEqual(failed, [generation])
+        let saved = try await AITranslationTimelineStore(directory: directory).load(for: key)
+        XCTAssertEqual(saved.cues, [cue])
+    }
+
     func testSidecarMarkupAndItalicsPreserveUnicodeCaptions() throws {
         var random = PlaybackPropertySeed(state: 0xfd24a0)
         for trial in 0..<140 {

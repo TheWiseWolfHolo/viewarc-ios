@@ -358,7 +358,7 @@ final class DirectMetalVRRenderer: NSObject, @unchecked Sendable {
         }
         command.present(drawable)
         command.addCompletedHandler { [weak self, frame, inFlight] command in
-            withExtendedLifetime(frame) { inFlight.signal() }
+            _ = withExtendedLifetime(frame) { inFlight.signal() }
             guard command.status == .error, let self else { return }
             self.state.withLockUnchecked { $0.needsRedraw = true }
             if !MetalApplicationActivity.isNotPermitted(command.error) {

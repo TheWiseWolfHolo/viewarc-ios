@@ -267,7 +267,7 @@ private struct AppRoot: View {
     }
 
     private var tabSelection: Binding<String> {
-        Binding(get: { selectedTab }, set: selectTab)
+        Binding(get: { selectedTab }, set: { selectTab($0) })
     }
 
     private func selectTab(_ tab: String) {

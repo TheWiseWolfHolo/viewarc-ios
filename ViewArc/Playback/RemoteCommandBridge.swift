@@ -130,18 +130,24 @@ final class PlayerPictureInPicture: NSObject, AVPictureInPictureControllerDelega
         else if isPossible { controller?.startPictureInPicture() }
     }
 
-    func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        if self.controller === controller { onActiveChanged?(true) }
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        notify(ObjectIdentifier(controller), active: true)
     }
 
-    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        if self.controller === controller { onActiveChanged?(false) }
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        notify(ObjectIdentifier(controller), active: false)
     }
 
-    func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: any Error) {
-        if self.controller === controller {
-            onActiveChanged?(false)
-            onFailure?()
+    nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                                failedToStartPictureInPictureWithError error: any Error) {
+        notify(ObjectIdentifier(controller), active: false, failed: true)
+    }
+
+    private nonisolated func notify(_ id: ObjectIdentifier, active: Bool, failed: Bool = false) {
+        Task { @MainActor [weak self] in
+            guard let self, let controller = self.controller, ObjectIdentifier(controller) == id else { return }
+            self.onActiveChanged?(active)
+            if failed { self.onFailure?() }
         }
     }
 }

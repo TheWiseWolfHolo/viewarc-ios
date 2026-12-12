@@ -19,8 +19,9 @@ struct NativePlaybackTracks {
     var canDisableSubtitle: Bool { subtitleGroup?.allowsEmptySelection ?? false }
 
     static func load(from item: AVPlayerItem, route: PlaybackRoute) async -> Self {
-        async let audible = try? item.asset.loadMediaSelectionGroup(for: .audible)
-        async let legible = try? item.asset.loadMediaSelectionGroup(for: .legible)
+        let asset = item.asset
+        async let audible = try? asset.loadMediaSelectionGroup(for: .audible)
+        async let legible = try? asset.loadMediaSelectionGroup(for: .legible)
         let (audioGroup, legibleGroup) = await (audible, legible)
         let subtitleGroup = route.subtitleDelivery == .burned ? nil : legibleGroup
         async let indexedAudio = makeOptions(for: audioGroup, serverTracks: route.source.audioStreams, subtitles: false)

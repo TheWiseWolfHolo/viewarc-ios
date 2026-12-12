@@ -24,7 +24,7 @@ final class AudioLifecycleController {
     private let observers = Observers()
     private(set) var isActive = false
 
-    func observe(_ handler: @escaping @MainActor (Event) -> Void) {
+    func observe(_ handler: @escaping @MainActor @Sendable (Event) -> Void) {
         observers.removeAll()
         let center = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()

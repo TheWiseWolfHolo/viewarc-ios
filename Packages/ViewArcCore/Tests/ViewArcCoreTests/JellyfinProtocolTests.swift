@@ -652,7 +652,7 @@ private final class FixtureRegistry: @unchecked Sendable {
     }
 }
 
-private final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
+private final class FixtureURLProtocol: URLProtocol {
     static let registry = FixtureRegistry()
 
     override class func canInit(with request: URLRequest) -> Bool {

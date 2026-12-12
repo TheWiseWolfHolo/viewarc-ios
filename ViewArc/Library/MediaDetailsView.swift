@@ -719,7 +719,7 @@ struct MediaDetailsView: View {
         } catch {}
     }
 
-    private func supplement(_ load: () async throws -> [MediaItem]) async -> [MediaItem] {
+    private func supplement(_ load: @MainActor () async throws -> [MediaItem]) async -> [MediaItem] {
         do { return try await load() }
         catch is CancellationError { return [] }
         catch { model.handle(error, account: account); return [] }

@@ -133,7 +133,7 @@ private enum UpdatePackage {
 
     /// 下载到缓存目录，按发布信息核对大小和 SHA-256。
     static func fetch(_ package: AppRelease.Package, tag: String,
-                      progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+                      progress: @escaping @MainActor @Sendable (Double) -> Void) async throws -> URL {
         let files = FileManager.default
         let folder = try directory()
         let destination = folder.appendingPathComponent("ViewArc-\(tag).ipa")
@@ -159,7 +159,7 @@ private enum UpdatePackage {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    continuation.resume(with: Result { try files.moveItem(at: location, to: staging) })
+                    continuation.resume(with: Result { try FileManager.default.moveItem(at: location, to: staging) })
                 }
                 holder.observation = task.progress.observe(\.fractionCompleted) { value, _ in
                     let fraction = value.fractionCompleted
@@ -175,6 +175,7 @@ private enum UpdatePackage {
         try verify(staging, matches: package)
         try await MainActor.run {
             try Task.checkCancellation()
+            let files = FileManager.default
             if files.fileExists(atPath: destination.path) {
                 _ = try files.replaceItemAt(destination, withItemAt: staging)
             } else {

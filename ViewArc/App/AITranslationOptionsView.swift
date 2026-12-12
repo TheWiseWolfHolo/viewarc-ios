@@ -56,7 +56,7 @@ struct AITranslationOptionsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: Binding(get: { playback.enabled }, set: setEnabled)) {
+            Toggle(isOn: Binding(get: { playback.enabled }, set: { setEnabled($0) })) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("启用翻译")
                     if let status {
@@ -69,17 +69,17 @@ struct AITranslationOptionsView: View {
             .disabled(!playback.enabled && configuration?.canEnable != true)
             if playback.enabled {
                 Text(playback.networkDescription).font(.footnote).foregroundStyle(.secondary)
-                ArcLabeledPicker("模式", selection: Binding(get: { playback.mode }, set: playback.selectMode)) {
+                ArcLabeledPicker("模式", selection: Binding(get: { playback.mode }, set: { playback.selectMode($0) })) {
                     ForEach(AITranslationPreferences.Mode.allCases.filter {
                         $0 == playback.mode || configuration?.availableModes.contains($0) == true
                     }) { Text($0.title).tag($0) }
                 }
-                Picker("显示", selection: Binding(get: { playback.bilingual }, set: playback.setBilingual)) {
+                Picker("显示", selection: Binding(get: { playback.bilingual }, set: { playback.setBilingual($0) })) {
                     Text("仅译文").tag(false)
                     Text("双语").tag(true)
                 }.pickerStyle(.segmented)
                 if playback.mode == .live {
-                    Toggle("同传配音", isOn: Binding(get: { playback.dubbing }, set: playback.setDubbing))
+                    Toggle("同传配音", isOn: Binding(get: { playback.dubbing }, set: { playback.setDubbing($0) }))
                     if playback.dubbing, playback.rate != 1 {
                         Text("恢复 1× 播放后继续配音。")
                             .font(.footnote).foregroundStyle(ArcTheme.textSecondary)

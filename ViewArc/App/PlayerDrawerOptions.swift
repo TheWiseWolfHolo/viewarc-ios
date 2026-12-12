@@ -82,7 +82,7 @@ struct PlayerProjectionOptions {
 
     @ViewBuilder private func menuChoices(_ choices: [Choice], title: String) -> some View {
         if choices.contains(selection) {
-            Picker(title, selection: Binding(get: { selection }, set: select)) {
+            Picker(title, selection: Binding(get: { selection }, set: { select($0) })) {
                 ForEach(choices, id: \.self) { Text(self.title($0)).tag($0) }
             }
             .pickerStyle(.inline)
@@ -192,7 +192,7 @@ struct PlayerPictureOptions: View {
                     .pickerStyle(.segmented).labelsHidden()
                 }
                 LabeledContent("立体布局") {
-                    Picker("立体布局", selection: Binding(get: { controller.vrSettings.stereo }, set: controller.selectStereo)) {
+                    Picker("立体布局", selection: Binding(get: { controller.vrSettings.stereo }, set: { controller.selectStereo($0) })) {
                         Text("单眼").tag(VRStereoLayout.mono)
                         Text("左右").tag(VRStereoLayout.sideBySide)
                         Text("上下").tag(VRStereoLayout.topBottom)
@@ -295,13 +295,13 @@ struct PlayerPictureOptions: View {
             Toggle("水平翻转", isOn: $controller.vrSettings.horizontalFlip)
             Toggle("垂直翻转", isOn: $controller.vrSettings.verticalFlip)
             if controller.vrSettings.stereo != .mono {
-                ArcLabeledPicker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: controller.selectPacking)) {
+                ArcLabeledPicker("编码布局", selection: Binding(get: { controller.vrSettings.packing }, set: { controller.selectPacking($0) })) {
                     ForEach(StereoPacking.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 ArcLabeledPicker("眼位", selection: $controller.vrSettings.eye) {
                     ForEach(VREye.allCases) { Text($0.title).tag($0) }
                 }
-                Toggle("互换左右眼", isOn: Binding(get: { controller.vrSettings.eyeSwap }, set: controller.selectEyeSwap))
+                Toggle("互换左右眼", isOn: Binding(get: { controller.vrSettings.eyeSwap }, set: { controller.selectEyeSwap($0) }))
             }
         }
         .padding(.top, 8)
@@ -313,7 +313,7 @@ struct PlayerTrackOptions {
     let controller: PlaybackController
 
     var subtitles: some View {
-        Picker("字幕", selection: Binding(get: { controller.selectedSubtitleID }, set: controller.selectSubtitle)) {
+        Picker("字幕", selection: Binding(get: { controller.selectedSubtitleID }, set: { controller.selectSubtitle($0) })) {
             Text("关闭").tag(nil as String?)
                 .disabled(controller.selectedSubtitleID != nil && !controller.canDisableSubtitle)
             ForEach(controller.subtitleOptions) { Text($0.title).tag(Optional($0.id)) }
@@ -392,7 +392,7 @@ struct PlayerPlaybackOptions: View {
             if controller.audioOptions.count > 1 || controller.supportsAudioAdjustments { audio }
             if presentation.mediaSources.count > 1 {
                 ArcDrawerGroup(title: "片源") {
-                    ArcLabeledPicker("片源版本", selection: Binding(get: { presentation.input.route.source.id }, set: switchVersion)) {
+                    ArcLabeledPicker("片源版本", selection: Binding(get: { presentation.input.route.source.id }, set: { switchVersion($0) })) {
                         ForEach(presentation.mediaSources) { source in
                             Text(PlaybackLaunchCoordinator.versionTitle(source, for: presentation.item)).tag(source.id)
                         }

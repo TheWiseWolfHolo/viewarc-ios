@@ -678,7 +678,7 @@ struct PlayerScreen: View {
 
     private var screenOrientationMenu: some View {
         Menu {
-            Picker("屏幕方向", selection: Binding(get: { screenOrientation }, set: selectScreenOrientation)) {
+            Picker("屏幕方向", selection: Binding(get: { screenOrientation }, set: { selectScreenOrientation($0) })) {
                 ForEach(PlaybackScreenOrientation.allCases) { option in
                     if option != .portraitUpsideDown || UIDevice.current.userInterfaceIdiom == .pad {
                         Text(option.title).tag(option)
@@ -915,7 +915,7 @@ struct PlayerScreen: View {
             if !enabled, translationConfiguration?.canEnable != true {
                 Text(translationConfiguration == nil ? "正在读取接口配置" : "未配置接口")
             }
-            Picker("AI 翻译", selection: Binding(get: { playback.enabled }, set: setTranslationEnabled)) {
+            Picker("AI 翻译", selection: Binding(get: { playback.enabled }, set: { setTranslationEnabled($0) })) {
                 Text("关闭翻译").tag(false)
                 Text("启用翻译").tag(true)
             }

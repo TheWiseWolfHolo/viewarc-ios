@@ -6,7 +6,7 @@ import QuartzCore
 import simd
 
 @MainActor
-final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
+final class PanoramaRenderer: NSObject, MTKViewDelegate {
     private struct Plane {
         let metalReference: CVMetalTexture
         let texture: MTLTexture
@@ -237,7 +237,7 @@ final class PanoramaRenderer: NSObject, @preconcurrency MTKViewDelegate {
         }
         command.present(drawable)
         command.addCompletedHandler { [weak self, frame, inFlight] command in
-            withExtendedLifetime(frame) { inFlight.signal() }
+            _ = withExtendedLifetime(frame) { inFlight.signal() }
             guard command.status == .error else { return }
             let notPermitted = MetalApplicationActivity.isNotPermitted(command.error)
             Task { @MainActor in

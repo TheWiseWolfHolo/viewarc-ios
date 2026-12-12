@@ -1321,7 +1321,7 @@ final class PlaybackController {
         return seekID == id && isAwaitingSeek ? id : nil
     }
 
-    private func seekInternal(to seconds: Double, precise: Bool = false, requestID: UUID? = nil, then: @escaping @MainActor () -> Void) {
+    private func seekInternal(to seconds: Double, precise: Bool = false, requestID: UUID? = nil, then: @escaping @MainActor @Sendable () -> Void) {
         guard seconds.isFinite else { return }
         let target = duration > 0 ? min(duration, max(0, seconds)) : max(0, seconds)
         if let directMetalPlayback {
@@ -1976,8 +1976,9 @@ final class PlaybackController {
         colorProbeTask?.cancel()
         colorProbeTask = Task { [weak self, weak item] in
             guard let item else { return }
-            async let knownVideo = try? item.asset.loadTracks(withMediaType: .video)
-            async let knownHDR = try? item.asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
+            let asset = item.asset
+            async let knownVideo = try? asset.loadTracks(withMediaType: .video)
+            async let knownHDR = try? asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
             let (video, hdr) = await (knownVideo, knownHDR)
             guard let self, !Task.isCancelled, generation == self.transportGeneration else { return }
             self.videoTrackCount = video?.count

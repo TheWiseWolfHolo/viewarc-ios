@@ -30,6 +30,7 @@ public struct AITranslationSessionEvent: Sendable {
         case draft(AITranslationCue?)
         case audio(pcm: Data, startTime: Double)
         case audioInterrupted
+        case cacheWriteFailed
     }
 
     public let generation: UInt64
@@ -125,13 +126,15 @@ public actor AITranslationSessionCoordinator {
         return current
     }
 
-    public func setPaused(_ paused: Bool, revision: UInt64) {
+    public func setPaused(_ paused: Bool, revision: UInt64) async {
         guard !stopped, revision >= pauseRevision else { return }
         pauseRevision = revision
         guard self.paused != paused else { return }
         self.paused = paused
         if paused {
-            Task { [store, key] in try await store.flush(for: key) }
+            let current = generation
+            do { try await store.flush(for: key) }
+            catch { if isCurrent(current) { emit(.cacheWriteFailed) } }
             return
         }
         guard started, status != .failed, status != .degraded else { return }
@@ -449,6 +452,8 @@ public actor AITranslationSessionCoordinator {
         do {
             saved = try await store.append(cues, coverage: coverage, for: key)
         } catch {
+            guard isCurrent(generation) else { return }
+            emit(.cacheWriteFailed)
             saved = (try? await store.load(for: key)) ?? snapshot.adding(cues, coverage: coverage)
         }
         guard isCurrent(generation), saved.revision >= snapshot.revision else { return }

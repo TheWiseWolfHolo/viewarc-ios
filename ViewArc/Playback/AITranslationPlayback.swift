@@ -148,12 +148,7 @@ final class AITranslationPlayback {
         if playing { lastPlayingPosition = self.position }
         let wasRequestingDubbing = requestsDubbing
         self.playing = playing
-        if changed {
-            pauseRevision &+= 1
-            if !playing, let timelineKey {
-                Task { try? await AITranslationStorage.store.flush(for: timelineKey) }
-            }
-        }
+        if changed { pauseRevision &+= 1 }
         if self.rate != rate { self.rate = rate }
         if requestsDubbing != wasRequestingDubbing, let input {
             start(input, at: self.position, preserveTimeline: true)
@@ -401,6 +396,8 @@ final class AITranslationPlayback {
             }
         case .audioInterrupted:
             stopDubbingOutput()
+        case .cacheWriteFailed:
+            if issue == nil { issue = "已译字幕暂时无法写入本机，请检查存储空间。播放和翻译可以继续。" }
         }
     }
 
@@ -511,14 +508,11 @@ final class AITranslationPlayback {
         stopExtractor()
         reader?.cancel()
         reader = nil
-        let session = session
-        let key = timelineKey
-        if session != nil || key != nil {
+        if let session {
             let prior = cleanup
             cleanup = Task {
                 await prior?.value
-                await session?.stop()
-                if let key { try? await AITranslationStorage.store.flush(for: key) }
+                await session.stop()
             }
         }
         self.session = nil

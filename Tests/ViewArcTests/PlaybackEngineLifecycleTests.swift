@@ -59,6 +59,8 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
         await next.flush()
         let events = await log.events
         XCTAssertEqual(events, [.started(0, -1), .stopped(9, -1), .started(1, -1)])
+        let progress = await log.progress
+        XCTAssertTrue(progress.isEmpty)
     }
 
     func testFlatNativeEngineEligibilityUsesActualFormatAndSubtitleNeeds() {
@@ -181,6 +183,31 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testLocalResumeSurvivesReopenAndRejectsLateStopAndReplacement() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeClip(to: url)
+        let video = try XCTUnwrap(LocalVideo(url: url, id: "file/" + url.lastPathComponent))
+        let first = try await LocalPlaybackLoader.load(video, url: url)
+        defer {
+            LocalPlaybackLoader.forget(video)
+            UserDefaults.standard.removeObject(forKey: "viewarc.local.identity." + video.fingerprint)
+            UserDefaults.standard.removeObject(forKey: "viewarc.local.original." + first.formatKey)
+        }
+        let tracks = PlaybackTrackSelection(audioStreamIndex: nil, subtitleStreamIndex: -1)
+        first.input.checkpoint?(.progress(seconds: 0.75, isPaused: true, tracks: tracks), true)
+        let next = try await LocalPlaybackLoader.load(video, url: url)
+        XCTAssertEqual(next.input.resumeSeconds, 0.75, accuracy: 0.001)
+        next.input.checkpoint?(.stopped(seconds: 1.2, tracks: tracks), true)
+        first.input.checkpoint?(.stopped(seconds: 0, tracks: tracks), true)
+        XCTAssertEqual(try XCTUnwrap(LocalPlaybackLoader.resumeSeconds(for: video)), 1.2, accuracy: 0.001)
+        try Data("replacement".utf8).write(to: url, options: .atomic)
+        let replacement = try XCTUnwrap(LocalVideo(url: URL(fileURLWithPath: url.path), id: video.id))
+        XCTAssertThrowsError(try video.verified(at: url))
+        XCTAssertNil(LocalPlaybackLoader.resumeSeconds(for: replacement))
+    }
+
+    @MainActor
     func testFinishedLocalPlaybackReplaysInPlace() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -293,13 +320,14 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
     }
 
     private actor ReportLog {
-        enum Event: Equatable { case started(Double, Int?), stopped(Double, Int?), progress(Double) }
+        enum Event: Equatable { case started(Double, Int?), stopped(Double, Int?) }
         private(set) var events: [Event] = []
+        private(set) var progress: [Double] = []
         func record(_ event: ViewArc.PlaybackEvent) {
             switch event {
             case let .started(seconds, _, tracks): events.append(.started(seconds, tracks.subtitleStreamIndex))
             case let .stopped(seconds, tracks, _, _): events.append(.stopped(seconds, tracks.subtitleStreamIndex))
-            case let .progress(seconds, _, _, _): events.append(.progress(seconds))
+            case let .progress(seconds, _, _, _): progress.append(seconds)
             }
         }
     }

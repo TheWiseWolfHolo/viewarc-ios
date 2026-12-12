@@ -1,4 +1,5 @@
 import QuartzCore
+import os
 import simd
 import SwiftUI
 import UIKit
@@ -97,7 +98,7 @@ struct MPVRefreshEstimator {
 final class MPVMetalLayer: CAMetalLayer {
     private let presentationLock = NSLock()
     private var onPresented: (@Sendable (CGSize) -> Void)?
-    private var applicationIsActive = false
+    private let applicationIsActive = OSAllocatedUnfairLock(initialState: false)
     private var viewportDrawableSize = CGSize.zero
     private var observers: [any NSObjectProtocol] = []
 
@@ -124,19 +125,19 @@ final class MPVMetalLayer: CAMetalLayer {
 
     @MainActor
     func observeApplicationState() {
-        setApplicationActive(UIApplication.shared.applicationState == .active)
+        let active = applicationIsActive
+        let initial = UIApplication.shared.applicationState == .active
+        active.withLock { $0 = initial }
         let center = NotificationCenter.default
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.setApplicationActive(false)
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                active.withLock { $0 = false }
             })
         }
-        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.setApplicationActive(true)
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            active.withLock { $0 = true }
         })
     }
-
-    private func setApplicationActive(_ active: Bool) { presentationLock.withLock { applicationIsActive = active } }
 
     deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -147,8 +148,8 @@ final class MPVMetalLayer: CAMetalLayer {
     }
 
     override func nextDrawable() -> (any CAMetalDrawable)? {
-        guard presentationLock.withLock({ applicationIsActive }), let drawable = super.nextDrawable(),
-              presentationLock.withLock({ applicationIsActive }) else { return nil }
+        guard applicationIsActive.withLock({ $0 }), let drawable = super.nextDrawable(),
+              applicationIsActive.withLock({ $0 }) else { return nil }
 #if !targetEnvironment(simulator)
         if presentationLock.withLock({ onPresented != nil }) {
             let size = CGSize(width: CGFloat(drawable.texture.width), height: CGFloat(drawable.texture.height))

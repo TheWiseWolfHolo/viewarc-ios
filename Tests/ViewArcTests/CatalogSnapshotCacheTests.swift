@@ -5,6 +5,26 @@ import ViewArcCore
 
 final class CatalogSnapshotCacheTests: XCTestCase {
     @MainActor
+    func testSavedDialogueMatchesBothLanguagesButOnlyInOwningAccount() async throws {
+        let library = DialogueLibrary.shared
+        let account = UUID().uuidString
+        let key = ThumbnailCacheKey.digest([account, "cut"])
+        let record = DialogueLibrary.Record(key: key, itemID: "movie", title: "Sample", lines: [
+            .init(time: 10.25, text: "晚安\nGood night"), .init(time: 12, text: "明天见\nSee you tomorrow")
+        ])
+        try await library.save(record, account: account)
+        let matching = try await library.search("NIGHT", account: account)
+        let translated = try await library.search("晚安", account: account)
+        let other = try await library.search("晚安", account: UUID().uuidString)
+        XCTAssertEqual(matching.hits.first?.line.time, 10.25)
+        XCTAssertEqual(translated.hits.first?.key, key)
+        XCTAssertTrue(other.hits.isEmpty)
+        try await library.forget(account: account)
+        let removed = try await library.search("", account: account)
+        XCTAssertTrue(removed.hits.isEmpty)
+    }
+
+    @MainActor
     func testSeriesListsAreScopedAndPlaybackInvalidatesOnlyProgressDependentSnapshots() throws {
         let server = try ServerAddress("https://jellyfin.example")
         let account = AccountProfile(server: server, serverName: "Test", userID: UUID().uuidString, username: "first")

@@ -54,13 +54,14 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
     }
 
     enum NetworkCode: Equatable, Sendable {
-        case posix(Int), dns(Int), tls(Int), other
+        case posix(Int), dns(Int), tls(Int), wifiAware, other
 
         init(_ error: NWError) {
             switch error {
             case let .posix(code): self = .posix(Int(code.rawValue))
             case let .dns(code): self = .dns(Int(code))
             case let .tls(code): self = .tls(Int(code))
+            case .wifiAware: self = .wifiAware
             @unknown default: self = .other
             }
         }
@@ -70,6 +71,7 @@ struct RelayPlaybackFailure: Equatable, Sendable, CustomStringConvertible {
             case let .posix(code): "POSIX \(code)"
             case let .dns(code): "DNS \(code)"
             case let .tls(code): "TLS \(code)"
+            case .wifiAware: "Wi-Fi Aware"
             case .other: "系统未分类"
             }
         }

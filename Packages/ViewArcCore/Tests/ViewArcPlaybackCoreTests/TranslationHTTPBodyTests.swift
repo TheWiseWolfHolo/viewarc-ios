@@ -40,7 +40,7 @@ final class TranslationHTTPBodyTests: XCTestCase {
     }
 }
 
-private final class ChunkedTranslationFixture: URLProtocol, @unchecked Sendable {
+private final class ChunkedTranslationFixture: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host() == "translation.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
