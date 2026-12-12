@@ -306,6 +306,31 @@ final class RoutesTests: XCTestCase {
         XCTAssertEqual(fields["MediaSourceId"] as? String, "mp4")
     }
 
+    func testTrackNumbersBelongToTheChosenSourceAndReportCanBeRestored() throws {
+        let client = JellyfinClient(transport: JellyfinTransport())
+        let account = try fixtureAccount()
+        let info = try info("""
+            {"Id":"first","SupportsDirectPlay":false},{"Id":"second","SupportsDirectPlay":true}
+            """)
+        let choices: [String: PlaybackTrackSelection] = [
+            "first": .init(audioStreamIndex: 5, subtitleStreamIndex: 3),
+            "second": .init(audioStreamIndex: 2, subtitleStreamIndex: -1)
+        ]
+        let route = try client.playbackRoute(for: account, itemID: "show", info: info, tracksBySource: choices)
+        XCTAssertEqual(route.source.id, "second")
+        XCTAssertEqual(route.audioStreamIndex, 2)
+        XCTAssertEqual(route.subtitleStreamIndex, -1)
+        let report = PlaybackReport(itemId: "show", route: route, positionTicks: 20_000_000, isPaused: true,
+                                    actualTracks: nil, failed: false, canSeek: false)
+        let data = try JSONEncoder().encode(report)
+        let restored = try JSONDecoder().decode(PlaybackReport.self, from: data)
+        XCTAssertEqual(restored.positionTicks, 20_000_000)
+        XCTAssertFalse(restored.canSeek)
+        XCTAssertEqual(restored.mediaSourceId, "second")
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("fixture-secret"))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("media.example"))
+    }
+
     func testRejectsUnexpectedSameServerEndpointAndDisabledCopy() throws {
         let client = JellyfinClient(transport: JellyfinTransport())
         let account = try fixtureAccount()
@@ -360,10 +385,10 @@ final class RoutesTests: XCTestCase {
     func testReleaseOrderingAndAssetValidation() throws {
         let repository = "Owner/app"
         let installed = try XCTUnwrap(AppVersion(marketing: "0.2.0", build: "12"))
-        func release(_ tag: String, asset: String) -> AppRelease? {
+        func release(_ tag: String, asset: String, digest: String = "AB") -> AppRelease? {
             AppRelease(githubJSON: Data("""
                 {"tag_name":"\(tag)","body":"notes","html_url":"https://github.com/Owner/app/releases/tag/\(tag)",
-                 "assets":[{"name":"app.ipa","browser_download_url":"\(asset)","size":10,"digest":"sha256:AB"}]}
+                 "assets":[{"name":"app.ipa","browser_download_url":"\(asset)","size":10,"digest":"sha256:\(digest)"}]}
                 """.utf8), repository: repository)
         }
         let own = "https://github.com/Owner/app/releases/download/v/app.ipa"
@@ -372,6 +397,10 @@ final class RoutesTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(release("v0.2-b13", asset: own)).version, installed)
         XCTAssertEqual(try XCTUnwrap(release("v0.2-b12", asset: own)).version, installed)
         XCTAssertEqual(release("v0.3.0-b14", asset: own)?.package?.sha256, "ab")
+        XCTAssertNil(release("v0.3.0-b14", asset: own)?.verifiablePackage)
+        XCTAssertNil(release("v0.3.0-b14", asset: own, digest: String(repeating: "g", count: 64))?.verifiablePackage)
+        let digest = String(repeating: "AB", count: 32)
+        XCTAssertEqual(release("v0.3.0-b14", asset: own, digest: digest)?.verifiablePackage?.sha256, digest.lowercased())
         XCTAssertNil(release("v0.3.0-b14", asset: "https://example.com/app.ipa")?.package)
         XCTAssertNil(release("v0.3.0-b14",
                              asset: "https://github.com/Owner/app/releases/../../other/releases/download/v/app.ipa")?.package)

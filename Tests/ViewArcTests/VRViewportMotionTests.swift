@@ -175,6 +175,30 @@ final class VRViewportMotionTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSpatialBookmarkRetainsViewAndCaptionAcrossRenderers() {
+        var settings = VRSettings()
+        settings.projection = .vr180
+        settings.motionEnabled = false
+        settings.tiltOffset = 15
+        let normal = VRStateController()
+        let direct = DirectVRViewport()
+        let owner = NSObject()
+        _ = normal.frame(settings: settings, interface: .portrait, owner: owner, resetGeneration: 0,
+                         targetTimestamp: 1, frameInterval: 1 / 60.0)
+        normal.rotate(yaw: 0.4, pitch: -0.12)
+        normal.pinch(scale: 1.4, settings: settings)
+        let before = normal.frame(settings: settings, interface: .portrait, owner: owner, resetGeneration: 0,
+                                  targetTimestamp: 2, frameInterval: 1 / 60.0)
+        normal.moveSubtitle()
+        let mark = normal.currentView(settings: settings)
+        direct.submit(.restore(mark))
+        let after = direct.frame(settings: settings, orientation: .portrait, targetTimestamp: 3, interval: 1 / 60.0)
+        XCTAssertFalse(VRViewportMotion.rotationChanged(before.rotation, after.rotation))
+        XCTAssertEqual(before.fieldOfView, after.fieldOfView, accuracy: 0.00001)
+        XCTAssertEqual(after.subtitleAnchorYaw, 0.4, accuracy: 0.00001)
+    }
+
     func testDragReversesAtYawLimitEvenWhenEventsShareAFrame() {
         var viewport = VRViewportMotion()
         viewport.rotate(yaw: 2, pitch: 0)

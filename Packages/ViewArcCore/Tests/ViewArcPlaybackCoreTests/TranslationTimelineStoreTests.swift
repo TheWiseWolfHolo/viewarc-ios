@@ -114,6 +114,44 @@ final class TranslationTimelineStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.coverage, [coverage])
     }
 
+    func testLookupPreservesGapsAndExclusiveEndsAfterOutOfOrderWrites() {
+        let snapshot = AITranslationTimelineSnapshot.empty
+            .adding([], coverage: [.init(start: 5, end: 7)])
+            .adding([], coverage: [.init(start: 7, end: 9)])
+            .adding([], coverage: [.init(start: 1, end: 3)])
+        XCTAssertTrue(snapshot.contains(at: 1))
+        XCTAssertFalse(snapshot.contains(at: 3))
+        XCTAssertTrue(snapshot.contains(at: 7))
+        XCTAssertFalse(snapshot.contains(at: 9))
+        XCTAssertEqual(snapshot.uncovered(.init(start: 2, end: 10)), [.init(start: 3, end: 5), .init(start: 9, end: 10)])
+    }
+
+    @MainActor
+    func testSubtitleCorrectionPreservesOverlapsAndExportsCalibratedTimes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = AITranslationTimelineStore(directory: directory)
+        let key = AITranslationTimelineKey(serverID: "server", itemID: "movie", mediaSourceID: "version",
+                                           audioStreamIndex: AITranslationTimelineKey.sidecarTrack, targetLanguage: "zh")
+        let a = AITranslationCue(startTime: 10, endTime: 13, source: "Hello", translated: "你好")
+        let b = AITranslationCue(startTime: 12, endTime: 14, source: "Goodbye", translated: "再见")
+        _ = try await store.appendSubtitle(b, for: key)
+        _ = try await store.appendSubtitle(a, for: key)
+        _ = try await store.correct(a, translation: "您好", for: key)
+        _ = try await store.appendSubtitle(a, for: key)
+        try await store.flush(for: key)
+        let reloaded = AITranslationTimelineStore(directory: directory)
+        let saved = try await reloaded.load(for: key)
+        XCTAssertEqual(saved.cues.map(\.startTime), [10, 12])
+        XCTAssertEqual(saved.cues.map(\.endTime), [13, 14])
+        XCTAssertEqual(saved.cues.map(\.translated), ["您好", "再见"])
+        let file = try await reloaded.exportSRT(for: key, bilingual: true, timeScale: 1.02, delay: 0.4)
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(text.contains("00:00:10,600 --> 00:00:13,660"))
+        XCTAssertTrue(text.contains("您好\nHello"))
+    }
+
     private func key(_ index: Int) -> AITranslationTimelineKey {
         AITranslationTimelineKey(serverID: "server", itemID: "item-\(index)", mediaSourceID: "movie",
                                  audioStreamIndex: 1, targetLanguage: "zh")

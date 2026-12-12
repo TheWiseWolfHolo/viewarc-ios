@@ -3,10 +3,64 @@ import AVFoundation
 import Foundation
 import SwiftUI
 import ViewArcCore
+import ViewArcPlaybackCore
 import XCTest
 @testable import ViewArc
 
 final class PlaybackEngineLifecycleTests: XCTestCase {
+    func testSimpleFillDoesNotNeedProjectionAndBitmapRemainsVisibleInWorldMode() {
+        var settings = VRSettings()
+        settings.flatFill = .fill
+        XCTAssertFalse(settings.requiresProjection)
+        XCTAssertTrue(settings.usesMetal)
+        settings.flatFill = .stretch
+        XCTAssertFalse(settings.requiresProjection)
+        settings.horizontalFlip = true
+        XCTAssertTrue(settings.requiresProjection)
+        var subtitles = SubtitlePreferences()
+        subtitles.presentation = .world
+        XCTAssertTrue(subtitles.usesNativePresentation(codec: "pgs", headset: false))
+        XCTAssertFalse(subtitles.usesNativePresentation(codec: "pgs", headset: true))
+    }
+
+    @MainActor
+    func testSidecarCalibrationRejectsNearbyPointAndRestoresPerTrack() throws {
+        let controller = SubtitleController()
+        let media = UUID().uuidString
+        let track = "first"
+        let storage = "viewarc.subtitle.timing." + ThumbnailCacheKey.digest([media, track])
+        defer { UserDefaults.standard.removeObject(forKey: storage) }
+        let document = try SidecarSubtitleDocument(data: Data("1\n00:00:10,000 --> 00:00:12,000\nHello\n".utf8), format: .srt)
+        controller.selectTiming(media: media, track: track)
+        controller.use(document, url: URL(fileURLWithPath: "/fixture.srt"), codec: "srt", encoding: .automatic)
+        XCTAssertTrue(controller.align(cue: 10, to: 11, second: false))
+        XCTAssertFalse(controller.align(cue: 20, to: 21, second: true))
+        XCTAssertTrue(controller.align(cue: 110, to: 113, second: true))
+        XCTAssertEqual(controller.timeScale, 1.02, accuracy: 0.00001)
+        XCTAssertEqual(controller.preferences.delaySeconds, 0.8, accuracy: 0.00001)
+        controller.selectTiming(media: media, track: "second")
+        XCTAssertEqual(controller.timeScale, 1)
+        controller.selectTiming(media: media, track: track)
+        XCTAssertEqual(controller.timeScale, 1.02, accuracy: 0.00001)
+        XCTAssertEqual(controller.text(at: 11.5, engineText: ""), "Hello")
+    }
+
+    @MainActor
+    func testSharedReportLaneDiscardsQueuedProgressAfterStop() async {
+        let log = ReportLog()
+        let lane = PlaybackReportLane()
+        let old = PlaybackReportQueue(lane: lane) { await log.record($0) }
+        let next = PlaybackReportQueue(lane: lane) { await log.record($0) }
+        let tracks = PlaybackTrackSelection(audioStreamIndex: 1, subtitleStreamIndex: -1)
+        old.send(.started(seconds: 0, isPaused: false, tracks: tracks))
+        old.send(.progress(seconds: 6, isPaused: false, tracks: tracks))
+        old.send(.stopped(seconds: 9, tracks: tracks))
+        next.send(.started(seconds: 1, isPaused: false, tracks: tracks))
+        await next.flush()
+        let events = await log.events
+        XCTAssertEqual(events, [.started(0, -1), .stopped(9, -1), .started(1, -1)])
+    }
+
     func testFlatNativeEngineEligibilityUsesActualFormatAndSubtitleNeeds() {
         func eligible(codec: String = "h264", tag: String? = nil, audio: String = "aac",
                       styledSubtitle: Bool = false, projection: Bool = false) -> Bool {
@@ -239,13 +293,13 @@ final class PlaybackEngineLifecycleTests: XCTestCase {
     }
 
     private actor ReportLog {
-        enum Event: Equatable { case started(Double, Int?), stopped(Double, Int?) }
+        enum Event: Equatable { case started(Double, Int?), stopped(Double, Int?), progress(Double) }
         private(set) var events: [Event] = []
         func record(_ event: ViewArc.PlaybackEvent) {
             switch event {
             case let .started(seconds, _, tracks): events.append(.started(seconds, tracks.subtitleStreamIndex))
             case let .stopped(seconds, tracks, _, _): events.append(.stopped(seconds, tracks.subtitleStreamIndex))
-            case .progress: break
+            case let .progress(seconds, _, _, _): events.append(.progress(seconds))
             }
         }
     }
