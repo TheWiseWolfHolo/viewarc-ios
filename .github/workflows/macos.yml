@@ -9,6 +9,10 @@ on:
       - LICENSE
   workflow_dispatch:
     inputs:
+      tests:
+        description: Run core and iPhone/iPad simulator tests
+        type: boolean
+        default: false
       release:
         description: Publish a GitHub Release with the unsigned IPA
         type: boolean
@@ -27,6 +31,7 @@ concurrency:
 
 jobs:
   portable-tests:
+    if: inputs.tests || inputs.release || github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Check out sources
@@ -52,7 +57,13 @@ jobs:
           path: build/SourcePackages
           key: viewarc-sourcepackages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ViewArc.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
       - name: Build and package the unsigned device IPA
-        run: bash scripts/package-unsigned-ipa.sh
+        env:
+          IPA_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          bash scripts/package-unsigned-ipa.sh
+          shasum -a 256 build/ViewArc-*-unsigned.ipa
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -60,9 +71,10 @@ jobs:
           path: build/ViewArc-*-unsigned.ipa
           if-no-files-found: error
       - name: Run Swift package tests and iOS simulator tests
-        run: bash scripts/check-macos.sh
+        if: inputs.tests || inputs.release || github.event_name == 'push'
+        run: bash scripts/check-macos.sh --both-families
       - name: Upload simulator results
-        if: always()
+        if: always() && (inputs.tests || inputs.release || github.event_name == 'push')
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ViewArc-simulator-results
