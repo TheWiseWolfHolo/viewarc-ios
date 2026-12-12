@@ -123,7 +123,6 @@ struct MediaDetailsView: View {
                     if item.isPlayable || source != nil {
                         playbackActions
                         secondaryActions
-                        if preparingPlayback || waitingForAutoplay { ProgressView("正在准备播放").font(.subheadline) }
                         if let compatibilityAttempt {
                             ViewThatFits(in: .horizontal) {
                                 HStack(spacing: 8) { compatibilityButtons(compatibilityAttempt) }
@@ -350,8 +349,16 @@ struct MediaDetailsView: View {
     private var playbackActions: some View {
         VStack(spacing: 10) {
             Button(action: startFromResume) {
-                Label(hasResume ? "继续观看" : "播放", systemImage: "play.fill")
-                    .lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal, 16)
+                if preparingPlayback || waitingForAutoplay {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).tint(ArcTheme.ctaForeground).accessibilityHidden(true)
+                        Text(preparingPlayback ? "正在准备播放" : "正在读取影片信息")
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                } else {
+                    Label(hasResume ? "继续观看" : "播放", systemImage: "play.fill")
+                        .lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal, 16)
+                }
             }
             .buttonStyle(ArcPrimaryButtonStyle())
             if hasResume, let ticks = resumeItem.runtimeTicks, ticks > 0 {

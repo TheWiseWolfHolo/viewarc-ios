@@ -114,11 +114,6 @@ struct PlayerScreen: View {
     private var flatNative: Bool {
         !controller.isExternalPlayback && !controller.hasDirectMetalPlayback && !controller.vrSettings.requiresProjection
     }
-    private var nativeWorldSubtitle: Bool {
-        !controller.isExternalPlayback && (controller.hasDirectMetalPlayback || controller.showsPanoramaSurface)
-            && controller.vrSettings.projection != .flat
-            && controller.vrSettings.display != .headset && controller.subtitles.preferences.presentation == .world
-    }
     private var showsControls: Bool { !reading && !options && !screenLocked && (controls || controller.status == .failed || voiceOver) }
     private var visibleControlsHeight: CGFloat { showsControls ? transportHeight : 0 }
 
@@ -133,15 +128,8 @@ struct PlayerScreen: View {
 
     private var stage: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-            PlaybackSurface(controller: controller, nativeLayer: { layer in
-                pictureInPicture.attach(flatNative ? layer : nil)
-            })
-                .ignoresSafeArea()
-                .accessibilityHidden(true)
-            if !nativeWorldSubtitle {
-                PlayerSubtitleHost(controller: controller, controlsVisible: showsControls, controlsHeight: transportHeight)
-            }
+            PlayerPicture(controller: controller, pictureInPicture: pictureInPicture, flatNative: flatNative,
+                          showsControls: showsControls, transportHeight: transportHeight)
             GeometryReader { proxy in
                 gestures(size: proxy.size)
             }
@@ -232,41 +220,32 @@ struct PlayerScreen: View {
             }
         }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { viewportHeight = $0 }
+        .modifier(PlayerKeyboard(focus: $keyboardControls, enabled: !voiceOver, handle: handleKey))
     }
 
-    private var keyboardStage: some View {
-        stage
-            .background(PlayerWindowReader { scene in
-                if let scene { windowScene = scene }
-            }.allowsHitTesting(false))
-            .focusable(!voiceOver)
-            .focused($keyboardControls)
-            .focusEffectDisabled()
-            .onKeyPress(.space, phases: .down) { _ in
-                guard !options, !reading, !voiceOver, !screenLocked else { return .ignored }
-                togglePlayback()
-                return .handled
-            }
-            .onKeyPress(.escape, phases: .down) { _ in
-                guard !screenLocked else { return .ignored }
-                if reading { reading = false; return .handled }
-                if options { closeDrawer(); return .handled }
-                dismiss()
-                return .handled
-            }
-            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
-                handleArrow(press.key, fast: press.modifiers.contains(.shift), rotate: press.modifiers.contains(.option))
-            }
-            .onKeyPress(keys: ["j", "l", "r", "c", "[", "]", "m"], phases: [.down]) { press in
-                handleShortcut(press.key)
-            }
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        switch press.key {
+        case .space:
+            guard !options, !reading, !voiceOver, !screenLocked else { return .ignored }
+            togglePlayback()
+            return .handled
+        case .escape:
+            guard !screenLocked else { return .ignored }
+            if reading { reading = false; return .handled }
+            if options { closeDrawer(); return .handled }
+            dismiss()
+            return .handled
+        case .leftArrow, .rightArrow, .upArrow, .downArrow:
+            return handleArrow(press.key, fast: press.modifiers.contains(.shift), rotate: press.modifiers.contains(.option))
+        default:
+            return handleShortcut(press.key)
+        }
     }
 
-    private var sessionStage: some View {
-        keyboardStage
-            .statusBarHidden((!controls || screenLocked) && !voiceOver)
-            .preferredColorScheme(.dark)
-            .persistentSystemOverlays(showsControls || options ? .automatic : .hidden)
+    // 首次全屏布局时，不能把所有事件都逐层挂在画面上。并列的观察视图各自构建，
+    // 切换横竖屏、显示对白或隐藏控件时，播放任务仍属于同一个会话。
+    private var sessionEvents: some View {
+        PlayerWindowReader { scene in if let scene { windowScene = scene } }
             .task(id: presentation.id) { await openCurrentPresentation() }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 controller.setScenePhase(phase)
@@ -277,6 +256,25 @@ struct PlayerScreen: View {
                     restoreBrightness()
                 } else { scheduleAutoAdvance() }
             }
+            .onChange(of: flatNative, initial: true) { _, flat in
+                controller.player.allowsExternalPlayback = flat && account != nil
+                if !flat { pictureInPicture.attach(nil) }
+            }
+            .onChange(of: windowScene) { previous, scene in
+                OrientationLockController.shared.finishPlayback(in: previous, restorePortrait: false)
+                if let scene, screenOrientation != .automatic {
+                    applyScreenOrientation(screenOrientation, in: scene)
+                } else if autoLandscape {
+                    OrientationLockController.shared.preferLandscape(in: scene)
+                }
+            }
+            .onChange(of: controller.isPlaying && scenePhase == .active && !controller.isPictureInPictureActive, initial: true) {
+                _, playing in keepScreenAwake(playing)
+            }
+    }
+
+    private var timelineEvents: some View {
+        PlayerPositionObserver(controller: controller, update: refreshActiveSegment(at:))
             .onChange(of: controller.advancingRate) { _, rate in
                 publishNowPlaying()
                 if rate > 0 { refreshActiveSegment(at: controller.position) }
@@ -299,59 +297,48 @@ struct PlayerScreen: View {
                 }
                 publishNowPlaying()
             }
-            .onChange(of: flatNative, initial: true) { _, flat in
-                controller.player.allowsExternalPlayback = flat && account != nil
-                if !flat { pictureInPicture.attach(nil) }
+            .onChange(of: controller.duration) { _, _ in publishNowPlaying() }
+            .onChange(of: controller.canSeek) { _, canSeek in
+                configureRemoteControls()
+                if canSeek { refreshActiveSegment(at: controller.position) }
+                else { clearScrubbing() }
             }
-            .onChange(of: windowScene) { previous, scene in
-                OrientationLockController.shared.finishPlayback(in: previous, restorePortrait: false)
-                if let scene, screenOrientation != .automatic {
-                    applyScreenOrientation(screenOrientation, in: scene)
-                } else if autoLandscape {
-                    OrientationLockController.shared.preferLandscape(in: scene)
-                }
-            }
+            .onChange(of: canRestoreMark) { _, ready in if ready { finishRecall() } }
     }
 
-    private var playbackUpdates: some View {
-        sessionStage
-            .background {
-                PlayerPositionObserver(controller: controller) { position in
-                    refreshActiveSegment(at: position)
-                }
-            }
-            .onChange(of: controller.duration) { _, _ in publishNowPlaying() }
+    private var queueEvents: some View {
+        Color.clear
             .onChange(of: queueItems) { _, items in upgradeQueue(with: items) }
             .onChange(of: seekStep) { _, _ in configureRemoteControls() }
             .onChange(of: options) { _, open in
                 if open { holdingView = false; cancelAutomaticTransition() }
                 else { scheduleAutoAdvance() }
             }
-            .onChange(of: controller.status) { _, _ in scheduleAutoAdvance() }
-            .onChange(of: controller.canSeek) { _, canSeek in
-                configureRemoteControls()
-                if canSeek { refreshActiveSegment(at: controller.position) }
-                else { clearScrubbing() }
-            }
-            .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
-            .background { DialogueObserver(controller: controller) }
-            .onChange(of: subtitleLayout, initial: true) { _, layout in
-                controller.setSubtitleLayout(height: Double(layout.height), bottomInset: Double(layout.obstruction))
+            .onChange(of: controller.status) { _, value in
+                if value == .failed { reading = false; pendingMark = nil }
+                if value != .ended { queue?.cancelAutoAdvance() }
+                scheduleAutoAdvance()
             }
             .task(id: presentation.id) { await loadSegments() }
             .task(id: previewRequest?.key) { await loadPreviewSheet(previewRequest?.key) }
             .task(id: previewRequest) { await cropPreview(previewRequest) }
+    }
+
+    private var subtitleEvents: some View {
+        DialogueObserver(controller: controller)
+            .onChange(of: controller.subtitles.preferences) { _, _ in controller.refreshSubtitleAppearance() }
+            .onChange(of: subtitleLayout, initial: true) { _, layout in
+                controller.setSubtitleLayout(height: Double(layout.height), bottomInset: Double(layout.obstruction))
+            }
             .task(id: controller.subtitles.preferences.encoding) { await controller.reloadSubtitleEncoding() }
     }
 
-    private var timedOverlays: some View {
-        playbackUpdates
-            .task(id: adjustmentRevision) { await hideAdjustment() }
-            .task(id: jumpFeedback) { await hideJumpFeedback() }
-            .task(id: undoSeek?.id) {
-                guard let point = undoSeek, !voiceOver else { return }
-                do { try await Task.sleep(for: .seconds(7)) } catch { return }
-                if undoSeek?.id == point.id { undoSeek = nil }
+    private var controlEvents: some View {
+        Color.clear
+            .onChange(of: reading) { _, value in
+                keyboardControls = !value && !voiceOver
+                if value { holdingView = false; cancelAutomaticTransition(); clearScrubbing() }
+                else { setControls(true); scheduleAutoAdvance() }
             }
             .onChange(of: holdingView) { _, value in
                 VRStateController.shared.holdView(value)
@@ -359,10 +346,34 @@ struct PlayerScreen: View {
             }
             .onChange(of: voiceOver) { _, enabled in keyboardControls = !enabled && !reading }
             .task(id: ControlsTimer(revision: controlsRevision, playing: controller.isPlaying)) { await hideControlsIfPlaying() }
+            .task(id: showUnlock) { await hideUnlock() }
+    }
+
+    private var noticeTimers: some View {
+        Color.clear
+            .task(id: adjustmentRevision) { await hideAdjustment() }
+            .task(id: jumpFeedback) { await hideJumpFeedback() }
+            .task(id: undoSeek?.id) {
+                guard let point = undoSeek, !voiceOver else { return }
+                do { try await Task.sleep(for: .seconds(7)) } catch { return }
+                if undoSeek?.id == point.id { undoSeek = nil }
+            }
             .task(id: controller.status == .ready ? presentation.id : nil) { await suggestPanorama() }
             .task(id: controller.status) { await updateBufferingOverlay() }
-            .task(id: showUnlock) { await hideUnlock() }
             .task(id: queueIssue) { await hideQueueIssue() }
+    }
+
+    private var projectionEvents: some View {
+        Color.clear
+            .task { if account != nil { translationConfiguration = await PlayerTranslationConfiguration.load() } }
+            .onChange(of: automaticProjectionTitle, initial: true) { _, title in
+                if let title { detectedProjectionTitle = title }
+            }
+            .onChange(of: controller.manualVRFormat) { _, format in
+                VRVideoFormatPreferences.save(format, for: presentation.formatKey)
+                controlsRevision += 1
+            }
+            .task(id: controller.vrSettings) { await saveViewSettings() }
     }
 
     private var canRestoreMark: Bool {
@@ -397,7 +408,7 @@ struct PlayerScreen: View {
             let beside = size.size.width >= 820 || (size.size.width > size.size.height && size.size.width >= 600)
             let layout = beside ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                timedOverlays.frame(maxWidth: .infinity, maxHeight: .infinity)
+                stage.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if reading {
                     readingPanel
                         .frame(width: beside ? min(440, max(300, size.size.width * 0.4)) : nil,
@@ -405,32 +416,13 @@ struct PlayerScreen: View {
                 }
             }
         }
-        .onChange(of: reading) { _, value in
-            keyboardControls = !value && !voiceOver
-            if value { holdingView = false; cancelAutomaticTransition(); clearScrubbing() }
-            else { setControls(true); scheduleAutoAdvance() }
-        }
-        .onChange(of: controller.status) { _, value in
-            if value == .failed { reading = false; pendingMark = nil }
-            if value != .ended { queue?.cancelAutoAdvance() }
-        }
-        .onChange(of: canRestoreMark) { _, ready in if ready { finishRecall() } }
-        .onChange(of: controller.isPlaying && scenePhase == .active && !controller.isPictureInPictureActive, initial: true) {
-            _, playing in keepScreenAwake(playing)
-        }
     }
 
     var body: some View {
         playerAndDialogue
-            .task { if account != nil { translationConfiguration = await PlayerTranslationConfiguration.load() } }
-            .onChange(of: automaticProjectionTitle, initial: true) { _, title in
-                if let title { detectedProjectionTitle = title }
-            }
-            .onChange(of: controller.manualVRFormat) { _, format in
-                VRVideoFormatPreferences.save(format, for: presentation.formatKey)
-                controlsRevision += 1
-            }
-            .task(id: controller.vrSettings) { await saveViewSettings() }
+            .statusBarHidden((!controls || screenLocked) && !voiceOver)
+            .preferredColorScheme(.dark)
+            .persistentSystemOverlays(showsControls || options ? .automatic : .hidden)
             .onDisappear(perform: closePlayback)
             .sheet(isPresented: $showingDiagnostics, onDismiss: {
                 keyboardControls = !voiceOver
@@ -450,6 +442,19 @@ struct PlayerScreen: View {
             } message: { _ in Text("不同剪辑的同一时间可能是不同场景。") }
             .alert("当前窗口无法旋转", isPresented: $showOrientationIssue) {
                 Button("好", role: .cancel) {}
+            }
+            .background {
+                ZStack {
+                    sessionEvents
+                    timelineEvents
+                    queueEvents
+                    subtitleEvents
+                    controlEvents
+                    noticeTimers
+                    projectionEvents
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
     }
 
@@ -1603,6 +1608,51 @@ struct PlayerScreen: View {
     private struct ControlsTimer: Equatable {
         let revision: Int
         let playing: Bool
+    }
+}
+
+@MainActor
+private struct PlayerKeyboard: ViewModifier {
+    let focus: FocusState<Bool>.Binding
+    let enabled: Bool
+    let handle: (KeyPress) -> KeyPress.Result
+
+    func body(content: Content) -> some View {
+        content
+            .focusable(enabled)
+            .focused(focus)
+            .focusEffectDisabled()
+            .onKeyPress(keys: [.space, .escape, "j", "l", "r", "c", "[", "]", "m"], phases: .down, action: handle)
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat], action: handle)
+    }
+}
+
+@MainActor
+private struct PlayerPicture: View {
+    let controller: PlaybackController
+    let pictureInPicture: PlayerPictureInPicture
+    let flatNative: Bool
+    let showsControls: Bool
+    let transportHeight: CGFloat
+
+    private var nativeWorldSubtitle: Bool {
+        !controller.isExternalPlayback && (controller.hasDirectMetalPlayback || controller.showsPanoramaSurface)
+            && controller.vrSettings.projection != .flat
+            && controller.vrSettings.display != .headset && controller.subtitles.preferences.presentation == .world
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            PlaybackSurface(controller: controller, nativeLayer: { layer in
+                pictureInPicture.attach(flatNative ? layer : nil)
+            })
+                .ignoresSafeArea()
+                .accessibilityHidden(true)
+            if !nativeWorldSubtitle {
+                PlayerSubtitleHost(controller: controller, controlsVisible: showsControls, controlsHeight: transportHeight)
+            }
+        }
     }
 }
 
