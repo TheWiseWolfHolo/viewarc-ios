@@ -25,6 +25,8 @@ final class ScreenshotTests: XCTestCase {
 
         let server = try ServerAddress(Self.server)
         let videos = try await writeSampleVideos()
+        let fixture = try XCTUnwrap(ProcessInfo.processInfo.environment["VIEWARC_DEMO_VIDEO"])
+        try Data(contentsOf: XCTUnwrap(videos.last)).write(to: URL(fileURLWithPath: fixture), options: .atomic)
         // 直接驱动测试宿主里正在运行的应用，页签和场景状态都按真实生命周期走。
         for _ in 0..<100 where ViewArcApp.debugModel == nil { try await pause(0.1) }
         let model = try XCTUnwrap(ViewArcApp.debugModel)
@@ -39,6 +41,17 @@ final class ScreenshotTests: XCTestCase {
         try await capture("02-home", settle: 6)
         // 与上一张对照，能分清海报只是加载得慢还是一直没出来。
         try await capture("02-home-later", settle: 8)
+
+        // 第一次展示播放器从 Jellyfin 详情页进入，让全屏弹层和首轮布局走正式路径。
+        let root = try XCTUnwrap(window?.rootViewController)
+        model.open(.play(item: try await item("v1")))
+        try await waitForPlayer(in: root)
+        try await capture("02-vr-player", settle: 2)
+        XCTAssertTrue(containsPlayer(root.presentedViewController?.viewIfLoaded))
+        root.dismiss(animated: false)
+        try await pause(1)
+        XCTAssertNil(root.presentedViewController)
+        XCTAssertNotNil(model.latestPlaybackDiagnostic)
 
         model.requestedTab = "libraries"
         try await capture("03-libraries", settle: 4)
@@ -78,7 +91,8 @@ final class ScreenshotTests: XCTestCase {
 
         if let url = videos.first, let video = await model.local.video(opening: url) {
             model.openedVideo = LocalPlayRequest(video: video)
-            try await capture("13-player", settle: 6)
+            try await waitForPlayer(in: root)
+            try await capture("13-player", settle: 2)
             model.openedVideo = nil
             try await pause(2)
         }
@@ -96,6 +110,22 @@ final class ScreenshotTests: XCTestCase {
         try await capture("16-local", settle: 4)
         window?.isHidden = true
         appWindow.makeKeyAndVisible()
+    }
+
+    private func containsPlayer(_ view: UIView?) -> Bool {
+        guard let view else { return false }
+        if view is PlayerWindowReader.SceneView, view.window != nil { return true }
+        return view.subviews.contains { containsPlayer($0) }
+    }
+
+    private func waitForPlayer(in root: UIViewController) async throws {
+        for _ in 0..<150 {
+            if containsPlayer(root.presentedViewController?.viewIfLoaded) { return }
+            try await pause(0.1)
+        }
+        throw NSError(domain: "ViewArcTests.Player", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "15 秒内未在全屏播放器里找到窗口视图。"
+        ])
     }
 
     private func scene() throws -> UIWindowScene {

@@ -6,9 +6,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p build/screenshots
 project=(-project ViewArc.xcodeproj -scheme ViewArc -clonedSourcePackagesDirPath "$PWD/build/SourcePackages")
 
-python3 scripts/demo-server.py 8096 > build/demo-server.log 2>&1 &
+sample_dir="$(mktemp -d "$PWD/build/.vr-sample.XXXXXX")"
+python3 scripts/demo-server.py 8096 "$sample_dir/vr.mp4" > build/demo-server.log 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null || true' EXIT
+trap 'kill "$server" 2>/dev/null || true; rm -f "$sample_dir/vr.mp4"; rmdir "$sample_dir"' EXIT
 
 xcodebuild "${project[@]}" -onlyUsePackageVersionsFromResolvedFile -resolvePackageDependencies
 destinations="$(xcrun simctl list devices available --json |
@@ -17,9 +18,11 @@ destinations="$(xcrun simctl list devices available --json |
 status=0
 while IFS=$'\t' read -r family simulator_id; do
     printf 'Rendering %s screenshots\n' "$family"
-    # 模拟器需要本地签名，钥匙串才能保存假账号。
+    # 保留 Debug 测试入口，按设备版优化 SwiftUI，避免调试用的隐式 AnyView 掩盖栈溢出。
     TEST_RUNNER_VIEWARC_SCREENSHOT_DIR="$PWD/build/screenshots" \
+    TEST_RUNNER_VIEWARC_DEMO_VIDEO="$sample_dir/vr.mp4" \
         xcodebuild "${project[@]}" -disableAutomaticPackageResolution -configuration Debug \
+        SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule SWIFT_ENABLE_OPAQUE_TYPE_ERASURE=NO \
         -destination "platform=iOS Simulator,id=$simulator_id" -derivedDataPath "$PWD/build/DerivedData" \
         -only-testing:ViewArcTests/ScreenshotTests -parallel-testing-enabled NO \
         -IDEBuildingContinueBuildingAfterErrors=YES CODE_SIGN_IDENTITY=- test \
