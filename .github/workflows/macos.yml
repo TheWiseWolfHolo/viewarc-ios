@@ -59,11 +59,7 @@ jobs:
       - name: Build and package the unsigned device IPA
         env:
           IPA_SOURCE_COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          bash scripts/package-unsigned-ipa.sh
-          shasum -a 256 build/ViewArc-*-unsigned.ipa
+        run: bash scripts/package-unsigned-ipa.sh
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

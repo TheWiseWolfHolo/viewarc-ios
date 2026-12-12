@@ -12,7 +12,9 @@
 bash scripts/package-unsigned-ipa.sh
 ```
 
-交付 IPA 时附上实际提交哈希和包内 `CFBundleVersion`。设备编译、签名、安装和人工验收分别记录。
+云端打包用独立、干净的检出。先确认 `$sha` 是任务指定的完整提交哈希，检出该提交后执行 `IPA_SOURCE_COMMIT="$sha" bash scripts/package-unsigned-ipa.sh`。脚本在编译前和替换 IPA 前核对 HEAD 与工作区，校验包内版本与 `Config/App.xcconfig` 一致，并检查 ZIP。命令成功后只取最后一行指向的文件，附上完整提交号、Xcode 版本、版本号、构建号、字节数和 SHA-256。
+
+只要求出包时无需运行测试、修改代码或触发发布。失败时保留首条错误、文件与行号，不从旧产物中挑包交付。设备编译、签名、安装和人工验收分别记录。
 
 ## 用户按需运行自动测试
 
@@ -43,11 +45,12 @@ swift test --package-path Packages/ViewArcCore
 
 ## GitHub Actions 的 macOS 工作流
 
-`.github/workflows/macos.yml`（**Xcode unsigned build and tests**）在推送到 `main` 时自动运行，只改 Markdown、`docs/` 或 `LICENSE` 的提交除外。它跑 Linux 上的静态检查与 SwiftPM 测试，在 macOS 上打无签名 IPA（产物名 `ViewArc-unsigned`），再跑模拟器测试和设备版编译。手动运行时有两个开关：
+`.github/workflows/macos.yml`（**Xcode unsigned build and tests**）在推送到 `main` 时自动测试并打包，只改 Markdown、`docs/` 或 `LICENSE` 的提交除外。手动运行默认只在 macOS 上打无签名 IPA（产物名 `ViewArc-unsigned`）。可按需勾选以下选项。
 
 | 开关 | 作用 |
 | --- | --- |
-| `release` | 仅限 `main`。测试和打包都通过后，创建 GitHub Release 并附上 IPA 与 `latest.json` |
+| `tests` | 运行 Linux 静态检查、Linux 和 macOS 的 SwiftPM 测试、iPhone 和 iPad 模拟器测试及设备版编译 |
+| `release` | 仅从 `main` 发布。自动包含上述测试，全部通过后创建 GitHub Release 并附上本轮构建的 IPA 与 `latest.json` |
 | `screenshots` | 在 iPhone 与 iPad 模拟器上渲染界面截图，产物名 `ViewArc-screenshots` |
 
 工作流默认只读仓库权限，只有发布任务申请 `contents: write`。它不使用任何签名证书或密钥。 [GitHub runner 镜像清单](https://github.com/actions/runner-images/blob/bfa56466d87e05f31ccc335204f25655d2626395/images/macos/macos-26-arm64-Readme.md#installed-simulators)
@@ -56,8 +59,8 @@ swift test --package-path Packages/ViewArcCore
 
 1. 改 `Config/App.xcconfig` 里的 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION`，构建号只增不减。
 2. 在 `CHANGELOG.md` 顶部加一节，标题必须是 `## 版本号（构建号）`，括号用全角。
-3. 提交并推送到 `main`，确认工作流通过。
-4. 手动运行工作流并勾选 `release`。
+3. 提交并推送到 `main`，确认远端提交号与要发布的源码一致。
+4. 在 `main` 手动运行工作流并勾选 `release`。核对本次运行的提交号和测试结果，发布后从应用使用的地址检查 `latest.json` 和 IPA。
 
 ```bash
 gh workflow run macos.yml --ref main -f release=true

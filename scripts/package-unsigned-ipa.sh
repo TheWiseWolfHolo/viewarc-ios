@@ -2,10 +2,31 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+check_source() {
+    [[ -n "${IPA_SOURCE_COMMIT:-}" ]] || return 0
+    local head changes
+    head="$(git rev-parse --verify HEAD)"
+    if [[ "$head" != "$IPA_SOURCE_COMMIT" ]]; then
+        echo "error: expected commit $IPA_SOURCE_COMMIT, checked out $head" >&2
+        exit 1
+    fi
+    changes="$(git status --porcelain --untracked-files=normal)"
+    if [[ -n "$changes" ]]; then
+        echo 'error: pinned IPA builds require a clean checkout' >&2
+        printf '%s\n' "$changes" >&2
+        exit 1
+    fi
+}
+
+check_source
 if [[ "$(uname -s)" != Darwin ]]; then
     printf '%s\n' 'The Xcode build requires macOS.' >&2
     exit 1
 fi
+
+xcodebuild -version
+xcrun --sdk iphoneos --show-sdk-version
+xcrun --sdk iphoneos metal --version
 
 mkdir -p build
 root="$PWD"
@@ -43,8 +64,12 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plis
 build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
 executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
 
-if [[ ! "$version" =~ ^[0-9]+([.][0-9]+)*$ || ! "$build" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
-    printf '%s\n' 'The expected app and build versions are missing.' >&2
+expected_version="$(awk '$1 == "MARKETING_VERSION" {print $3}' Config/App.xcconfig)"
+expected_build="$(awk '$1 == "CURRENT_PROJECT_VERSION" {print $3}' Config/App.xcconfig)"
+if [[ ! "$version" =~ ^[0-9]+([.][0-9]+)*$ || ! "$build" =~ ^[0-9]+([.][0-9]+)*$ ||
+      "$version" != "$expected_version" || "$build" != "$expected_build" ||
+      "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" != app.viewarc.ios ]]; then
+    printf '%s\n' 'The app identifier, version or build does not match the project.' >&2
     exit 1
 fi
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :ViewArcGitCommit' "$plist")" != "$commit" ||
@@ -68,5 +93,12 @@ mkdir "$staging/Payload"
 ditto "$app" "$staging/Payload/ViewArc.app"
 ditto -c -k --keepParent "$staging/Payload" "$staging/package.ipa"
 output="$root/build/ViewArc-${version}-b${build}-${commit}-unsigned.ipa"
-mv "$staging/package.ipa" "$output"
+unzip -tq "$staging/package.ipa"
+check_source
+[[ ! -d "$output" ]] || { echo "error: output is a directory: $output" >&2; exit 1; }
+bytes="$(stat -f %z "$staging/package.ipa")"
+digest="$(shasum -a 256 < "$staging/package.ipa")"
+mv -f "$staging/package.ipa" "$output"
+printf 'source_commit=%s version=%s build=%s bytes=%s sha256=%s\n' \
+    "${IPA_SOURCE_COMMIT:-unverified}" "$version" "$build" "$bytes" "${digest%% *}"
 printf '%s\n' "$output"
