@@ -1,4 +1,3 @@
-import AudioToolbox
 import AVFoundation
 import CoreMedia
 import CoreVideo
@@ -11,17 +10,10 @@ final class DirectVideoTrackRecoveryTests: XCTestCase {
 
     @MainActor
     func testDisabledLocalVideoCanBeEnabledAndDecodedWithoutNetwork() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
-        defer { try? FileManager.default.removeItem(at: url) }
-        // 刚启动的模拟器偶尔让第一次写样本失败（AVAssetWriter 报无法移除输出文件）。只重写样本，下面的断言不变。
-        do {
-            try await writeFixture(to: url)
-        } catch {
-            print("Fixture writing failed once, writing again: \(error)")
-            try? FileManager.default.removeItem(at: url)
-            try await writeFixture(to: url)
-        }
-
+        // 一秒的 64×64 H.264（12 帧）和单声道静音 PCM，仅视频轨的 tkhd 启用位为 0。
+        // 样片只打进测试包，避免冷启动时临时编码与清理文件的时序影响播放验证。
+        let bundle = Bundle(for: DirectVideoTrackRecoveryTests.self)
+        let url = try XCTUnwrap(bundle.url(forResource: "DisabledVideo", withExtension: "mov"))
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .video)
         XCTAssertEqual(tracks.count, 1)
@@ -71,79 +63,6 @@ final class DirectVideoTrackRecoveryTests: XCTestCase {
     }
 
     @MainActor
-    private func writeFixture(to url: URL) async throws {
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: dimension, AVVideoHeightKey: dimension]
-        guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
-            throw XCTSkip("The test destination cannot author the H.264 fixture")
-        }
-        let video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
-        video.marksOutputTrackAsEnabled = false
-        let attributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: dimension,
-            kCVPixelBufferHeightKey as String: dimension,
-        ]
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: attributes)
-        let silence = try silentAudio()
-        let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: CMSampleBufferGetFormatDescription(silence))
-        writer.add(video)
-        writer.add(audio)
-        guard writer.startWriting() else { throw writer.error ?? FixtureError.couldNotWrite }
-        defer { if writer.status == .writing { writer.cancelWriting() } }
-        writer.startSession(atSourceTime: .zero)
-
-        try await waitUntil { audio.isReadyForMoreMediaData || writer.status == .failed }
-        guard audio.append(silence) else { throw writer.error ?? FixtureError.couldNotWrite }
-        audio.markAsFinished()
-        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
-        for index in 0..<12 {
-            try await waitUntil { video.isReadyForMoreMediaData || writer.status == .failed }
-            var buffer: CVPixelBuffer?
-            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer), kCVReturnSuccess)
-            let image = try XCTUnwrap(buffer)
-            XCTAssertEqual(CVPixelBufferLockBaseAddress(image, []), kCVReturnSuccess)
-            if let address = CVPixelBufferGetBaseAddress(image) {
-                _ = address.initializeMemory(as: UInt8.self, repeating: 150, count: CVPixelBufferGetBytesPerRow(image) * dimension)
-            }
-            CVPixelBufferUnlockBaseAddress(image, [])
-            let timestamp = CMTime(value: CMTimeValue(index), timescale: 12)
-            guard adaptor.append(image, withPresentationTime: timestamp) else { throw writer.error ?? FixtureError.couldNotWrite }
-        }
-        video.markAsFinished()
-        await writer.finishWriting()
-        guard writer.status == .completed else { throw writer.error ?? FixtureError.couldNotWrite }
-    }
-
-    private func silentAudio() throws -> CMSampleBuffer {
-        let frames = 48_000
-        let byteCount = frames * 2
-        var asbd = AudioStreamBasicDescription(mSampleRate: Double(frames), mFormatID: kAudioFormatLinearPCM,
-                                               mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-                                               mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
-                                               mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
-        var format: CMAudioFormatDescription?
-        XCTAssertEqual(CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil,
-                                                       magicCookieSize: 0, magicCookie: nil, extensions: nil,
-                                                       formatDescriptionOut: &format), noErr)
-        var bytes: CMBlockBuffer?
-        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: byteCount,
-                                                           blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
-                                                           dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag,
-                                                           blockBufferOut: &bytes), noErr)
-        let data = try XCTUnwrap(bytes)
-        XCTAssertEqual(CMBlockBufferFillDataBytes(with: 0, blockBuffer: data, offsetIntoDestination: 0, dataLength: byteCount), noErr)
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(frames)), presentationTimeStamp: .zero,
-                                        decodeTimeStamp: .invalid)
-        var size = 2
-        var buffer: CMSampleBuffer?
-        XCTAssertEqual(CMSampleBufferCreateReady(allocator: nil, dataBuffer: data, formatDescription: try XCTUnwrap(format),
-                                                  sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-                                                  sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &buffer), noErr)
-        return try XCTUnwrap(buffer)
-    }
-
-    @MainActor
     private func waitUntil(_ condition: () -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(5))
@@ -153,5 +72,5 @@ final class DirectVideoTrackRecoveryTests: XCTestCase {
         }
     }
 
-    private enum FixtureError: Error { case couldNotWrite, timedOut }
+    private enum FixtureError: Error { case timedOut }
 }

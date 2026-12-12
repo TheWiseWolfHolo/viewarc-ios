@@ -628,7 +628,7 @@ struct PlayerScreen: View {
             pictureInPictureActive: showPiP ? controller.isPictureInPictureActive : nil,
             togglePictureInPicture: pictureInPicture.toggle, canRotate: windowScene != nil,
             canOfferCompatibility: account != nil && active.input.route.mode != .transcode,
-            screenOrientation: Binding(get: { screenOrientation }, set: selectScreenOrientation),
+            screenOrientation: Binding(get: { screenOrientation }, set: { selectScreenOrientation($0) }),
             reading: $reading, showingStats: $showingStats, showingDiagnostics: $showingDiagnostics,
             lock: {
                 closeDrawer()
